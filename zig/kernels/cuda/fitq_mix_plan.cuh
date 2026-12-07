@@ -5,15 +5,20 @@
 constexpr int MIX_MAX = 8;
 
 // mx.code_at(g): group g's code id (fitq_plan.zig Code: 0..7), mx.of[e]: expert e's group.
-// Packed as two uint32_t scalars (ABI-identical to Zig MixArgs { of: u64, n: i32, code: [8]u8 })
-// so dynamic indexing never materializes a 24 B local-memory stack frame in ptxas.
+// Packed into two uint32 registers (c0: groups 0..3, c1: groups 4..7) so dynamic indexing stays register-only (STACK=0).
+__device__ __forceinline__ uint8_t moe_mix_code(uint32_t c0, uint32_t c1, int g) {
+    const uint32_t w = (g & 4) ? c1 : c0;
+    return static_cast<uint8_t>((w >> ((g & 3) * 8)) & 0xFFu);
+}
+
 struct MoeMix {
     const uint8_t* of;
     int n;
-    uint32_t c0, c1;
-    __device__ __forceinline__ int code_at(int g) const {
-        const uint32_t w = (g & 4) ? c1 : c0;
-        return int((w >> ((g & 3) * 8)) & 0xFFu);
+    uint32_t c0;
+    uint32_t c1;
+
+    __device__ __forceinline__ uint8_t code_at(int g) const {
+        return moe_mix_code(c0, c1, g);
     }
 };
 static_assert(sizeof(MoeMix) == 24, "MoeMix ABI must match Zig MixArgs");
@@ -218,31 +223,10 @@ __device__ __forceinline__ void run_mix_tables(const tf_fitq::MoePlan& p, const 
     }
 }
 
-// Parallel unified mixed prefill table builder (grid=18, block=256): 0..15 tok/sidx, 16 gu segs+codes, 17 dn.
-__device__ __forceinline__ void run_pre_tables(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& gu,
-                                               const tf_fitq::MoeSide& dn, const MoeMix& mx_gu, const MoeMix& mx_dn,
-                                               uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+template <bool IS_DN>
+__device__ __forceinline__ void run_pre_tables_side(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& sd,
+                                                    const MoeMix& mx, uint8_t* out_codes, int* live_out, int live) {
     using namespace tf_fitq;
-    const int live = min(p.counts[0], p.nitems);
-    const int b = blockIdx.x;
-    if (b < 16) {
-        const int wid = b * (blockDim.x >> 5) + (threadIdx.x >> 5);
-        const int nwarps = 16 * (blockDim.x >> 5);
-        const int lane = threadIdx.x & 31;
-        for (int i = wid; i < live; i += nwarps) {
-            const int e = p.items[3 * i], first = p.items[3 * i + 1], cnt = p.items[3 * i + 2];
-            const bool real = e >= 0 && e < p.experts && cnt > 0;
-            for (int j = lane; j < cnt; j += 32) {
-                p.tok[first + j] = real ? p.members[first + j] / p.slots : 0;
-                p.sidx[first + j] = real ? e : 0;
-            }
-        }
-        return;
-    }
-    const bool is_dn = (b == 17);
-    const MoeMix& mx = is_dn ? mx_dn : mx_gu;
-    const MoeSide& sd = is_dn ? dn : gu;
-    uint8_t* out_codes = is_dn ? codes_dn : codes_gu;
     const int per_u = sd.n128 / 128;
     int base = 0;
     for (int i0 = 0; i0 < p.nitems; i0 += blockDim.x) {
@@ -258,18 +242,17 @@ __device__ __forceinline__ void run_pre_tables(const tf_fitq::MoePlan& p, const 
         const int before = base + moe_scan(take ? 1 : 0, &tot);
         base += tot;
         if (take) {
-            moe_seg(sd.segs[before], sd, sd.w + e, cnt, is_dn ? nullptr : (p.tok + first), is_dn ? first : 0, first, before * per_u);
-            out_codes[before] = uint8_t(mx.code_at(mx.of[e]));
+            moe_seg(sd.segs[before], sd, sd.w + e, cnt, IS_DN ? nullptr : (p.tok + first), IS_DN ? first : 0, first, before * per_u);
+            out_codes[before] = mx.code_at(mx.of[e]);
         }
     }
-    if (threadIdx.x == 0) live_out[is_dn ? 1 : 0] = base;
+    if (threadIdx.x == 0) live_out[IS_DN ? 1 : 0] = base;
 }
 
-// Split unified prefill table builder (grid=18, block=256): partitions <=64-tok items [0..lo) and >64-tok [lo..lo+hi).
-__device__ __forceinline__ void run_pre_tables_split(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& gu,
-                                                     const tf_fitq::MoeSide& dn, const MoeMix& mx_gu, const MoeMix& mx_dn,
-                                                     uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
-    using namespace tf_fitq;
+// Parallel unified mixed prefill table builder (grid=18, block=256): 0..15 tok/sidx, 16 gu segs+codes, 17 dn.
+__device__ __forceinline__ void run_pre_tables(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& gu,
+                                               const tf_fitq::MoeSide& dn, const MoeMix& mx_gu, const MoeMix& mx_dn,
+                                               uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
     const int live = min(p.counts[0], p.nitems);
     const int b = blockIdx.x;
     if (b < 16) {
@@ -286,10 +269,14 @@ __device__ __forceinline__ void run_pre_tables_split(const tf_fitq::MoePlan& p, 
         }
         return;
     }
-    const bool is_dn = (b == 17);
-    const MoeMix& mx = is_dn ? mx_dn : mx_gu;
-    const MoeSide& sd = is_dn ? dn : gu;
-    uint8_t* out_codes = is_dn ? codes_dn : codes_gu;
+    if (b == 17) run_pre_tables_side<true>(p, dn, mx_dn, codes_dn, live_out, live);
+    else run_pre_tables_side<false>(p, gu, mx_gu, codes_gu, live_out, live);
+}
+
+template <bool IS_DN>
+__device__ __forceinline__ void run_pre_tables_split_side(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& sd,
+                                                          const MoeMix& mx, uint8_t* out_codes, int* live_out, int live) {
+    using namespace tf_fitq;
     const int per_u = sd.n128 / 128;
     int tot_lo = 0;
     for (int i0 = 0; i0 < p.nitems; i0 += blockDim.x) {
@@ -316,14 +303,38 @@ __device__ __forceinline__ void run_pre_tables_split(const tf_fitq::MoePlan& p, 
         base_hi += t_hi;
         if (take) {
             const int dst = is_lo ? pos_lo : pos_hi;
-            moe_seg(sd.segs[dst], sd, sd.w + e, cnt, is_dn ? nullptr : (p.tok + first), is_dn ? first : 0, first, dst * per_u);
-            out_codes[dst] = uint8_t(mx.code_at(mx.of[e]));
+            moe_seg(sd.segs[dst], sd, sd.w + e, cnt, IS_DN ? nullptr : (p.tok + first), IS_DN ? first : 0, first, dst * per_u);
+            out_codes[dst] = mx.code_at(mx.of[e]);
         }
     }
     if (threadIdx.x == 0) {
-        live_out[is_dn ? 1 : 0] = base_lo;
-        live_out[is_dn ? 3 : 2] = base_hi - tot_lo;
+        live_out[IS_DN ? 1 : 0] = base_lo;
+        live_out[IS_DN ? 3 : 2] = base_hi - tot_lo;
     }
+}
+
+// Split unified prefill table builder (grid=18, block=256): partitions <=64-tok items [0..lo) and >64-tok [lo..lo+hi).
+__device__ __forceinline__ void run_pre_tables_split(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& gu,
+                                                     const tf_fitq::MoeSide& dn, const MoeMix& mx_gu, const MoeMix& mx_dn,
+                                                     uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
+    const int live = min(p.counts[0], p.nitems);
+    const int b = blockIdx.x;
+    if (b < 16) {
+        const int wid = b * (blockDim.x >> 5) + (threadIdx.x >> 5);
+        const int nwarps = 16 * (blockDim.x >> 5);
+        const int lane = threadIdx.x & 31;
+        for (int i = wid; i < live; i += nwarps) {
+            const int e = p.items[3 * i], first = p.items[3 * i + 1], cnt = p.items[3 * i + 2];
+            const bool real = e >= 0 && e < p.experts && cnt > 0;
+            for (int j = lane; j < cnt; j += 32) {
+                p.tok[first + j] = real ? p.members[first + j] / p.slots : 0;
+                p.sidx[first + j] = real ? e : 0;
+            }
+        }
+        return;
+    }
+    if (b == 17) run_pre_tables_split_side<true>(p, dn, mx_dn, codes_dn, live_out, live);
+    else run_pre_tables_split_side<false>(p, gu, mx_gu, codes_gu, live_out, live);
 }
 
 }  // namespace mix10

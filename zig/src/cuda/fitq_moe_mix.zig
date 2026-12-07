@@ -214,9 +214,14 @@ pub fn runU1(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Layer, 
 }
 
 fn mixArgs(codes_: []const Code, of: u64) moe.MixArgs {
-    var a: moe.MixArgs = .{ .of = of, .n = @intCast(codes_.len), .code = @splat(0) };
-    for (codes_, a.code[0..codes_.len]) |cd, *o| o.* = @intFromEnum(cd);
-    return a;
+    var c0: u32 = 0;
+    var c1: u32 = 0;
+    for (codes_, 0..) |cd, i| {
+        const b: u32 = @intFromEnum(cd);
+        const sh: u5 = @intCast((i & 3) * 8);
+        if (i < 4) c0 |= b << sh else c1 |= b << sh;
+    }
+    return .{ .of = of, .n = @intCast(codes_.len), .c0 = c0, .c1 = c1 };
 }
 
 fn mixSide10(e: *const moe.Experts, k: *const Kernels, s: Stream, down_: bool, p: moe.PlanArgs, sd: moe.Side, mx: moe.MixArgs, routed: usize, ranks: u32, y: u64, ldy: u32, l3: bool, gu_pipe: bool) !void {

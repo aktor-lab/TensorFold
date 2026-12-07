@@ -71,12 +71,13 @@ pub const PlanArgs = extern struct { items: u64, counts: u64, members: u64, nite
 /// fitq_grouped.cuh's GxFeed.
 pub const Feed = extern struct { x: u64, ldx: i32, d: i32, rows: i32, isign: u64, sstride: i32 };
 
-/// fitq_mix.cu's MoeMix: per-group code ids (0..7) and per-expert group map on device.
-pub const MixArgs = extern struct { of: u64, n: i32, code: [mix_max]u8 };
+/// fitq_mix.cu's MoeMix: per-group code ids (0..7) packed into c0/c1 and per-expert group map on device.
+pub const MixArgs = extern struct { of: u64, n: i32, c0: u32, c1: u32 };
 
 comptime {
-    std.debug.assert(@sizeOf(W) == 40 and @sizeOf(Side) == 96 and @sizeOf(PlanArgs) == 72);
+    std.debug.assert(@sizeOf(W) == 40 and @sizeOf(Side) == 96 and @sizeOf(PlanArgs) == 72 and @sizeOf(MixArgs) == 24);
     std.debug.assert(@offsetOf(Side, "xq") == 24 and @offsetOf(Side, "ldo") == 64 and @offsetOf(PlanArgs, "tok") == 40 and @offsetOf(PlanArgs, "picks") == 56);
+    std.debug.assert(@offsetOf(MixArgs, "c0") == 12 and @offsetOf(MixArgs, "c1") == 16);
 }
 
 /// Convert a validated matrix descriptor into its device MoeW entry.
