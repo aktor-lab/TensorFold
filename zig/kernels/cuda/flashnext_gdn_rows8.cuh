@@ -18,7 +18,7 @@ __device__ __forceinline__ void stcs_f4(float* p, float4 v) {
 }
 
 // state_in to state_out through `rows` (LATE: after the log's pending ones; a null state_out stores no end state
-template <int NK, int NV, bool LATE>
+template <int NK, int NV, bool LATE, bool FP16S = false>
 __device__ __forceinline__ void chain(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
                                       const float* __restrict__ gb, const unsigned* __restrict__ ctl, int log_rows,
                                       int store_above, const float* state_in, float* stash, float* state_out, int rows,
@@ -28,14 +28,18 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
     float s[L][4];
     // 16 bytes a state access when both states allow it (the engine's are 256-byte aligned), else 4
     const bool a16 = ((reinterpret_cast<uintptr_t>(state_in) | reinterpret_cast<uintptr_t>(state_out)) & 15) == 0;
+    if constexpr (FP16S) {
+        gdn_fp16s::load_row<NV, DV, DK, T, true>(state_in, hv * DV + row, t, s);
+    } else {
 #pragma unroll
-    for (int l = 0; l < L; ++l) {
-        if (a16) {
-            const float4 a = ldcs_f4(state_in + sb + (l * T + t) * 4);
-            s[l][0] = a.x; s[l][1] = a.y; s[l][2] = a.z; s[l][3] = a.w;
-        } else {
+        for (int l = 0; l < L; ++l) {
+            if (a16) {
+                const float4 a = ldcs_f4(state_in + sb + (l * T + t) * 4);
+                s[l][0] = a.x; s[l][1] = a.y; s[l][2] = a.z; s[l][3] = a.w;
+            } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) s[l][i] = state_in[sb + (l * T + t) * 4 + i];
+                for (int i = 0; i < 4; ++i) s[l][i] = state_in[sb + (l * T + t) * 4 + i];
+            }
         }
     }
     unsigned np = 0, at = 0;  // LATE: the pending rows and the log row of step 0, (first + p) % log_rows a step on
@@ -87,10 +91,14 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
             next(p);
         }
         if (np < total && (int)np > store_above) {
+            if constexpr (FP16S) {
+                gdn_fp16s::store_row<NV, DV, DK, T, true>(stash, hv * DV + row, t, true, s);
+            } else {
 #pragma unroll
-            for (int l = 0; l < L; ++l)
+                for (int l = 0; l < L; ++l)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) stash[sb + (l * T + t) * 4 + i] = s[l][i];
+                    for (int i = 0; i < 4; ++i) stash[sb + (l * T + t) * 4 + i] = s[l][i];
+            }
         }
         for (unsigned p = np; p < total; ++p) {
             const int r = (int)(p - np);
@@ -169,12 +177,16 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
     if constexpr (LATE) {
         if (state_out == nullptr) return;
     }
+    if constexpr (FP16S) {
+        gdn_fp16s::store_row<NV, DV, DK, T, true>(state_out, hv * DV + row, t, true, s);
+    } else {
 #pragma unroll
-    for (int l = 0; l < L; ++l) {
-        if (a16) stcs_f4(state_out + sb + (l * T + t) * 4, make_float4(s[l][0], s[l][1], s[l][2], s[l][3]));
-        else {
+        for (int l = 0; l < L; ++l) {
+            if (a16) stcs_f4(state_out + sb + (l * T + t) * 4, make_float4(s[l][0], s[l][1], s[l][2], s[l][3]));
+            else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) state_out[sb + (l * T + t) * 4 + i] = s[l][i];
+                for (int i = 0; i < 4; ++i) state_out[sb + (l * T + t) * 4 + i] = s[l][i];
+            }
         }
     }
 }

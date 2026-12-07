@@ -15,8 +15,20 @@ pub fn convBytes(h: Heads) usize {
     return (gdn.taps - 1) * h.convDim() * 2;
 }
 
-/// One DeltaNet layer's recurrent state: a dk x dv fp32 matrix for each of the heads' value heads.
+/// TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled: opt-in per-head-row E8M0-scaled FP16 GDN recurrent state (default: fp32).
+pub fn gdnStateFp16Scaled() bool {
+    const word = @import("sys").environment.read(u8, "TF_FLASHNEXT_GDN_STATE_DTYPE", 0) catch 0;
+    return word == 1;
+}
+
+/// One DeltaNet layer's scaled FP16 recurrent state: [nv, dv, dk] fp16 + [nv, dv] u8 E8M0 scales.
+pub fn stateBytesFp16s(h: Heads) usize {
+    return h.nv * gdn.dv * (gdn.dk * 2 + 1);
+}
+
+/// One DeltaNet layer's recurrent state: a dk x dv fp32 matrix by default, or scaled fp16 when opted in.
 pub fn stateBytes(h: Heads) usize {
+    if (gdnStateFp16Scaled()) return stateBytesFp16s(h);
     return h.nv * gdn.dk * gdn.dv * 4;
 }
 

@@ -146,8 +146,8 @@ fn chain(self: anytype, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb:
     a.add(gv);
     a.add(ggb);
     a.add(state);
-    const use_chunk = parts.chainChunk(h, rows) or
-        (self.hooks.prompt and pos0 >= 64 and (pos0 & 31) == 0 and (h.eql(.full) or h.eql(.half)) and parts.chunkOn());
+    const use_chunk = !self.k.forms.gdn_state_fp16s and (parts.chainChunk(h, rows) or
+        (self.hooks.prompt and pos0 >= 64 and (pos0 & 31) == 0 and (h.eql(.full) or h.eql(.half)) and parts.chunkOn()));
     if (use_chunk) {
         if (h.eql(.half) and !parts.chunkPlant() and self.s.gdn_ws != 0 and rows <= self.s.cap) {
             const nch = cdiv(rows, 32);

@@ -44,9 +44,17 @@ pub const Gdn = struct {
         return @field(names, field) ++ suffix;
     }
 
-    fn load(m: cuda.Module, comptime suffix: [:0]const u8) !Gdn {
+    pub fn symbolFp16s(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
+        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows_fp16s", .chain_to = "fn_gdn_rows_to_fp16s", .chain_tpr = "fn_gdn_chain_tpr_fp16s", .chain_tpr_short = "fn_gdn_chain_tpr_short_fp16s", .chain_chunk = "fn_gdn_chain_chunk", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm", .lanes_keep = "fn_gdn_lanes_keep", .lanes_front = "fn_gdn_lanes_front", .lanes_chain = "fn_gdn_lanes_chain_fp16s", .lanes_shift = "fn_gdn_lanes_shift", .lanes_keep_p = "fn_gdn_lanes_keep_p", .lanes_front_p = "fn_gdn_lanes_front_p", .lanes_chain_p = "fn_gdn_lanes_chain_p_fp16s", .lanes_shift_p = "fn_gdn_lanes_shift_p", .lanes_roll_p = "fn_gdn_lanes_roll_p", .lanes_norm = "fn_gdn_lanes_norm", .lanes_norm_p = "fn_gdn_lanes_norm_p" };
+        return @field(names, field) ++ suffix;
+    }
+
+    fn load(m: cuda.Module, comptime suffix: [:0]const u8, fp16s: bool) !Gdn {
         var g: Gdn = undefined;
-        inline for (@typeInfo(Gdn).@"struct".field_names) |name| @field(g, name) = try m.function(symbol(name, suffix));
+        inline for (@typeInfo(Gdn).@"struct".field_names) |name| {
+            const sym = if (fp16s) symbolFp16s(name, suffix) else symbol(name, suffix);
+            @field(g, name) = try m.function(sym);
+        }
         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
         try g.chain_tpr_short.allowDynamicShared(chain_tpr_smem);
         try g.chain_chunk.allowDynamicShared(chain_chunk_smem);
@@ -108,16 +116,19 @@ pub const Forms = struct {
     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+    gdn_state_fp16s: bool = false, // TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled
 
     pub fn resolve() Forms {
+        const fp16s = @import("cuda_seq_bytes.zig").gdnStateFp16Scaled();
         return .{
-            .gdn_fused = @import("cuda_gdn_fused.zig").on(),
+            .gdn_fused = !fp16s and @import("cuda_gdn_fused.zig").on(),
             .gdn_chain_tpr = @import("cuda_gdn.zig").chainTpr(),
             .hc_fuse = @import("cuda_batch_hc.zig").on(),
             .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
             .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
             .readout_fused = @import("readout_fused.zig").on(),
+            .gdn_state_fp16s = fp16s,
         };
     }
 };
@@ -245,8 +256,12 @@ pub const Kernels = struct {
         k.ngram_rows = try k.batch.function("fn_ngram_rows");
         k.ple_conv_lanes = try k.batch.function("fn_ple_conv_lanes");
         k.ple_shift_lanes = try k.batch.function("fn_ple_shift_lanes");
-        k.gdn = try Gdn.load(k.batch, "");
-        k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+        const fp16s = k.forms.gdn_state_fp16s;
+        if (fp16s) {
+            std.log.info("flash next: GDN recurrent state stored as per-head-row E8M0-scaled FP16 (TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled)", .{});
+        }
+        k.gdn = try Gdn.load(k.batch, "", fp16s);
+        k.gdn_h8 = try Gdn.load(k.batch, "_h8", fp16s);
         k.gdn_b3 = try GdnB3.load(k.batch);
         k.gdn_q4_bf16 = if (qwen) try GdnQ4Bf16.load(k.batch) else null;
         k.sms = @intCast(sms);
@@ -257,7 +272,7 @@ pub const Kernels = struct {
             k.chain_tpr_kh48 = f_kh48;
         }
         k.front_log = try k.batch.function("fn_gdn_front_log");
-        k.chain_late = try k.batch.function("fn_gdn_rows_late");
+        k.chain_late = try k.batch.function(if (fp16s) "fn_gdn_rows_late_fp16s" else "fn_gdn_rows_late");
         k.lanes_norm = try k.batch.function("fn_gdn_lanes_norm");
         k.norm_shift = try k.batch.function("fn_gdn_norm_shift");
         k.late_roll = try k.batch.function("fn_late_roll");

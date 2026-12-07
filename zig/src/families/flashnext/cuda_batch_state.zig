@@ -150,6 +150,7 @@ pub fn makeGdnChunkScratch(base: u64, rows: usize) GdnChunkScratch {
 }
 /// Whether a prompt pass's chain of `rows` rows over heads `h` (the whole layer's, or a rank's half: nv 24) takes
 pub fn chainChunk(h: anytype, rows: usize) bool {
+    if (@import("cuda_seq_bytes.zig").gdnStateFp16Scaled()) return false;
     return rows >= 64 and (h.eql(.full) or h.eql(.half)) and chunkOn();
 }
 /// fn_gdn_fused's shared memory (its SMEM): two chain stages of whole heads' rows, two readout batches, the conv rows

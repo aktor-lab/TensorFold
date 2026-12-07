@@ -149,16 +149,17 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
     gdn_front<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
+#include "flashnext_gdn_fp16s.cuh"
 #include "flashnext_gdn_tpr.cuh"
 #include "flashnext_gdn_chunk.cuh"
 #include "flashnext_gdn_rows8.cuh"
 
 // The chain through the chunk from state_in to state_out (in place, or apart for a rollback): 8 threads a state row.
-template <int NK, int NV>
+template <int NK, int NV, bool FP16S = false>
 static __device__ __forceinline__ void gdn_rows(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    gdn_r8::chain<NK, NV, false>(qn, kn, v, gb, nullptr, 1, 0, state_in, nullptr, state_out, rows, ys_out);
+    gdn_r8::chain<NK, NV, false, FP16S>(qn, kn, v, gb, nullptr, 1, 0, state_in, nullptr, state_out, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
@@ -173,18 +174,37 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
     gdn_rows<16, FN_GDN_VALUE_HEADS>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
+extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_rows_fp16s(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+    gdn_rows<16, FN_GDN_VALUE_HEADS, true>(qn, kn, v, gb, state, state, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_fp16s(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+    gdn_rows<16, FN_GDN_VALUE_HEADS, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+}
+
 // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows'
+template <bool FP16S = false>
 static __device__ __forceinline__ void gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    gdn_r8::chain<fn_gdn::NK, fn_gdn::NV, true>(qn, log, fn_late::vs(log, log_rows), fn_late::gbs(log, log_rows), ctl,
-                                                log_rows, store_above, state_in, state_in, state_out, rows, ys_out);
+    gdn_r8::chain<fn_gdn::NK, fn_gdn::NV, true, FP16S>(qn, log, fn_late::vs(log, log_rows), fn_late::gbs(log, log_rows), ctl,
+                                                       log_rows, store_above, state_in, state_in, state_out, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    gdn_rows_late(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+    gdn_rows_late<false>(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late_fp16s(
+        const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
+        int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+    gdn_rows_late<true>(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
 }
 
 // A rolled-back lane's conv windows and n-gram tail in one launch: each window is its copy moved on by `keep` rows.
@@ -227,6 +247,18 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_h8(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
     gdn_rows<8, 24>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_rows_fp16s_h8(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+    gdn_rows<8, 24, true>(qn, kn, v, gb, state, state, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_fp16s_h8(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+    gdn_rows<8, 24, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
 template <int NK, int NV>

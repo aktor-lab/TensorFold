@@ -23,7 +23,7 @@ __device__ __forceinline__ float tree(float (&x)[32 / TPR]) {
     return r;
 }
 // NK key and NV value heads (a layer's 16 and 48, or one rank's 8 and 24), TPR threads a state row, STEPS rows a
-template <int NK, int NV, int TPR, int STEPS, bool ST16>
+template <int NK, int NV, int TPR, int STEPS, bool ST16, bool FP16S = false>
 __device__ __forceinline__ void chain(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
                                       const float* __restrict__ gb, const float* state_in, float* state_out, int rows,
                                       float* __restrict__ ys_out, int range) {
@@ -37,10 +37,14 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
     const int frow = live ? fr0 + lrow : fr1 - 1, j = frow / DV - hv0;
     const size_t sbase = (size_t)frow * DK;
     float s[L][4];
+    if constexpr (FP16S) {
+        gdn_fp16s::load_row<NV, DV, DK, TPR, false>(state_in, frow, t, s);
+    } else {
 #pragma unroll
-    for (int l = 0; l < L; ++l)
+        for (int l = 0; l < L; ++l)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+            for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+    }
     auto load = [&](int buf, int r0) {
         unsigned char* base = smem + buf * STEPS * ROW;
         const int n = min(STEPS, rows - r0);
@@ -112,7 +116,9 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
         }
         __syncthreads();
     }
-    if (live) {
+    if constexpr (FP16S) {
+        gdn_fp16s::store_row<NV, DV, DK, TPR, ST16>(state_out, frow, t, live, s);
+    } else if (live) {
 #pragma unroll
         for (int l = 0; l < L; ++l) {
             if (ST16) {
@@ -607,4 +613,33 @@ extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_s
                                                                                        float* state_out, int rows, float* ys_out,
                                                                                        int range) {
     gdn_tpr::chain<8, 24, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+// Opt-in per-head-row E8M0-scaled FP16 state twins of fn_gdn_chain_tpr[_short][_h8].
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_fp16s(const float* qn, const float* kn, const float* v,
+                                                                                     const float* gb, const float* state_in,
+                                                                                     float* state_out, int rows, float* ys_out,
+                                                                                     int range) {
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, false, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_fp16s_h8(const float* qn, const float* kn, const float* v,
+                                                                                        const float* gb, const float* state_in,
+                                                                                        float* state_out, int rows, float* ys_out,
+                                                                                        int range) {
+    gdn_tpr::chain<8, 24, 4, 16, false, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_fp16s(const float* qn, const float* kn, const float* v,
+                                                                                           const float* gb, const float* state_in,
+                                                                                           float* state_out, int rows, float* ys_out,
+                                                                                           int range) {
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, true, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_fp16s_h8(const float* qn, const float* kn, const float* v,
+                                                                                              const float* gb, const float* state_in,
+                                                                                              float* state_out, int rows, float* ys_out,
+                                                                                              int range) {
+    gdn_tpr::chain<8, 24, 4, 16, true, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
