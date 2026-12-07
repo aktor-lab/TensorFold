@@ -209,3 +209,13 @@ pub fn moePipeOn() bool {
 pub fn p5On() bool {
     return true;
 }
+
+/// Exact int32 split-K for 1-row inline-fed u1f MoE (S=4 gu, S=2 dn): gated to sm_120 >= 160 SMs (PRO 6000/5090),
+/// keeping 48-SM GB10 untouched. TF_FITQ_U1_SPLITK=1/0 overrides for verification.
+pub fn u1SplitKOn(sms: u32) bool {
+    if (std.c.getenv("TF_FITQ_U1_SPLITK")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return s[0] != '0';
+    }
+    return sms >= 160;
+}

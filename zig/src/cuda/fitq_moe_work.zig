@@ -7,7 +7,7 @@ const host = @import("fitq_plan.zig");
 const rules = @import("fitq_moe_rules.zig");
 const moe = @import("fitq_moe.zig");
 
-const ks_slots = 1024;
+pub const ks_slots = 1024;
 
 /// Owned device tables for one routed FITQ layer.
 pub const Owned = struct {
@@ -117,6 +117,7 @@ pub const Work = struct {
         }
         w.buf = try DeviceBuffer.alloc(d, pos);
         errdefer w.buf.free();
+        try d.check(d.api.cuMemsetD32_v2(w.at(.ks_acc), 0, ks_slots * host.decode_rows * 128), "cuMemsetD32");
         try w.buf.upload(w.off[@intFromEnum(Part.ks_cnt)], std.mem.asBytes(&@as([ks_slots]u32, @splat(0))));
         return w;
     }

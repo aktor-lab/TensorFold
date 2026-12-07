@@ -477,7 +477,9 @@ pub const Experts = struct {
         var gu = side(l.gu, xin, w.at(.hgu), 2 * l.width, w, .segs_gu);
         gu.acc = w.at(.ks_acc);
         gu.cnt = w.at(.ks_cnt);
-        const dn = side(l.dn, xdn, w.at(.hdn), l.dims, w, .segs_dn);
+        var dn = side(l.dn, xdn, w.at(.hdn), l.dims, w, .segs_dn);
+        dn.acc = w.at(.ks_acc);
+        dn.cnt = w.at(.ks_cnt);
         var pg = p;
         if (small and plansItself(l, c.rows, w.slots)) {
             pg.picks = c.picks;

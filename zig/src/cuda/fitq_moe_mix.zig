@@ -28,6 +28,10 @@ pub const U1Fns = struct {
     fed_dn_r512_w8o2: Function,
     fed_gu_r2048_34: Function,
     fed_dn_r512_34: Function,
+    fed_gu_r2048_sk4: Function,
+    fed_gu_r2048_sk4_34: Function,
+    fed_dn_r512_sk2: Function,
+    fed_dn_r512_sk2_34: Function,
 
     const dir_threads = [4]u32{ 128, 192, 128, 256 };
 
@@ -52,6 +56,10 @@ pub const U1Fns = struct {
             .fed_dn_r512_w8o2 = try mix_mod.function("tf_fitq_moe_u1f_dn_w8o2_r512"),
             .fed_gu_r2048_34 = try mix_mod.function("tf_fitq_moe_u1f_gu_w8o2_r2048_34"),
             .fed_dn_r512_34 = try mix_mod.function("tf_fitq_moe_u1f_dn_w8o2_r512_34"),
+            .fed_gu_r2048_sk4 = try mix_mod.function("tf_fitq_moe_u1f_gu_w4sk4_r2048"),
+            .fed_gu_r2048_sk4_34 = try mix_mod.function("tf_fitq_moe_u1f_gu_w4sk4_r2048_34"),
+            .fed_dn_r512_sk2 = try mix_mod.function("tf_fitq_moe_u1f_dn_w4sk2_r512"),
+            .fed_dn_r512_sk2_34 = try mix_mod.function("tf_fitq_moe_u1f_dn_w4sk2_r512_34"),
         };
     }
 };
@@ -154,6 +162,7 @@ fn u1FedDnSc(e: *const moe.Experts, s: Stream, p: moe.PlanArgs, dn: moe.Side, mx
 
 fn u1FedGuR2048(e: *const moe.Experts, k: *const Kernels, s: Stream, p: moe.PlanArgs, gu: moe.Side, mx: moe.MixArgs, f: moe.Feed, topk: u32, single: i32, only34: bool) !void {
     const grid: u32 = topk * @as(u32, @intCast(@divExact(gu.n128, 128)));
+    const use_sk = rules.u1SplitKOn(k.sms) and grid <= @import("fitq_moe_work.zig").ks_slots and @rem(gu.kt, 4) == 0;
     const smem: u32 = 2048 * 4 + @as(u32, @intCast(f.d)) + 16;
     if (k.sms <= 64 and grid <= 1024 and gu.acc != 0 and gu.cnt != 0 and gu.kt >= 12 and (grid % k.sms != 0) and ((grid * 3) % k.sms == 0)) {
         var ask: launch.Args = .{};
@@ -173,15 +182,18 @@ fn u1FedGuR2048(e: *const moe.Experts, k: *const Kernels, s: Stream, p: moe.Plan
     a.add(f);
     a.add(@as(i32, @intCast(topk)));
     a.add(single);
+    if (use_sk) {
+        const fn_ = if (only34) e.u1.fed_gu_r2048_sk4_34 else e.u1.fed_gu_r2048_sk4;
+        return launch.launch(fn_, .{ .grid = .{ .x = grid * 4, .y = 1, .z = 1 }, .block = .{ .x = 128 }, .shared = smem }, s, &a);
+    }
     const fn_ = if (only34) e.u1.fed_gu_r2048_34 else if (k.sms <= 64) e.u1.fed_gu_r2048_w8o2 else e.u1.fed_gu_r2048;
     try launch.launch(fn_, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = smem }, s, &a);
 }
 
 fn u1FedDnR512(e: *const moe.Experts, k: *const Kernels, s: Stream, p: moe.PlanArgs, dn: moe.Side, mx: moe.MixArgs, y: u64, ldy: u32, f: moe.Feed, topk: u32, single: i32, only34: bool) !void {
     const grid: u32 = topk * @as(u32, @intCast(@divExact(dn.n128, 128)));
+    const use_sk = rules.u1SplitKOn(k.sms) and grid <= @import("fitq_moe_work.zig").ks_slots and @rem(dn.kt, 2) == 0;
     const use_w4 = k.sms <= 64 and grid > k.sms;
-    const nw: u32 = if (use_w4) 4 else 8;
-    const smem: u32 = nw * 512 + @as(u32, @intCast(f.d)) + 16;
     var a: launch.Args = .{};
     a.add(p);
     a.add(dn);
@@ -191,6 +203,13 @@ fn u1FedDnR512(e: *const moe.Experts, k: *const Kernels, s: Stream, p: moe.PlanA
     a.add(f);
     a.add(@as(i32, @intCast(topk)));
     a.add(single);
+    if (use_sk) {
+        const smem: u32 = 4 * 512 + @as(u32, @intCast(f.d)) + 16;
+        const fn_ = if (only34) e.u1.fed_dn_r512_sk2_34 else e.u1.fed_dn_r512_sk2;
+        return launch.launch(fn_, .{ .grid = .{ .x = grid * 2, .y = 1, .z = 1 }, .block = .{ .x = 128 }, .shared = smem }, s, &a);
+    }
+    const nw: u32 = if (use_w4) 4 else 8;
+    const smem: u32 = nw * 512 + @as(u32, @intCast(f.d)) + 16;
     const fn_ = if (use_w4) e.u1.fed_dn_r512_w4o4 else if (only34) e.u1.fed_dn_r512_34 else e.u1.fed_dn_r512;
     try launch.launch(fn_, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = nw * 32 }, .shared = smem }, s, &a);
 }
@@ -495,7 +514,9 @@ pub fn runMixed(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Laye
     var gu = moe.side(l.gu, xin, w.at(.hgu), 2 * l.width, w, .segs_gu);
     gu.acc = w.at(.ks_acc);
     gu.cnt = w.at(.ks_cnt);
-    const dn = moe.side(l.dn, xdn, w.at(.hdn), l.dims, w, .segs_dn);
+    var dn = moe.side(l.dn, xdn, w.at(.hdn), l.dims, w, .segs_dn);
+    dn.acc = w.at(.ks_acc);
+    dn.cnt = w.at(.ks_cnt);
     const pipe = rules.moePipeOn();
     const selfplan_opt = rules.moeSelfplanOn();
     const pair_pack_ok = @as(usize, c.rows) * w.slots < 65536 and l.experts < 2048 and nseg <= rules.gx_vitems;
