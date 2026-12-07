@@ -118,7 +118,8 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         const room = l.seq.cap - fed - 1;
         const base_k = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), @min(room, df.BLOCK - 1));
         const base_stop = lanes_draft.stopFor(self, rule, r.stream.sampling);
-        const eff: DraftCap = if (!plain and base_k > 2 and base_stop < 0 and !mtp.isSampled(r.stream.sampling))
+        const row_cost = rowCostFor(requests.len);
+        const eff: DraftCap = if (row_cost == null and !plain and base_k > 2 and base_stop < 0 and !mtp.isSampled(r.stream.sampling))
             adaptiveCap(l.acc_ema, base_k, base_stop, requests.len)
         else
             .{ .k = base_k, .stop = base_stop };
@@ -133,6 +134,50 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         }
     }
     try pass(self, dr, requests, reqs[0..n], which[0..n], counts[0..n], stops[0..n], overlap);
+}
+
+/// Basalt expected-throughput verify row cost for c=1 (`df2_row_cost = 0.035`).
+pub const default_row_cost: f64 = 0.035;
+
+/// Choose how many drafts `k in 0..probs.len` to verify (`T = k + 1` verify rows) to maximize
+/// expected tokens per unit verify time: `(1 + sum_{j=0}^{k-1} prod_{i=0}^{j} p_i) / (1 + row_cost * k)`.
+pub fn chooseDraftCount(probs: []const f64, row_cost: f64) usize {
+    if (probs.len == 0) return 0;
+    const rc = @max(0.0, row_cost);
+    var best_k: usize = 0;
+    var best_rate: f64 = 1.0;
+    var expected: f64 = 1.0;
+    var joint: f64 = 1.0;
+    for (probs, 1..) |p, k| {
+        const clamped = if (std.math.isFinite(p)) std.math.clamp(p, 0.0, 1.0) else 0.0;
+        joint *= clamped;
+        expected += joint;
+        const rate = expected / (1.0 + rc * @as(f64, @floatFromInt(k)));
+        if (rate >= best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+/// Expected-throughput `row_cost` for DFlash2, or `null` when the user explicitly set `TF_FLASHNEXT_CONFIDENCE`
+/// (without `TF_DFLASH2_ROW_COST`) to request legacy `mtp.Stop` ablation.
+pub fn rowCostFor(batch_lanes: usize) ?f64 {
+    if (std.c.getenv("TF_DFLASH2_ROW_COST")) |raw| {
+        const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (txt.len > 0) {
+            if (std.fmt.parseFloat(f64, txt)) |v| {
+                if (std.math.isFinite(v) and v >= 0.0) return v;
+            } else |_| {}
+        }
+    }
+    if (std.c.getenv("TF_FLASHNEXT_CONFIDENCE")) |raw| {
+        const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (txt.len > 0) return null;
+    }
+    const extra: f64 = @floatFromInt(if (batch_lanes > 1) batch_lanes - 1 else 0);
+    return default_row_cost * (1.0 + 0.25 * extra);
 }
 
 const DraftCap = struct { k: usize, stop: f64 };
@@ -197,20 +242,41 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
     } else {
         try dr.draft(@TypeOf(self.tri()), self.engine, self.tri(), reqs);
     }
+    const row_cost = rowCostFor(requests.len);
     for (reqs, which, counts, stops) |q, ri, count, stop_c| {
         if (!q.propose) continue;
         const r = requests[ri];
         const l = try self.lane(r.stream);
-        var stop: mtp.Stop = .{ .c = stop_c };
-        for (0..count) |j| {
-            const t = stop.take(j, q.probs[j]);
-            if (!t.propose) break;
-            l.chain.tokens[l.chain.n] = q.out[j];
-            l.chain.probs[l.chain.n] = q.probs[j];
-            l.chain.n += 1;
-            if (!t.more) break;
+        if (row_cost) |rc| {
+            const keep_n = chooseDraftCount(q.probs[0..count], rc);
+            for (0..keep_n) |j| {
+                l.chain.tokens[l.chain.n] = q.out[j];
+                l.chain.probs[l.chain.n] = q.probs[j];
+                l.chain.n += 1;
+            }
+        } else {
+            var stop: mtp.Stop = .{ .c = stop_c };
+            for (0..count) |j| {
+                const t = stop.take(j, q.probs[j]);
+                if (!t.propose) break;
+                l.chain.tokens[l.chain.n] = q.out[j];
+                l.chain.probs[l.chain.n] = q.probs[j];
+                l.chain.n += 1;
+                if (!t.more) break;
+            }
         }
     }
+}
+
+test "DFlash2 expected-throughput policy keeps prose chains that -0.4 truncated and keeps all 7 on high confidence" {
+    const prose = [_]f64{ 0.65, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30 };
+    try std.testing.expectEqual(@as(usize, 4), chooseDraftCount(&prose, default_row_cost));
+    const code = [_]f64{ 0.95, 0.92, 0.90, 0.88, 0.85, 0.82, 0.80 };
+    try std.testing.expectEqual(@as(usize, 7), chooseDraftCount(&code, default_row_cost));
+    const low = [_]f64{ 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02 };
+    try std.testing.expectEqual(@as(usize, 0), chooseDraftCount(&low, default_row_cost));
+    try std.testing.expectEqual(@as(usize, 7), chooseDraftCount(&prose, 0.0));
+    try std.testing.expectEqual(@as(usize, 0), chooseDraftCount(&.{}, default_row_cost));
 }
 
 /// --tp 2: rank 0's drafter call to rank 1, sent before its own block pass (the two passes meet in its top-16 gather),

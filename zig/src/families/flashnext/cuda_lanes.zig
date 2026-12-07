@@ -484,6 +484,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
         }
 
         fn dropLane(self: *Cuda, l: *Lane) void {
+            self.engine.joinRollback() catch {};
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
             snaps.dropPrepared(self, l);
             if (l.draft) |*d| d.deinit();

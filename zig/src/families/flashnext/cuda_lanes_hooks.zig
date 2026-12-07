@@ -116,6 +116,25 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                 if (n > 0) try r.keepMany(Tri, self.tri(), qs[0..n], ds[0..n], cs[0..n]);
                 return;
             };
+            if (windows.len > 1 and windows.len <= round_streams) {
+                var qs: [round_streams]*prompt.Seq = undefined;
+                var ds: [round_streams]*mtp.Draft = undefined;
+                var cs: [round_streams]usize = undefined;
+                var n: usize = 0;
+                for (windows, paths) |w, path| {
+                    if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
+                    for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
+                    const l = try self.lane(w.stream);
+                    if (l.draft) |*d| {
+                        qs[n] = &l.seq;
+                        ds[n] = d;
+                        cs[n] = path.len;
+                        n += 1;
+                    } else if (path.len != w.rows()) return error.CannotRewind;
+                }
+                if (n > 0) try self.ops().rollbackMany(qs[0..n], ds[0..n], cs[0..n]);
+                return;
+            }
             for (windows, paths) |w, path| {
                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
                 for (path, 0..) |r, i| if (r != i) return error.CannotRewind;

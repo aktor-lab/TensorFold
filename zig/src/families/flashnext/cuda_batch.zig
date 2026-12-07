@@ -456,8 +456,8 @@ pub fn Pass(comptime Tri: type) type {
                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
                 }
             }
-            // the layer before, written back: DFlash2's tap of it (dflash_taps.layers), every row of the pass
-            if (self.hooks.taps) |t| if (layer > 0) try t.at(self.stream, layer - 1, s.h, n);
+            // the layer before, written back and mixed into layer's HC readout: DFlash2's tap of it
+            if (self.hooks.taps) |t| if (layer > 0) try t.at(self.stream, layer - 1, s.h, s.mixed, n);
             self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
             const mlp_fuses = hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc);
             const fuse_bf16 = mlp_fuses and n >= @import("cuda_glue_feed.zig").rows_from and @import("cuda_glue_feed.zig").rowsOn() and cuda.fitq.moe.selfplanOn();

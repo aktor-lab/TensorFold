@@ -142,7 +142,7 @@ fn replayManyStaged(e: *prompt.Engine, s: *parts.Scratch, seqs: []const *prompt.
         if (heads_opt) |h| {
             if (!lw.heads.eql(h)) return false;
         } else {
-            if (!lw.heads.eql(.half) and !lw.heads.eql(.full)) return false;
+            if (!lw.heads.eql(.half) and !lw.heads.eql(.full) and !lw.heads.eql(.qwen4_moe)) return false;
             heads_opt = lw.heads;
         }
         for (seqs, ds) |q, d| {
@@ -185,7 +185,7 @@ fn replayManyStaged(e: *prompt.Engine, s: *parts.Scratch, seqs: []const *prompt.
     try s.uploaded();
     const row_cap: u32 = if (widest <= 8) 8 else if (widest <= 16) 16 else if (widest <= 32) 32 else 64;
     const nl: u32 = @import("cuda_batch_lanes.zig").bucketLanes(n);
-    const async_side = @import("dflash.zig").overlapOptOn() and s.side != null and n == 1;
+    const async_side = @import("dflash.zig").overlapOptOn() and s.side != null and (n == 1 or (e.tp2 == null and e.collective == null));
     const run_st = if (async_side) s.side.?.stream else e.stream.*;
     if (async_side) {
         const sd = s.side.?;
@@ -289,8 +289,9 @@ pub fn replayEager(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *D
     return (Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep }).run();
 }
 
-/// The replay of `keep` kept rows; its ~146 launches as one graph on each rank, keyed by every buffer they touch.
+/// The replay of `keep` kept rows; routes through staged async side-stream rollback when eligible, else ~146-launch graph.
 pub fn replay(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
+    if (try replayManyStaged(e, s, &.{seq}, &.{d}, &.{keep})) return;
     try e.joinRollback();
     return graphed(e, s, seq, d, keep, Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep });
 }

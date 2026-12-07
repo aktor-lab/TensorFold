@@ -124,6 +124,16 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
     if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
     if (!mtp.isSampled(sm) and masks.len == 0) {
         try st.synchronize();
+        if (queued) if (@import("cuda_graph_tail.zig").takePinned(d.best.ptr, n)) |src_f32| {
+            @memcpy(d.best_host[0 .. 4 * n], src_f32);
+            for (0..n) |r| _ = full.pickBest(d.best_host[r * 4 ..][0..4].*) catch |err| {
+                badVerify(d, r, d.best_host[r * 4 ..][0..4].*, null, false);
+                return err;
+            };
+            for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
+            @memcpy(out[0..n], pending[0..n]);
+            return;
+        };
         try checkBest(st, d, null);
         for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
         @memcpy(out[0..n], pending[0..n]);

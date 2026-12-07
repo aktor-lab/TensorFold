@@ -51,6 +51,9 @@ pub const Kernels = struct {
     attn_merge: cuda.Function,
     top16_part: cuda.Function,
     top16_merge: cuda.Function,
+    top16_lse_part: cuda.Function,
+    top16_lse_merge: cuda.Function,
+    select: cuda.Function,
     rmsnorm: cuda.Function,
     rmsnorm_pred: cuda.Function,
     rmsnorm_pred_k: cuda.Function,
@@ -209,8 +212,11 @@ pub const Drafter = struct {
     kit: ?*fp.Kit = null,
     hnorm: u64 = 0,
     norm: u64 = 0,
-    pred: []u16 = &.{}, // the selector's codebooks, bf16 [VOCAB][RANK] (host: it reads 16 rows a draft)
+    pred: []u16 = &.{}, // host copy of selector codebooks (TP=2 & OOM fallback)
     succ: []u16 = &.{},
+    codebooks: ?cuda.DeviceBuffer = null, // device-resident pred + succ bf16 [2][VOCAB][RANK] (~242.5 MiB)
+    pred_dev: u64 = 0,
+    succ_dev: u64 = 0,
     temp: f64 = 1.0, // the selector's softmax temperature for the drafts' chances
     tap_rows: usize, // taps_prefill's rows: a prompt chunk's at most
     scratch: cuda.DeviceBuffer = undefined,
@@ -265,6 +271,9 @@ pub const Drafter = struct {
     pi: u64 = 0,
     pm: u64 = 0,
     pl: u64 = 0,
+    plse: u64 = 0,
+    tail_lse: u64 = 0,
+    sel_out: u64 = 0,
     pacc: u64 = 0,
     // host tables
     h_ids: [MAX_M]i32 = undefined,
@@ -279,19 +288,25 @@ pub const Drafter = struct {
     h_dl: ?cuda.HostBuffer = null, // pinned download staging for cand/cand_ranks + gh (single sync on rank 0)
     h_ul: ?cuda.HostBuffer = null, // pinned upload staging for blockPass tables (ids, bpos, rings, starts, froms)
     h_ingest_ul: ?cuda.HostBuffer = null, // pinned upload staging for ingest tables (cpos, crings)
+    h_fused_ul: ?cuda.HostBuffer = null, // fixed-offset pinned staging for fused graph HtoD metadata
+    h_sel_dl: ?cuda.HostBuffer = null, // pinned 56 B/stream download staging for GPU df_select output
     dl_done: ?cuda.Event = null, // signaled right after downloadAsync so keepMany can overlap host select()
     block_graphs: BlockGraphCache = .{}, // DF-5: CUDA-graphed dflash_block.pass executables keyed by (S, attn_mode, dp,
     block_graphs_gen: u64 = 0, // last e.fitq.gen seen; mismatch clears stale block graphs immediately
     ingest_graphs: IngestGraphCache = .{}, // B3: CUDA-graphed dflash_block.ingestPass executables keyed by (n, kit_gen)
     ingest_graphs_gen: u64 = 0,
+    fused_graphs: block.FusedGraphCache = .{}, // single-graph Ingest+Block+Head+GPU-Select+DtoH
+    fused_graphs_gen: u64 = 0,
     graph_off: bool = false, // set true if CUDA graph capture fails so passes fall back cleanly to eager
     p5: ?*@import("dflash_p5.zig").State = null,
     pub const load = @import("dflash_load.zig").load;
     pub fn deinit(dr: *Drafter) void {
+        dr.fused_graphs.clear();
         dr.block_graphs.clear();
         dr.ingest_graphs.clear();
         if (dr.p5) |p| p.deinit(dr.gpa);
         if (dr.kit) |kit| kit.deinit(dr.gpa);
+        if (dr.codebooks) |*cb| cb.free();
         dr.scratch.free();
         dr.weights.free();
         dr.module.unload();
@@ -300,6 +315,8 @@ pub const Drafter = struct {
         if (dr.h_dl) |*b| b.free();
         if (dr.h_ul) |*b| b.free();
         if (dr.h_ingest_ul) |*b| b.free();
+        if (dr.h_fused_ul) |*b| b.free();
+        if (dr.h_sel_dl) |*b| b.free();
         if (dr.dl_done) |*ev| ev.deinit();
         const g = dr.gpa;
         g.free(dr.pred);
@@ -422,7 +439,13 @@ pub const Drafter = struct {
         p_rows: usize = BLOCK - 1,
         cbytes: usize = 0,
         gbytes: usize = 0,
+        gpu_selected: bool = false,
     };
+
+    fn cpuSelectForced() bool {
+        const raw = std.c.getenv("TF_DFLASH2_CPU_SELECT") orelse return false;
+        return std.mem.eql(u8, std.mem.span(raw), "1");
+    }
 
     /// Kept rows into each context, then one block pass for the proposing streams (up to MAX_S): up to 7 drafts.
     pub fn draft(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, reqs: []const Req) !void {
@@ -432,14 +455,60 @@ pub const Drafter = struct {
     }
 
     /// Queue ingest + blockPass + async downloads + dl_done event without blocking the host stream.
+    /// On TP=1 with device-resident codebooks, fuses HtoD + Ingest + Block + Head + Top16-LSE + df_select + 56 B DtoH into ONE graph.
     pub fn draftBegin(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, reqs: []const Req, chosen: *[MAX_S]Req) !PendingDraft {
         if (reqs.len == 0) return .{};
         if (reqs.len > MAX_S) return error.TooManyStreams;
         const stream = e.stream.*;
         var runs: [MAX_S]Run = undefined;
         const sorted = sort(dr.config.tapBytes(), dr.rounds, dr.taps_step, reqs, &runs, chosen, &dr.lost);
-        try dr.ingest(stream, sorted.runs);
         const active = sorted.active;
+        var n_ingest: usize = 0;
+        for (sorted.runs) |r| n_ingest += r.n;
+        if (active.len > 0 and dr.world == 1 and dr.pred_dev != 0 and dr.succ_dev != 0 and n_ingest <= 64 and !cpuSelectForced()) {
+            const S = active.len;
+            var p_rows: usize = 1;
+            for (active, 0..) |q, i| {
+                dr.stage(i, q.slot.ring.ptr, q.pos, q.slot.from, q.anchor);
+                const d_req: usize = if (q.depth == 0 or q.depth > BLOCK - 1) BLOCK - 1 else q.depth;
+                if (d_req > p_rows) p_rows = d_req;
+            }
+            var spans: [MAX_S]CopySpan = undefined;
+            const coalesced = if (n_ingest > 0) coalesceRuns(dr.config.tapBytes(), sorted.runs, &spans) else spans[0..0];
+            const direct_taps = n_ingest == 0 or (coalesced.len == 1 and coalesced[0].taps == dr.taps_step);
+            if (n_ingest > 0 and !direct_taps) {
+                for (coalesced) |sp| {
+                    try block.copy(stream, dr.cin + sp.dst_row * dr.config.tapBytes(), sp.taps, sp.n * dr.config.tapBytes());
+                }
+            }
+            if (dr.h_fused_ul == null) dr.h_fused_ul = try cuda.HostBuffer.alloc(dr.d, block.fused_ul_bytes);
+            if (dr.h_sel_dl == null) dr.h_sel_dl = try cuda.HostBuffer.alloc(dr.d, MAX_S * (BLOCK - 1) * 8);
+            const ul = dr.h_fused_ul.?.bytes;
+            if (n_ingest > 0) {
+                const p_cpos: [*]i64 = @ptrCast(@alignCast(ul.ptr + block.fused_off_cpos));
+                const p_crings: [*]u64 = @ptrCast(@alignCast(ul.ptr + block.fused_off_crings));
+                var row: usize = 0;
+                for (sorted.runs) |r| {
+                    for (0..r.n) |j| {
+                        p_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
+                        p_crings[row + j] = r.ring;
+                    }
+                    row += r.n;
+                }
+            }
+            const my_m = S * BLOCK;
+            @memcpy(ul[block.fused_off_ids..][0 .. my_m * 4], std.mem.sliceAsBytes(dr.h_ids[0..my_m]));
+            @memcpy(ul[block.fused_off_bpos..][0 .. my_m * 4], std.mem.sliceAsBytes(dr.h_bpos[0..my_m]));
+            @memcpy(ul[block.fused_off_rings..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_rings[0..S]));
+            @memcpy(ul[block.fused_off_starts..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_starts[0..S]));
+            @memcpy(ul[block.fused_off_froms..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_froms[0..S]));
+            try block.fusedDraftPass(dr, Tri, e, tri, S, p_rows, n_ingest, direct_taps);
+            if (dr.dl_done == null) dr.dl_done = try cuda.Event.init(dr.d, false);
+            try dr.dl_done.?.record(stream);
+            const M = S * (if (dr.head64) p_rows else BLOCK);
+            return .{ .active = active, .M = M, .p_rows = p_rows, .gpu_selected = true };
+        }
+        try dr.ingest(stream, sorted.runs);
         if (active.len == 0) return .{};
         const S = active.len;
         var p_rows: usize = 1;
@@ -468,21 +537,33 @@ pub const Drafter = struct {
         return .{ .active = active, .M = M, .p_rows = p_rows, .cbytes = cbytes, .gbytes = gbytes };
     }
 
-    /// Wait only for `dl_done` (allowing later GPU work like keepMany to overlap), then merge & run path selection.
+    /// Wait only for `dl_done` (allowing later GPU work like keepMany to overlap), then read GPU-selected picks or run host select.
     pub fn draftFinish(dr: *Drafter, p: PendingDraft) !void {
         if (p.active.len == 0) return;
         try dr.dl_done.?.synchronize();
-        if (dr.world > 1) try dr.exchange.?.check(dr.exchange.?.ctx);
-        const dl = dr.h_dl.?.bytes;
-        const dl_i32: [*]const i32 = @ptrCast(@alignCast(dl.ptr));
-        const cand_view: []const i32 = if (dr.world == 1)
-            dl_i32[0 .. p.M * CW]
-        else blk: {
-            ranks.merge(dr.world, p.M, dl_i32[0 .. dr.world * p.M * CW], dr.cand);
-            break :blk dr.cand[0 .. p.M * CW];
-        };
-        const dl_f32: [*]const f32 = @ptrCast(@alignCast(dl.ptr + p.cbytes));
-        select.selectBatch(dr, cand_view, dl_f32[0 .. p.M * RANK], p.active, p.p_rows);
+        if (p.gpu_selected) {
+            const SelPair = extern struct { id: u32, prob: f32 };
+            const pairs: [*]const SelPair = @ptrCast(@alignCast(dr.h_sel_dl.?.bytes.ptr));
+            for (p.active, 0..) |q, i| {
+                const base = i * p.p_rows;
+                for (0..p.p_rows) |d| {
+                    q.out[d] = pairs[base + d].id;
+                    q.probs[d] = @as(f64, pairs[base + d].prob);
+                }
+            }
+        } else {
+            if (dr.world > 1) try dr.exchange.?.check(dr.exchange.?.ctx);
+            const dl = dr.h_dl.?.bytes;
+            const dl_i32: [*]const i32 = @ptrCast(@alignCast(dl.ptr));
+            const cand_view: []const i32 = if (dr.world == 1)
+                dl_i32[0 .. p.M * CW]
+            else blk: {
+                ranks.merge(dr.world, p.M, dl_i32[0 .. dr.world * p.M * CW], dr.cand);
+                break :blk dr.cand[0 .. p.M * CW];
+            };
+            const dl_f32: [*]const f32 = @ptrCast(@alignCast(dl.ptr + p.cbytes));
+            select.selectBatch(dr, cand_view, dl_f32[0 .. p.M * RANK], p.active, p.p_rows);
+        }
         if (dr.log > dr.calls) for (p.active) |q| std.log.info("dflash2 round {d}: pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.pos, q.n, q.anchor, q.out.* });
         if (dr.calls % 1024 == 1023) std.log.info("dflash2: {d} block passes, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
         dr.calls += 1;
@@ -575,4 +656,7 @@ pub fn promptRun(tap_bytes: usize, ring: u64, taps: u64, start: usize, rows: usi
 
 test {
     _ = @import("dflash_test.zig");
+    _ = @import("dflash_block.zig");
+    _ = @import("dflash_select.zig");
+    _ = @import("cuda_lanes_dflash.zig");
 }

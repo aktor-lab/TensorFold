@@ -327,6 +327,20 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     dr.succ = try gpa.alloc(u16, df.VOCAB * df.RANK);
     errdefer gpa.free(dr.succ);
     @memcpy(std.mem.sliceAsBytes(dr.succ), try l.read("candidate_selector.successor_codebook", df.VOCAB * df.RANK * 2));
+    // Upload selector codebooks (~242.5 MiB) to device VRAM for GPU-resident df_select inside the fused draft graph.
+    // Falls back cleanly to host selectBatch on OOM (e.g. tight 16 GB cards).
+    const cb_bytes: u64 = @as(u64, df.VOCAB) * df.RANK * 2;
+    if (cuda.DeviceBuffer.alloc(d, 2 * cb_bytes)) |cb| {
+        var cbuf = cb;
+        if (cbuf.upload(0, std.mem.sliceAsBytes(dr.pred))) |_| {
+            if (cbuf.upload(cb_bytes, std.mem.sliceAsBytes(dr.succ))) |_| {
+                dr.codebooks = cbuf;
+                dr.pred_dev = cbuf.ptr;
+                dr.succ_dev = cbuf.ptr + cb_bytes;
+            } else |_| cbuf.free();
+        } else |_| cbuf.free();
+    } else |_| {}
+    errdefer if (dr.codebooks) |*cb| cb.free();
     if (dr.kit) |kit| {
         try kit.up.flush();
         kit.up.dropStage();
@@ -394,7 +408,7 @@ fn partBytes(dr: *const Drafter) u64 {
 const chunks: u64 = (df.VOCAB + 4095) / 4096;
 
 /// The scratch's pieces by name and bytes, `part` the linears' K-slice partials.
-fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [33]struct { []const u8, u64 } {
+fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [36]struct { []const u8, u64 } {
     const M: u64 = df.MAX_M;
     const C: u64 = df.MAX_CTX;
     return .{
@@ -406,7 +420,7 @@ fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [33]struct { []const u8
         .{ "taps_prefill", tap_rows * cfg.tapBytes() }, .{ "ids", M * 4 },                   .{ "bpos", M * 4 },                      .{ "rings", df.MAX_S * 8 },
         .{ "starts", df.MAX_S * 8 },                    .{ "froms", df.MAX_S * 8 },          .{ "cpos", C * 8 },                      .{ "crings", C * 8 },
         .{ "gtk", M * df.CW * 4 },                      .{ "pv", M * chunks * df.TOPK * 4 }, .{ "pi", M * chunks * df.TOPK * 4 },     .{ "pm", M * cfg.heads * df.CH * 4 },
-        .{ "pl", M * cfg.heads * df.CH * 4 },
+        .{ "pl", M * cfg.heads * df.CH * 4 },           .{ "plse", M * chunks * 2 * 4 },     .{ "tail_lse", M * 2 * 4 },              .{ "sel_out", df.MAX_S * (df.BLOCK - 1) * 8 },
     };
 }
 
@@ -439,8 +453,8 @@ fn carve(dr: *Drafter, d: *const cuda.Driver) !void {
     try d.check(d.api.cuMemsetD8_v2(dr.scratch.ptr, 0, at), "cuMemsetD8");
 }
 
-fn fieldNames() [33][]const u8 {
-    return .{ "x", "y", "y2", "dyn", "qkv", "q", "kb", "vb", "att", "a", "gu", "act", "g", "logits", "part", "cin", "c1", "ctx", "ckv", "taps_step", "taps_prefill", "ids", "bpos", "rings", "starts", "froms", "cpos", "crings", "gtk", "pv", "pi", "pm", "pl" };
+fn fieldNames() [36][]const u8 {
+    return .{ "x", "y", "y2", "dyn", "qkv", "q", "kb", "vb", "att", "a", "gu", "act", "g", "logits", "part", "cin", "c1", "ctx", "ckv", "taps_step", "taps_prefill", "ids", "bpos", "rings", "starts", "froms", "cpos", "crings", "gtk", "pv", "pi", "pm", "pl", "plse", "tail_lse", "sel_out" };
 }
 
 /// The drafter's config.json against the shapes this engine is built for (incoai/Qwen3.8-Flash-Next-DFlash2's).

@@ -16,6 +16,12 @@ pub fn select(dr: *const df.Drafter, i: usize, q: df.Req, p_rows: usize) void {
 
 /// Bit-exact selector reading `cand` and `gh` slices directly (optional software prefetch of `dr.succ` rows).
 pub fn selectSlice(dr: *const df.Drafter, cand: []const i32, gh: []const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool) void {
+    selectSliceLse(dr, cand, gh, null, i, q, p_rows, prefetch);
+}
+
+/// Host reference matching GPU `df_select`: when `tail_lse` is provided (`[M * 2]f32` of `(m_all, l_tail)`),
+/// calibrates top-16 softmax against the exact non-top-16 vocabulary tail mass.
+pub fn selectSliceLse(dr: *const df.Drafter, cand: []const i32, gh: []const f32, tail_lse: ?[]const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool) void {
     var prev: usize = q.anchor;
     const stride = if (dr.head64) p_rows else df.BLOCK;
     for (1..p_rows + 1) |t| {
@@ -44,10 +50,22 @@ pub fn selectSlice(dr: *const df.Drafter, cand: []const i32, gh: []const f32, i:
             sc[m] = @as(f32, @bitCast(blk[TOPK + m])) + dot;
             if (sc[m] > sc[best]) best = m;
         }
+        const top_s: f64 = @as(f64, sc[best]) / dr.temp;
+        var m_ref: f64 = top_s;
+        var tail_term: f64 = 0;
+        if (tail_lse) |tl| if (dr.temp == 1.0) {
+            const m_t: f64 = tl[2 * r];
+            const l_t: f64 = tl[2 * r + 1];
+            if (std.math.isFinite(m_t) and l_t > 0) {
+                m_ref = @max(top_s, m_t);
+                tail_term = l_t * @exp(m_t - m_ref);
+            }
+        };
         var z: f64 = 0;
-        for (sc) |x| z += @exp(@as(f64, x - sc[best]) / dr.temp);
+        for (sc) |x| z += @exp(@as(f64, x) / dr.temp - m_ref);
         q.out[t - 1] = @intCast(blk[best]);
-        q.probs[t - 1] = 1.0 / z;
+        const denom = z + tail_term;
+        q.probs[t - 1] = if (denom > 0) @exp(top_s - m_ref) / denom else 0;
         prev = @intCast(blk[best]);
     }
 }
@@ -169,4 +187,44 @@ pub fn selectBatch(dr: *const df.Drafter, cand: []const i32, gh: []const f32, ac
     }
     Worker.run(dr, cand, gh, active, p_rows, 0, @min(n, per));
     for (threads) |mt| if (mt) |t| t.join();
+}
+
+test "selectSliceLse calibrates top-16 probability against full-vocab tail_lse without altering chosen token" {
+    const alloc = std.testing.allocator;
+    const vocab_sub = 32;
+    const pred = try alloc.alloc(u16, vocab_sub * RANK);
+    defer alloc.free(pred);
+    const succ = try alloc.alloc(u16, vocab_sub * RANK);
+    defer alloc.free(succ);
+    @memset(pred, 0);
+    @memset(succ, 0);
+    const cand = try alloc.alloc(i32, CW);
+    defer alloc.free(cand);
+    const gh = try alloc.alloc(f32, RANK);
+    defer alloc.free(gh);
+    @memset(gh, 0);
+    for (0..TOPK) |m| {
+        cand[m] = @intCast(m);
+        cand[TOPK + m] = @bitCast(@as(f32, if (m == 0) 2.0 else 0.0));
+    }
+    var dr: df.Drafter = undefined;
+    dr.pred = pred;
+    dr.succ = succ;
+    dr.temp = 1.0;
+    dr.head64 = true;
+    var slot: df.Slot = undefined;
+    var out_no_lse: [df.BLOCK - 1]u32 = undefined;
+    var prob_no_lse: [df.BLOCK - 1]f64 = undefined;
+    var out_lse: [df.BLOCK - 1]u32 = undefined;
+    var prob_lse: [df.BLOCK - 1]f64 = undefined;
+    const q0: df.Req = .{ .slot = &slot, .pos = 1, .n = 0, .anchor = 0, .out = &out_no_lse, .probs = &prob_no_lse };
+    const q1: df.Req = .{ .slot = &slot, .pos = 1, .n = 0, .anchor = 0, .out = &out_lse, .probs = &prob_lse };
+    selectSliceLse(&dr, cand, gh, null, 0, q0, 1, false);
+    // Large residual vocab mass (m_t = 2.0, l_t = 10.0) should substantially reduce calibrated confidence.
+    const tl = [_]f32{ 2.0, 10.0 };
+    selectSliceLse(&dr, cand, gh, &tl, 0, q1, 1, false);
+    try std.testing.expectEqual(out_no_lse[0], out_lse[0]);
+    try std.testing.expect(prob_lse[0] < prob_no_lse[0] * 0.5);
+    const expected_z = 1.0 + 15.0 * @exp(-2.0) + 10.0;
+    try std.testing.expectApproxEqAbs(1.0 / expected_z, prob_lse[0], 1e-6);
 }

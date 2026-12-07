@@ -66,20 +66,25 @@ __device__ __forceinline__ void normRope(const __nv_bfloat16* x, const __nv_bflo
     const float nb = bf(tobf(bf(w[d + 64]) * bf(tobf(b * rinv))));
     const float inv = powf(theta, -(float)(2 * d) / HD);
     const float ang = (float)pos * inv;
-    const float c = cosf(ang), sn = sinf(ang);
+    // Double-precision 2*pi reduction + SFU __sincosf avoids Payne-Hanek 32 B stack frame in df_ctx_kv
+    // while preserving >21-bit accuracy before bf16 rounding.
+    const float ra = (float)((double)ang - 6.283185307179586476925286766559 * rint((double)ang * 0.15915494309189533576888376337251));
+    float sn, c;
+    __sincosf(ra, &sn, &c);
     out[d] = tobf(na * c - nb * sn);
     out[d + 64] = tobf(nb * c + na * sn);
 }
 }  // namespace
 
-// A target layer's residual, its 4 streams' mean (mode 1: stream 0), into column block slot.
+// A target layer's residual: 4 streams' mean (mode 0, stride 4*D), stream 0 (mode 1, stride 4*D),
+// or HC-readout mixed block input (mode 2, stride D), into column block slot.
 extern "C" __global__ void df_tap(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int slot, int mode) {
     glm_pdl::enter();
     const int r = blockIdx.x;
-    const __nv_bfloat16* xr = x + (long long)r * 4 * D;
+    const __nv_bfloat16* xr = x + (long long)r * (mode == 2 ? D : 4 * D);
     __nv_bfloat16* o = out + (long long)r * 5 * D + (long long)slot * D;
     for (int d = blockIdx.y * 1024 + threadIdx.x; d < colEnd(blockIdx.y); d += blockDim.x) {
-        if (mode == 1) {
+        if (mode != 0) {
             o[d] = xr[d];
             continue;
         }
@@ -418,6 +423,304 @@ extern "C" __global__ void __launch_bounds__(256) df_top16_merge(const float* __
     if (threadIdx.x < TOP) {
         out[r * 2 * TOP + threadIdx.x] = oi[threadIdx.x];
         out[r * 2 * TOP + TOP + threadIdx.x] = __float_as_int(ov[threadIdx.x]);
+    }
+}
+
+// Same top-16 extraction as df_top16_part, plus exact chunk log-sum-exp (m_c, l_c) into plse[2 * chunk_idx].
+// Streams row[0..n] (8 KiB, L1-resident) for csum to keep live register pressure identical to df_top16_part (0 spills).
+extern "C" __global__ void __launch_bounds__(256) df_top16_lse_part(
+        const __nv_bfloat16* __restrict__ logits, int cols, int offset,
+        float* __restrict__ pv, int* __restrict__ pi, float* __restrict__ plse) {
+    glm_pdl::enter();
+    constexpr int PER = CHUNK_COLS / 256, NW = 8, CAP = 256;
+    __shared__ unsigned long long wk[NW * TOP];
+    __shared__ unsigned long long ck[CAP];
+    __shared__ unsigned cv[CAP];
+    __shared__ unsigned long long tau;
+    __shared__ int count;
+    __shared__ int low[NW];
+    __shared__ float lse_m[NW];
+    __shared__ float lse_s[NW];
+    const int r = blockIdx.x, c0 = blockIdx.y * CHUNK_COLS;
+    const int n = min(CHUNK_COLS, cols - c0);
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    if (tid == 0) {
+        tau = 0;
+        count = 0;
+    }
+    const __nv_bfloat16* row = logits + (long long)r * cols + c0;
+    unsigned long long k[PER];
+    unsigned vb[PER];
+    int mn = 0x7fffffff;
+    float cmax = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const int j = i * 256 + tid;
+        k[i] = 0;
+        vb[i] = 0;
+        if (j < n) {
+            const float x = bf(row[j]);
+            const int id = offset + c0 + j;
+            if (x == x) mn = min(mn, id);
+            if (x == x && x > -INFINITY) {
+                k[i] = topKey(x, id);
+                vb[i] = __float_as_uint(x);
+                if (x < INFINITY) cmax = fmaxf(cmax, x);
+            }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) cmax = fmaxf(cmax, __shfl_xor_sync(0xffffffffu, cmax, o));
+    if (lane == 0) lse_m[w] = cmax;
+    unsigned long long tb = 0;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) tb = max(tb, k[i]);
+    unsigned none = 0;
+    sortDown32(tb, none, lane);
+    if (lane < TOP) wk[w * TOP + lane] = tb;
+    for (int o = 16; o > 0; o >>= 1) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o));
+    if (lane == 0) low[w] = mn;
+    __syncthreads();
+    if (tid < NW * TOP) {
+        const unsigned long long me = wk[tid];
+        if (me != 0) {
+            const int mine = tid / TOP;
+            int rank = tid % TOP;
+            for (int o = 0; o < NW; ++o) {
+                if (o == mine) continue;
+                const unsigned long long* l = wk + o * TOP;
+                int lo = 0, hi = TOP;
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (l[mid] > me) lo = mid + 1;
+                    else hi = mid;
+                }
+                rank += lo;
+            }
+            if (rank == TOP - 1) tau = me;
+        }
+    }
+    __syncthreads();
+    const unsigned long long t = tau;
+#pragma unroll
+    for (int i = 0; i < PER; ++i)
+        if (k[i] != 0 && k[i] >= t) {
+            const int at = atomicAdd(&count, 1);
+            ck[at] = k[i];
+            cv[at] = vb[i];
+        }
+    // Compute exact chunk exp sum from L1-resident row[0..n] after k[]/vb[] are dead.
+    float chunk_m = lse_m[0];
+#pragma unroll
+    for (int o = 1; o < NW; ++o) chunk_m = fmaxf(chunk_m, lse_m[o]);
+    float csum = 0.f;
+    if (isfinite(chunk_m)) {
+        for (int j = tid; j < n; j += 256) {
+            const float x = bf(row[j]);
+            if (isfinite(x)) csum += __expf(x - chunk_m);
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) csum += __shfl_xor_sync(0xffffffffu, csum, o);
+    if (lane == 0) lse_s[w] = csum;
+    __syncthreads();
+    if (w != 0) return;
+    if (lane == 0) {
+        float tot_s = 0.f;
+#pragma unroll
+        for (int o = 0; o < NW; ++o) tot_s += lse_s[o];
+        const long long cidx = (long long)r * gridDim.y + blockIdx.y;
+        plse[2 * cidx] = chunk_m;
+        plse[2 * cidx + 1] = tot_s;
+    }
+    const int C = count;
+    int lw = low[0];
+    for (int o = 1; o < NW; ++o) lw = min(lw, low[o]);
+    const long long base = ((long long)r * gridDim.y + blockIdx.y) * TOP;
+    if (C <= 32) {
+        unsigned long long key = lane < C ? ck[lane] : 0;
+        unsigned v = lane < C ? cv[lane] : 0;
+        sortDown32(key, v, lane);
+        if (lane < TOP) {
+            pv[base + lane] = key != 0 ? __uint_as_float(v) : -INFINITY;
+            pi[base + lane] = key != 0 ? keyId(key) : lw;
+        }
+        return;
+    }
+    for (int s = 0; s < TOP; ++s) {
+        unsigned long long best = 0;
+        int at = -1;
+        for (int i = lane; i < C; i += 32)
+            if (ck[i] > best) {
+                best = ck[i];
+                at = i;
+            }
+        unsigned long long m = best;
+        for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (m != 0 && best == m) {
+            pv[base + s] = __uint_as_float(cv[at]);
+            pi[base + s] = keyId(m);
+            ck[at] = 0;
+        }
+        if (m == 0 && lane == 0) {
+            pv[base + s] = -INFINITY;
+            pi[base + s] = lw;
+        }
+        __syncwarp();
+    }
+}
+
+// Merge chunk top-16 and exact chunk LSE into global top-16 + non-top-16 tail_lse (m_all, l_tail).
+extern "C" __global__ void __launch_bounds__(256) df_top16_lse_merge(
+        const float* __restrict__ pv, const int* __restrict__ pi, const float* __restrict__ plse,
+        int chunks, int* __restrict__ out, float* __restrict__ tail_lse) {
+    glm_pdl::enter();
+    __shared__ float sv[64 * TOP];
+    __shared__ int si[64 * TOP];
+    __shared__ float rv[8];
+    __shared__ int ri[16];
+    __shared__ float ov[TOP];
+    __shared__ int oi[TOP];
+    __shared__ float cm[64];
+    __shared__ float cs[64];
+    const int r = blockIdx.x, n = chunks * TOP;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        sv[j] = pv[(long long)r * n + j];
+        si[j] = pi[(long long)r * n + j];
+    }
+    if (threadIdx.x < chunks) {
+        const long long cidx = (long long)r * chunks + threadIdx.x;
+        cm[threadIdx.x] = plse[2 * cidx];
+        cs[threadIdx.x] = plse[2 * cidx + 1];
+    }
+    __syncthreads();
+    for (int t = 0; t < TOP; ++t) takeBest(sv, si, n, rv, ri, ov + t, oi + t);
+    if (threadIdx.x < TOP) {
+        out[r * 2 * TOP + threadIdx.x] = oi[threadIdx.x];
+        out[r * 2 * TOP + TOP + threadIdx.x] = __float_as_int(ov[threadIdx.x]);
+    }
+    if (threadIdx.x == 0) {
+        float m_all = -INFINITY;
+        for (int c = 0; c < chunks; ++c) m_all = fmaxf(m_all, cm[c]);
+        float l_all = 0.f;
+        float s16 = 0.f;
+        if (isfinite(m_all)) {
+            for (int c = 0; c < chunks; ++c) {
+                if (isfinite(cm[c]) && cs[c] > 0.f) l_all += cs[c] * __expf(cm[c] - m_all);
+            }
+            for (int t = 0; t < TOP; ++t) {
+                if (isfinite(ov[t])) s16 += __expf(ov[t] - m_all);
+            }
+        }
+        tail_lse[2 * r] = m_all;
+        tail_lse[2 * r + 1] = fmaxf(0.f, l_all - s16);
+    }
+}
+
+namespace {
+__device__ __forceinline__ float bf16bits(unsigned short bits) {
+    return __uint_as_float((unsigned int)bits << 16);
+}
+}  // namespace
+
+// GPU-resident DFlash2 codebook path selector (1 CTA of 512 threads = 16 warps per stream).
+// Reads stream anchor from block_ids[s * BLOCK], chains p_rows sequential picks using device pred/succ
+// codebooks (bf16 [VOCAB][256]) + tail_lse-calibrated softmax probabilities, and writes packed uint2
+// (token_id, float_bits(prob)) to sel_out[s * p_rows + d] for a single 56 B DtoH at c=1.
+extern "C" __global__ void __launch_bounds__(512) df_select(
+        const int* __restrict__ block_ids,
+        const int* __restrict__ cand,
+        const float* __restrict__ tail_lse,
+        const float* __restrict__ g,
+        const unsigned short* __restrict__ pred,
+        const unsigned short* __restrict__ succ,
+        int p_rows,
+        int row_stride,
+        int row_off,
+        float inv_temp,
+        uint2* __restrict__ sel_out) {
+    glm_pdl::enter();
+    constexpr int RANK = 256;
+    __shared__ __align__(16) float pg[RANK];
+    __shared__ float sc_sh[TOP];
+    __shared__ int prev_s;
+
+    const int s = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int d = 0; d < p_rows; ++d) {
+        const int r = s * row_stride + row_off + d;
+        const int prev = (d == 0) ? block_ids[s * BLOCK] : prev_s;
+        if (tid < RANK) {
+            pg[tid] = (prev >= 0 && prev != 0x7fffffff)
+                ? bf16bits(__ldg(pred + (long long)prev * RANK + tid)) * g[(long long)r * RANK + tid]
+                : 0.f;
+        }
+        __syncthreads();
+
+        const int id = cand[(long long)r * 2 * TOP + warp];
+        float dot = 0.f;
+        if (id >= 0 && id != 0x7fffffff) {
+            const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (long long)id * RANK) + lane);
+            const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
+            const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
+            dot = p0.x * bf16bits((unsigned short)(sv.x & 0xffffu))
+                + p0.y * bf16bits((unsigned short)(sv.x >> 16))
+                + p0.z * bf16bits((unsigned short)(sv.y & 0xffffu))
+                + p0.w * bf16bits((unsigned short)(sv.y >> 16))
+                + p1.x * bf16bits((unsigned short)(sv.z & 0xffffu))
+                + p1.y * bf16bits((unsigned short)(sv.z >> 16))
+                + p1.z * bf16bits((unsigned short)(sv.w & 0xffffu))
+                + p1.w * bf16bits((unsigned short)(sv.w >> 16));
+            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        }
+        if (lane == 0) {
+            sc_sh[warp] = __int_as_float(cand[(long long)r * 2 * TOP + TOP + warp]) + dot;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const int my_id = (lane < TOP) ? cand[(long long)r * 2 * TOP + lane] : 0x7fffffff;
+            const bool my_real = (lane < TOP) && (my_id >= 0 && my_id != 0x7fffffff);
+            const float my_sc = my_real ? sc_sh[lane] : -INFINITY;
+            float bv = my_sc;
+            int bi = my_id;
+            int bm = lane;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                const int om = __shfl_xor_sync(0xffffffffu, bm, o);
+                if (ov > bv || (ov == bv && om < bm)) {
+                    bv = ov;
+                    bi = oi;
+                    bm = om;
+                }
+            }
+            const float top_s = bv * inv_temp;
+            float m_ref = top_s;
+            float tail_term = 0.f;
+            if (tail_lse != nullptr && inv_temp == 1.0f) {
+                const float m_t = tail_lse[2 * r];
+                const float l_t = tail_lse[2 * r + 1];
+                if (isfinite(m_t) && l_t > 0.f) {
+                    m_ref = fmaxf(top_s, m_t);
+                    tail_term = l_t * __expf(m_t - m_ref);
+                }
+            }
+            float z16 = my_real ? __expf(my_sc * inv_temp - m_ref) : 0.f;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) z16 += __shfl_xor_sync(0xffffffffu, z16, o);
+            if (lane == 0) {
+                const float denom = z16 + tail_term;
+                const float prob = (bi >= 0 && bi != 0x7fffffff && denom > 0.f)
+                    ? (__expf(top_s - m_ref) / denom)
+                    : 0.f;
+                sel_out[s * p_rows + d] = make_uint2((unsigned int)bi, __float_as_uint(prob));
+                prev_s = bi;
+            }
+        }
+        if (d + 1 < p_rows) __syncthreads();
     }
 }
 

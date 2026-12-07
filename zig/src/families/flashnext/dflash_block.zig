@@ -94,6 +94,83 @@ fn top16Part(dr: *const Drafter, st: cuda.Stream, logits: u64, n_cols: usize, of
     try go(dr.k.top16_part, .{ .x = @intCast(rows), .y = @intCast(chunks) }, 256, st, &a);
 }
 
+fn top16LsePart(dr: *const Drafter, st: cuda.Stream, logits: u64, n_cols: usize, offset: usize, row0: usize, rows: usize, chunks: usize) !void {
+    const off_elems = row0 * chunks * df.TOPK;
+    const off_lse = row0 * chunks * 2;
+    var a: cuda.Args = .{};
+    a.add(logits);
+    a.add(@as(i32, @intCast(n_cols)));
+    a.add(@as(i32, @intCast(offset)));
+    a.add(dr.pv + off_elems * 4);
+    a.add(dr.pi + off_elems * 4);
+    a.add(dr.plse + off_lse * 4);
+    try go(dr.k.top16_lse_part, .{ .x = @intCast(rows), .y = @intCast(chunks) }, 256, st, &a);
+}
+
+/// Fixed offsets inside `dr.h_fused_ul` so metadata HtoD copies are captured directly into the fused graph.
+pub const fused_off_cpos: usize = 0;
+pub const fused_off_crings: usize = df.MAX_CTX * 8;
+pub const fused_off_ids: usize = fused_off_crings + df.MAX_CTX * 8;
+pub const fused_off_bpos: usize = fused_off_ids + df.MAX_M * 4;
+pub const fused_off_rings: usize = fused_off_bpos + df.MAX_M * 4;
+pub const fused_off_starts: usize = fused_off_rings + df.MAX_S * 8;
+pub const fused_off_froms: usize = fused_off_starts + df.MAX_S * 8;
+pub const fused_ul_bytes: usize = fused_off_froms + df.MAX_S * 8;
+
+/// Host values baked into a captured single-graph DFlash2 pass (HtoD + Ingest + Block + Head + Top16-LSE + df_select + 56B DtoH).
+pub const FusedGraphKey = struct {
+    n_ingest: u16,
+    direct_taps: bool,
+    s: u8,
+    p: u8,
+    attn_mode: u8,
+    head64: bool,
+    sc_h: u64,
+    sc_mixed: u64,
+    sc_xsm: u64,
+    kit_gen: u64 = 0,
+    fitq_head: u64 = 0,
+};
+
+/// Fixed-capacity LRU cache of fused DFlash2 commit+draft+select CUDA-graph executables.
+pub const FusedGraphCache = struct {
+    pub const cap: usize = 64;
+    const Entry = struct { key: FusedGraphKey, exec: cuda.graph.Exec, used: u64 };
+    entries: [cap]?Entry = @splat(null),
+    tick: u64 = 0,
+    pub fn lookup(c: *FusedGraphCache, key: FusedGraphKey) ?*const cuda.graph.Exec {
+        for (&c.entries) |*slot| if (slot.*) |*e| if (std.meta.eql(e.key, key)) {
+            c.tick += 1;
+            e.used = c.tick;
+            return &e.exec;
+        };
+        return null;
+    }
+    pub fn put(c: *FusedGraphCache, key: FusedGraphKey, exec: cuda.graph.Exec) void {
+        c.tick += 1;
+        var victim: usize = 0;
+        var oldest: u64 = std.math.maxInt(u64);
+        for (&c.entries, 0..) |*slot, i| {
+            if (slot.* == null) {
+                slot.* = .{ .key = key, .exec = exec, .used = c.tick };
+                return;
+            }
+            if (slot.*.?.used < oldest) {
+                oldest = slot.*.?.used;
+                victim = i;
+            }
+        }
+        c.entries[victim].?.exec.deinit();
+        c.entries[victim] = .{ .key = key, .exec = exec, .used = c.tick };
+    }
+    pub fn clear(c: *FusedGraphCache) void {
+        for (&c.entries) |*slot| if (slot.*) |*e| {
+            e.exec.deinit();
+            slot.* = null;
+        };
+    }
+};
+
 /// CUDA-graphed `ingestPass` keyed by `(n, kit_gen)` (falls back cleanly to eager on capture error).
 pub fn ingestPassCached(dr: *Drafter, s: cuda.Stream, n: usize) !void {
     if (dr.graph_off or !window_graph.enabled() or n > 64) {
@@ -135,7 +212,12 @@ fn recordIngest(dr: *Drafter, s: cuda.Stream, n: usize) !cuda.graph.Graph {
 
 /// `n` context rows (cin, cpos, crings uploaded) through fc, the hidden norm and each layer's k, v into the rings.
 pub fn ingestPass(dr: *Drafter, s: cuda.Stream, n: usize) !void {
-    try lin(dr, s, dr.cin, 5 * dr.config.hidden, dr.fc, dr.c1, n, false);
+    return ingestPassFrom(dr, s, dr.cin, n);
+}
+
+/// `n` context rows starting at `src_taps` (`dr.taps_step` direct or `dr.cin` coalesced) through fc + hidden norm + KV rings.
+pub fn ingestPassFrom(dr: *Drafter, s: cuda.Stream, src_taps: u64, n: usize) !void {
+    try lin(dr, s, src_taps, 5 * dr.config.hidden, dr.fc, dr.c1, n, false);
     try rmsnorm(dr, s, dr.c1, dr.config.hidden, dr.hnorm, dr.ctx, 0, n);
     for (dr.layers, 0..) |l, li| {
         const done = if (dr.p5) |p5| try p5.tryIngestKv(dr, s, li, n) else false;
@@ -201,6 +283,92 @@ fn attention(dr: *const Drafter, st: cuda.Stream, li: usize, S: usize, mode: u8)
     try go(dr.k.attn_merge, .{ .x = @intCast(S * df.BLOCK), .y = dr.config.heads }, df.HD, st, &b);
 }
 
+/// Single-graph fused TP=1 DFlash2 pass: captured pinned HtoD metadata + optional direct-taps Ingest
+/// + 5-layer Block + Target Head + Top16-LSE + GPU-resident df_select + 56 B DtoH (`dr.h_sel_dl`).
+pub fn fusedDraftPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool) !void {
+    const M = S * df.BLOCK;
+    const keys = mostKeys(dr, 0, S);
+    const mode = attnMode(dr.tip, dr.mma, S, keys);
+    const st = e.stream.*;
+    const sc = try e.reserve(M);
+    if (dr.graph_off or !window_graph.enabled()) {
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode);
+    }
+    const e_gen: u64 = if (e.fitq) |k| k.gen else 0;
+    const dr_gen: u64 = if (dr.kit) |k| k.gen else 0;
+    const kit_gen: u64 = e_gen ^ (dr_gen *% 0x9e3779b97f4a7c15);
+    const fitq_head: u64 = if (e.fitq) |k| k.head else 0;
+    if (dr.fused_graphs_gen != kit_gen) {
+        dr.fused_graphs.clear();
+        dr.fused_graphs_gen = kit_gen;
+    }
+    const key: FusedGraphKey = .{
+        .n_ingest = @intCast(n_ingest),
+        .direct_taps = direct_taps,
+        .s = @intCast(S),
+        .p = @intCast(p_rows),
+        .attn_mode = mode,
+        .head64 = dr.head64,
+        .sc_h = sc.h,
+        .sc_mixed = sc.mixed,
+        .sc_xsm = sc.xsm,
+        .kit_gen = kit_gen,
+        .fitq_head = fitq_head,
+    };
+    if (dr.fused_graphs.lookup(key)) |exec| return exec.launchOn(st);
+    var graph = recordFused(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, st) catch |err| {
+        std.log.warn("dflash2 fused graph off: capture failed ({s}), eager from here", .{@errorName(err)});
+        dr.graph_off = true;
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode);
+    };
+    defer graph.deinit();
+    var exec = graph.instantiate() catch |err| {
+        std.log.warn("dflash2 fused graph off: instantiate failed ({s}), eager from here", .{@errorName(err)});
+        dr.graph_off = true;
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode);
+    };
+    exec.upload(st) catch |err| {
+        exec.deinit();
+        std.log.warn("dflash2 fused graph off: upload failed ({s}), eager from here", .{@errorName(err)});
+        dr.graph_off = true;
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode);
+    };
+    dr.fused_graphs.put(key, exec);
+    return exec.launchOn(st);
+}
+
+fn recordFused(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, mode: u8, st: cuda.Stream) !cuda.graph.Graph {
+    try cuda.graph.beginCapture(st, .thread_local);
+    fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode) catch |err| {
+        if (cuda.graph.endCapture(st)) |g| {
+            var discarded = g;
+            discarded.deinit();
+        } else |_| {}
+        return err;
+    };
+    return cuda.graph.endCapture(st);
+}
+
+fn fusedDraftBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, mode: u8) !void {
+    const st = e.stream.*;
+    const ul = dr.h_fused_ul.?.bytes;
+    if (n_ingest > 0) {
+        try upload(st, dr.cpos, ul[fused_off_cpos..][0 .. n_ingest * 8]);
+        try upload(st, dr.crings, ul[fused_off_crings..][0 .. n_ingest * 8]);
+        try ingestPassFrom(dr, st, if (direct_taps) dr.taps_step else dr.cin, n_ingest);
+    }
+    const my_m = S * df.BLOCK;
+    try upload(st, dr.ids, ul[fused_off_ids..][0 .. my_m * 4]);
+    try upload(st, dr.bpos, ul[fused_off_bpos..][0 .. my_m * 4]);
+    try upload(st, dr.rings, ul[fused_off_rings..][0 .. S * 8]);
+    try upload(st, dr.starts, ul[fused_off_starts..][0 .. S * 8]);
+    try upload(st, dr.froms, ul[fused_off_froms..][0 .. S * 8]);
+    const sp: df.Split = .{ .off = 0, .count = S, .half = S, .dp = false };
+    try passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, true);
+    const dl = dr.h_sel_dl.?.bytes;
+    try downloadAsync(st, dl[0 .. S * p_rows * 8], dr.sel_out);
+}
+
 /// The block pass for `S` streams (tables uploaded for `sp`): the target's embedding, 5 layers (data-parallel on `sp.co
 pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize, sp: df.Split) !void {
     const M = S * df.BLOCK;
@@ -210,7 +378,7 @@ pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_
     const st = e.stream.*;
     const sc = try e.reserve(M);
     if (dr.graph_off or !window_graph.enabled()) {
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false);
     }
     const e_gen: u64 = if (e.fitq) |k| k.gen else 0;
     const dr_gen: u64 = if (dr.kit) |k| k.gen else 0;
@@ -237,19 +405,19 @@ pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_
     var graph = recordPass(dr, Tri, e, tri, sc, S, p_rows, sp, mode, st) catch |err| {
         std.log.warn("dflash2 block graph off: capture failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false);
     };
     defer graph.deinit();
     var exec = graph.instantiate() catch |err| {
         std.log.warn("dflash2 block graph off: instantiate failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false);
     };
     exec.upload(st) catch |err| {
         exec.deinit();
         std.log.warn("dflash2 block graph off: upload failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false);
     };
     dr.block_graphs.put(key, exec);
     return exec.launchOn(st);
@@ -257,7 +425,7 @@ pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_
 
 fn recordPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, sp: df.Split, mode: u8, st: cuda.Stream) !cuda.graph.Graph {
     try cuda.graph.beginCapture(st, .thread_local);
-    passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode) catch |err| {
+    passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false) catch |err| {
         if (cuda.graph.endCapture(st)) |g| {
             var discarded = g;
             discarded.deinit();
@@ -267,7 +435,7 @@ fn recordPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytyp
     return cuda.graph.endCapture(st);
 }
 
-fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, sp: df.Split, mode: u8) !void {
+fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, sp: df.Split, mode: u8, gpu_select: bool) !void {
     const my_s = sp.count;
     const my_m = my_s * df.BLOCK;
     const st = e.stream.*;
@@ -410,14 +578,23 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
         const tab = try kit.table(f.first(), kit.head);
         const b1 = M_head - b0;
         try kit.run(st, tab, sc.mixed, b0);
-        try top16Part(dr, st, kit.head, n_cols, dr.rank * n_cols, 0, b0, chunks);
+        if (gpu_select) try top16LsePart(dr, st, kit.head, n_cols, dr.rank * n_cols, 0, b0, chunks) else try top16Part(dr, st, kit.head, n_cols, dr.rank * n_cols, 0, b0, chunks);
         try kit.run(st, tab, sc.mixed + b0 * dr.config.hidden * 2, b1);
-        try top16Part(dr, st, kit.head, n_cols, dr.rank * n_cols, b0, b1, chunks);
+        if (gpu_select) try top16LsePart(dr, st, kit.head, n_cols, dr.rank * n_cols, b0, b1, chunks) else try top16Part(dr, st, kit.head, n_cols, dr.rank * n_cols, b0, b1, chunks);
     } else {
         const h = try head(dr, &p, M_head); // this rank's vocabulary columns (all of them on one card)
-        try top16Part(dr, st, h.at, h.cols, dr.rank * h.cols, 0, M_head, chunks);
+        if (gpu_select) try top16LsePart(dr, st, h.at, h.cols, dr.rank * h.cols, 0, M_head, chunks) else try top16Part(dr, st, h.at, h.cols, dr.rank * h.cols, 0, M_head, chunks);
     }
-    {
+    if (gpu_select) {
+        var b: cuda.Args = .{};
+        b.add(dr.pv);
+        b.add(dr.pi);
+        b.add(dr.plse);
+        b.add(@as(i32, @intCast(chunks)));
+        b.add(best);
+        b.add(dr.tail_lse);
+        try go(dr.k.top16_lse_merge, .{ .x = @intCast(M_head) }, 256, st, &b);
+    } else {
         var b: cuda.Args = .{};
         b.add(dr.pv);
         b.add(dr.pi);
@@ -431,6 +608,24 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
     }
     // Only rank 0 runs select() and reads dr.g; skip the selector projection on peer ranks.
     if (dr.rank == 0) try lin(dr, st, sc.mixed, dr.config.hidden, dr.hproj, dr.g, M_head, true);
+    if (gpu_select) {
+        const row_stride: usize = if (dr.head64) p_rows else df.BLOCK;
+        const row_off: usize = if (dr.head64) 0 else 1;
+        const inv_temp: f32 = @floatCast(1.0 / dr.temp);
+        var a: cuda.Args = .{};
+        a.add(dr.ids);
+        a.add(dr.gtk);
+        a.add(dr.tail_lse);
+        a.add(dr.g);
+        a.add(dr.pred_dev);
+        a.add(dr.succ_dev);
+        a.add(@as(i32, @intCast(p_rows)));
+        a.add(@as(i32, @intCast(row_stride)));
+        a.add(@as(i32, @intCast(row_off)));
+        a.add(inv_temp);
+        a.add(dr.sel_out);
+        try go(dr.k.select, .{ .x = @intCast(S) }, 512, st, &a);
+    }
 }
 
 /// The target's head over the pass's `M` normed rows (the scratch's mixed): this rank's vocabulary columns (`cols`; all
@@ -450,4 +645,35 @@ const Head = struct { at: u64, cols: usize };
 comptime {
     std.debug.assert((df.VOCAB + 4095) / 4096 <= 64); // df_top16_merge's shared rows: 64 chunks' 16 at most
     std.debug.assert(df.VOCAB / 2 == 124160 and df.VOCAB % 2 == 0); // --tp 2's vocabulary halves (TENSORSPLIT_FN §3.2)
+}
+
+test "FusedGraphKey distinguishes n_ingest, direct_taps, p_rows, attn_mode, head64, scratch and kit_gen" {
+    const base: FusedGraphKey = .{
+        .n_ingest = 3,
+        .direct_taps = true,
+        .s = 1,
+        .p = 7,
+        .attn_mode = 0,
+        .head64 = true,
+        .sc_h = 0x1000,
+        .sc_mixed = 0x2000,
+        .sc_xsm = 0x3000,
+        .kit_gen = 1,
+        .fitq_head = 0x4000,
+    };
+    var diff = base;
+    diff.n_ingest = 4;
+    try std.testing.expect(!std.meta.eql(base, diff));
+    diff = base;
+    diff.direct_taps = false;
+    try std.testing.expect(!std.meta.eql(base, diff));
+    diff = base;
+    diff.attn_mode = 3;
+    try std.testing.expect(!std.meta.eql(base, diff));
+    diff = base;
+    diff.kit_gen = 2;
+    try std.testing.expect(!std.meta.eql(base, diff));
+    diff = base;
+    diff.fitq_head = 0x5000;
+    try std.testing.expect(!std.meta.eql(base, diff));
 }

@@ -24,9 +24,10 @@ pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hoo
     const ahead = d.best_ahead;
     d.best_ahead = false;
     d.best_queued = false;
+    graph_tail.clearPinned();
     const has_tp2 = if (@hasField(@TypeOf(o.e.*), "tp2")) o.e.tp2 != null else false;
     if (graph_tail.on() and o.e.collective == null and !has_tp2) {
-        // the same copies and row best in the same order, inside the window's graph when it has one
+        // the same copies, row best, and pinned async DtoH in the same order, inside the window's graph when it has one
         var tail: graph_tail.Tail = .{};
         if (keeps) {
             tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = ple_tail_n * wide * 2 };
@@ -38,11 +39,15 @@ pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hoo
             tail.vocab = vocab;
             tail.rows = n;
             tail.best = d.best.ptr;
+            if (comptime @hasField(@TypeOf(o.e.*), "driver")) {
+                tail.best_dst = graph_tail.acquirePinned(o.e.driver);
+            }
         }
         var with = hooks;
         with.tail = &tail;
         try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, with);
         d.best_queued = ahead;
+        if (ahead and tail.best_dst != null) graph_tail.notePinned(d.best.ptr, n);
     } else {
         if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
         try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, hooks);
