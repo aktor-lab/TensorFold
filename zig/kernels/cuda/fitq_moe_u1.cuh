@@ -16,7 +16,7 @@ __device__ __forceinline__ void u1_init_pairs(const tf_fitq::MoePlan& p, int top
 // Single-row unit kernel: NW warps over k-tiles, compact NW*128*4 B reduction SMEM, exact gx_epi bit-for-bit.
 // On Blackwell (__CUDA_ARCH__ >= 1200), native hardware mma_u8 replaces software-emulated mma_u4 (KL=0.0).
 // MoeW metadata load is deferred to warp 0 epilogue to cut live registers across the k-loop.
-template <class Dec, bool DOWN, int NW, bool PIPE_T56, bool XS, bool SPLIT = false>
+template <class Dec, bool DOWN, int NW, bool PIPE_T56, bool XS, bool SPLIT = false, bool ALLOW_PIPE = true>
 __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int blk, int e,
                                         const int8_t* xrow, const float* xamax_p, const int* xsum_p,
                                         float* __restrict__ y, int ldy, int* sm,
@@ -24,12 +24,13 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
     using namespace tf_fitq;
     constexpr int W = Dec::WORDS, WCH = W / 4;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // On Blackwell (sm_120/sm_121), ptxas software-emulates mma_u4 via CALL+WARPSYNC+2x IMMA.U8; use native mma_u8.
     constexpr bool USE_U4 = false;
 #else
     constexpr bool USE_U4 = dec_fq10_u4<Dec>();
 #endif
     constexpr bool TWO_ACC = USE_U4 && dec_fq10_u4_twoacc<Dec>();
-    constexpr bool PIPE = (W <= 32) || (PIPE_T56 && W <= 48);
+    constexpr bool PIPE = ALLOW_PIPE && ((W <= 32) || (PIPE_T56 && W <= 48));
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
 
@@ -204,14 +205,14 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
     }
 }
 
-template <bool DOWN, int NW, bool PIPE_T56, bool XS, bool SPLIT = false>
+template <bool DOWN, int NW, bool PIPE_T56, bool XS, bool SPLIT = false, bool ALLOW_PIPE = true>
 __device__ __forceinline__ void u1_switch(int code, const tf_fitq::MoeSide& m, int pair, int blk, int e,
                                           const int8_t* xrow, const float* xamax_p,
                                           const int* xsum_p, float* y, int ldy, int* sm,
                                           int unit_idx = 0, int split_id = 0, int nsplits = 1) {
     using namespace tf_fitq;
 #define TF_FITQ_U1_CASE(ID, DEC) \
-    case ID: u1_body<DEC, DOWN, NW, PIPE_T56, XS, SPLIT>(m, pair, blk, e, xrow, xamax_p, xsum_p, y, ldy, sm, unit_idx, split_id, nsplits); break;
+    case ID: u1_body<DEC, DOWN, NW, PIPE_T56, XS, SPLIT, ALLOW_PIPE>(m, pair, blk, e, xrow, xamax_p, xsum_p, y, ldy, sm, unit_idx, split_id, nsplits); break;
     switch (code) {
         TF_FITQ_U1_CASE(0, SyAv4f4)
         TF_FITQ_U1_CASE(1, SyAvT2p5)
@@ -224,6 +225,19 @@ __device__ __forceinline__ void u1_switch(int code, const tf_fitq::MoeSide& m, i
         default: break;
     }
 #undef TF_FITQ_U1_CASE
+}
+
+// Fast-path switch specialized to t3p5 (3) and t4 (4) only (W <= 32, <=128 regs, 2-4 CTAs/SM on sm_120).
+template <bool DOWN, int NW, bool XS, bool ALLOW_PIPE = true>
+__device__ __forceinline__ void u1_switch_34(int code, const tf_fitq::MoeSide& m, int pair, int blk, int e,
+                                             const int8_t* xrow, const float* xamax_p,
+                                             const int* xsum_p, float* y, int ldy, int* sm) {
+    using namespace tf_fitq;
+    if (code == 3) {
+        u1_body<Fq10T3p5Gx, DOWN, NW, false, XS, false, ALLOW_PIPE>(m, pair, blk, e, xrow, xamax_p, xsum_p, y, ldy, sm);
+    } else if (code == 4) {
+        u1_body<Fq10T4Gx, DOWN, NW, false, XS, false, ALLOW_PIPE>(m, pair, blk, e, xrow, xamax_p, xsum_p, y, ldy, sm);
+    }
 }
 
 // Direct 1-row dispatch from pre-quantized xq (single_code >= 0 for uniform side, < 0 for mixed).
@@ -581,7 +595,8 @@ __device__ __forceinline__ void u1_gf_row_act512(const uint16_t* src, const uint
 }
 
 // Inline-fed 1-row dispatch (ACT_KIND: 0=rot_in gu, 1=SiLU+rot dn, 2=softcap SwiGLU+rot128 dn).
-template <bool DOWN, int NW, bool PIPE_T56, int BS, int ACT_KIND>
+template <bool DOWN, int NW, bool PIPE_T56, int BS, int ACT_KIND, bool ONLY_34 = false,
+          bool ALLOW_PIPE = !(DOWN && BS == 512 && NW >= 8)>
 __device__ __forceinline__ void run_u1_fed(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& m, float* y, int ldy,
                                            const MoeMix& mx, const tf_fitq::GxFeed& f, float gc, float uc, int topk,
                                            int single_code) {
@@ -611,8 +626,12 @@ __device__ __forceinline__ void run_u1_fed(const tf_fitq::MoePlan& p, const tf_f
         tf_fitq::gf_row_impl<BS, ACT_KIND, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
     }
     __syncthreads();
-    const int code = single_code >= 0 ? single_code : mx.code_at(mx.of[e]);
-    u1_switch<DOWN, NW, PIPE_T56, true, false>(code, m, pair, blk, e, fx, famax, fsum, y, ldy, sm);
+    const int code = single_code >= 0 ? single_code : int(mx.code_at(mx.of[e]));
+    if constexpr (ONLY_34) {
+        u1_switch_34<DOWN, NW, true, ALLOW_PIPE>(code, m, pair, blk, e, fx, famax, fsum, y, ldy, sm);
+    } else {
+        u1_switch<DOWN, NW, PIPE_T56, true, false, ALLOW_PIPE>(code, m, pair, blk, e, fx, famax, fsum, y, ldy, sm);
+    }
 }
 
 // Exact non-atomic split-K inline-fed 1-row dispatch (grid = topk * units * nsplits).
@@ -648,7 +667,7 @@ __device__ __forceinline__ void run_u1_fed_sk(const tf_fitq::MoePlan& p, const t
         tf_fitq::gf_row_impl<BS, ACT_KIND, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
     }
     __syncthreads();
-    const int code = single_code >= 0 ? single_code : mx.code_at(mx.of[e]);
+    const int code = single_code >= 0 ? single_code : int(mx.code_at(mx.of[e]));
     u1_switch<DOWN, NW, PIPE_T56, true, true>(code, m, pair, blk, e, fx, famax, fsum, y, ldy, sm, unit_idx, split_id, nsplits);
 }
 
