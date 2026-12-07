@@ -114,7 +114,13 @@ struct GxShared {
 };
 
 #ifndef GX_U4_ROWS
+// Blackwell (sm_120/sm_121) has no native m16n8k64.u4.u4 IMMA; ptxas emulates mma_u4 via a 36-insn
+// WARPSYNC+2xIMMA.U8 subroutine call, inflating register pressure and stalling 1..3-row experts.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define GX_U4_ROWS 0
+#else
 #define GX_U4_ROWS 3
+#endif
 #endif
 
 struct GxNoPre {
@@ -127,20 +133,21 @@ FQ_DEV void gx_warp(const Seg& s, int r0, int nt, int blk, int kt0, int kt1, int
     static_assert(XS || !XLATE, "XLATE reads the shared-memory rows");
     constexpr int W = Dec::WORDS, WCH = W / 4;
     const int g = lane >> 2, t = lane & 3;
+    constexpr bool USE_GX_U4 = dec_fq10_u4<Dec>() && (GX_U4_ROWS > 0);
     int acc[FJ][4];
-    int accs[dec_fq10_u4_twoacc<Dec>() ? FJ : 1][4];
+    int accs[(USE_GX_U4 && dec_fq10_u4_twoacc<Dec>()) ? FJ : 1][4];
 #pragma unroll
     for (int j = 0; j < FJ; ++j)
 #pragma unroll
         for (int r = 0; r < 4; ++r) acc[j][r] = 0;
-    if constexpr (dec_fq10_u4_twoacc<Dec>()) {
+    if constexpr (USE_GX_U4 && dec_fq10_u4_twoacc<Dec>()) {
 #pragma unroll
         for (int j = 0; j < FJ; ++j)
 #pragma unroll
             for (int r = 0; r < 4; ++r) accs[j][r] = 0;
     }
     const int slot = r0 + g;
-    const bool u4 = dec_fq10_u4<Dec>() && nt - r0 <= GX_U4_ROWS;
+    const bool u4 = USE_GX_U4 && nt - r0 <= GX_U4_ROWS;
     const U4Lane l(s, u4 ? nt - r0 : 0, lane, r0);
     const int8_t* xp = u4          ? l.xp
                        : slot < nt ? s.xq + size_t(s.tok_in ? s.tok_in[slot] : slot) * s.ldx + 16 * t
@@ -166,7 +173,7 @@ FQ_DEV void gx_warp(const Seg& s, int r0, int nt, int blk, int kt0, int kt1, int
     };
     auto load = [&](int kt, uint32_t (&w)[W], uint4& b) { loadw(kt, w); loadx(kt, b); };
     auto compute = [&](const uint32_t (&w)[W], const uint4& b) {
-        if constexpr (dec_fq10_u4<Dec>()) {
+        if constexpr (USE_GX_U4) {
             if (u4) return u4_fq10_tile_x<Dec>(acc, accs, w, l, b);
         }
 #pragma unroll
@@ -202,12 +209,66 @@ FQ_DEV void gx_warp(const Seg& s, int r0, int nt, int blk, int kt0, int kt1, int
             compute(wd[0], xrow(kt, bq[0]));
         }
     }
-    if constexpr (dec_fq10_u4<Dec>()) {
+    if constexpr (USE_GX_U4) {
         if (u4) {
-            if constexpr (dec_fq10_u4_twoacc<Dec>()) u4_fq10_fold<Dec>(acc, accs);
+            if constexpr (USE_GX_U4 && dec_fq10_u4_twoacc<Dec>()) u4_fq10_fold<Dec>(acc, accs);
             return u4_store(acc, red, nt - r0, lane);
         }
     }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const int col = 2 * t + c;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            *reinterpret_cast<int4*>(red + col * RSTR + ((16 * g + 4 * q) ^ rsw(col))) =
+                make_int4(acc[2 * q][c], acc[2 * q][2 + c], acc[2 * q + 1][c], acc[2 * q + 1][2 + c]);
+    }
+}
+
+
+// Single-weight-pass warp GEMM for 9..16 token rows on sm_120+: avoids re-reading expert weights
+// twice across r0=0 and r0=8 while reusing the same 16 KiB shared-memory reduction plane sequentially.
+template <class Dec>
+FQ_DEV void gx_warp16(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane,
+                      int (&acc0)[FJ][4], int (&acc1)[FJ][4]) {
+    constexpr int W = Dec::WORDS, WCH = W / 4;
+    const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int j = 0; j < FJ; ++j)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { acc0[j][r] = 0; acc1[j][r] = 0; }
+    const int8_t* xp0 = s.xq + size_t(s.tok_in ? s.tok_in[g] : g) * s.ldx + 16 * t;
+    const int slot1 = 8 + g;
+    const int8_t* xp1 = slot1 < nt ? s.xq + size_t(s.tok_in ? s.tok_in[slot1] : slot1) * s.ldx + 16 * t : fq_zero_x + 16 * t;
+    const uint4* base = reinterpret_cast<const uint4*>(s.w) + size_t(blk) * s.kt * WCH * 32 + lane;
+    uint32_t wd[W];
+#pragma unroll 1
+    for (int kt = kt0; kt < kt1; kt += kstep) {
+        const uint4* p = base + size_t(kt) * WCH * 32;
+#pragma unroll
+        for (int c = 0; c < WCH; ++c) {
+            const uint4 v = ldg_stream16(p + c * 32);
+            wd[4 * c] = v.x; wd[4 * c + 1] = v.y; wd[4 * c + 2] = v.z; wd[4 * c + 3] = v.w;
+        }
+        const uint4 b0 = ldg_b16(xp0 + kt * KSPAN);
+        const uint4 b1 = ldg_b16(xp1 + kt * KSPAN);
+#pragma unroll
+        for (int f = 0; f < FF; ++f) {
+            const uint32_t b00 = f ? b0.z : b0.x, b01 = f ? b0.w : b0.y;
+            const uint32_t b10 = f ? b1.z : b1.x, b11 = f ? b1.w : b1.y;
+#pragma unroll
+            for (int j = 0; j < FJ; ++j) {
+                uint32_t a[4];
+                tile_regs<Dec>(wd, j, f, a);
+                mma_u8(acc0[j], a, b00, b01);
+                mma_u8(acc1[j], a, b10, b11);
+            }
+        }
+    }
+}
+
+FQ_DEV void gx_store_acc(const int (&acc)[FJ][4], int* red, int lane) {
+    const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
         const int col = 2 * t + c;

@@ -99,11 +99,29 @@ extern "C" __global__ void __launch_bounds__(1024) tf_fitq_moe_split(MoePlan p, 
 
 #define TF_FITQ_GX_LB __launch_bounds__(32 * tf_fitq::GX_WARPS)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define TF_FITQ_GX_LB_NIB __launch_bounds__(32 * tf_fitq::GX_WARPS)
+#define TF_FITQ_GX_LB_NIB __launch_bounds__(32 * tf_fitq::GX_WARPS, tf_fitq::GX_NIB_CTAS)
+#define TF_FITQ_GX_LB_NIB_T4GU __launch_bounds__(32 * tf_fitq::GX_WARPS, 3)
+#define TF_FITQ_GX_LB_VNIB __launch_bounds__(32 * tf_fitq::GX_WARPS)
 #else
 #define TF_FITQ_GX_LB_NIB __launch_bounds__(32 * tf_fitq::GX_WARPS, tf_fitq::GX_NIB_CTAS)
+#define TF_FITQ_GX_LB_NIB_T4GU __launch_bounds__(32 * tf_fitq::GX_WARPS, tf_fitq::GX_NIB_CTAS)
+#define TF_FITQ_GX_LB_VNIB __launch_bounds__(32 * tf_fitq::GX_WARPS, tf_fitq::GX_NIB_CTAS)
 #endif
 
+#define TF_FITQ_MOE_GX2(NAME, DEC, LB_GU, LB_DN)                                                                       \
+    extern "C" __global__ void LB_GU tf_fitq_moe_gu_##NAME(MoePlan p, MoeSide gu) {                                    \
+        tf_fitq::gx_body<tf_fitq::DEC, false>(p, gu, nullptr, 0);                                                      \
+    }                                                                                                                  \
+    extern "C" __global__ void LB_DN tf_fitq_moe_dn_##NAME(MoePlan p, MoeSide dn, float* y, int ldy) {                 \
+        tf_fitq::gx_body<tf_fitq::DEC, true>(p, dn, y, ldy);                                                           \
+    }                                                                                                                  \
+    extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_gu_##NAME##_f512(MoePlan p, MoeSide gu, tf_fitq::GxFeed f) {  \
+        tf_fitq::gx_body<tf_fitq::DEC, false, 512, false>(p, gu, nullptr, 0, f);                                       \
+    }                                                                                                                  \
+    extern "C" __global__ void TF_FITQ_GX_LB tf_fitq_moe_dn_##NAME##_f128(MoePlan p, MoeSide dn, float* y, int ldy,    \
+                                                                          tf_fitq::GxFeed f) {                         \
+        tf_fitq::gx_body<tf_fitq::DEC, true, 128, false>(p, dn, y, ldy, f);                                            \
+    }
 #define TF_FITQ_MOE_GX(NAME, DEC, LB)                                                                                  \
     extern "C" __global__ void LB tf_fitq_moe_gu_##NAME(MoePlan p, MoeSide gu) {                                       \
         tf_fitq::gx_body<tf_fitq::DEC, false>(p, gu, nullptr, 0);                                                      \
@@ -122,7 +140,7 @@ TF_FITQ_MOE_GX(t2, SyAv4f4, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GX(t2p5, SyAvT2p5, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GX(t3, SyAvT3, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GX(t3p5, Fq10T3p5Gx, TF_FITQ_GX_LB_NIB)
-TF_FITQ_MOE_GX(t4, Fq10T4Gx, TF_FITQ_GX_LB_NIB)
+TF_FITQ_MOE_GX2(t4, Fq10T4Gx, TF_FITQ_GX_LB_NIB_T4GU, TF_FITQ_GX_LB_NIB)
 TF_FITQ_MOE_GX(t5, Fq10T5Gx, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GX(t6, Fq10T6Gx, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GX(plain8, T8, TF_FITQ_GX_LB)
@@ -137,8 +155,8 @@ TF_FITQ_MOE_GX(plain8, T8, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GXV(t2, SyAv4f4, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GXV(t2p5, SyAvT2p5, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GXV(t3, SyAvT3, TF_FITQ_GX_LB)
-TF_FITQ_MOE_GXV(t3p5, Fq10T3p5Gx, TF_FITQ_GX_LB_NIB)
-TF_FITQ_MOE_GXV(t4, Fq10T4Gx, TF_FITQ_GX_LB_NIB)
+TF_FITQ_MOE_GXV(t3p5, Fq10T3p5Gx, TF_FITQ_GX_LB_VNIB)
+TF_FITQ_MOE_GXV(t4, Fq10T4Gx, TF_FITQ_GX_LB_VNIB)
 TF_FITQ_MOE_GXV(t5, Fq10T5Gx, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GXV(t6, Fq10T6Gx, TF_FITQ_GX_LB)
 TF_FITQ_MOE_GXV(plain8, T8, TF_FITQ_GX_LB)

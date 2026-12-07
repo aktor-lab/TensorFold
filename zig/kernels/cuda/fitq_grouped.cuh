@@ -500,6 +500,44 @@ FQ_DEV void gx_vbody(const MoePlan& p, const MoeSide& m, float* __restrict__ y, 
     for (; u < total; u += gridDim.x, b ^= 1) {
         const Seg& s = sh.seg[b];
         const int nt = s.ntok, blk = u - s.unit0, first = sh.first[b];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        if constexpr (dec_fq10_u4<Dec>() && NW == GX_WARPS && !PIPE && Dec::WORDS <= 32) {
+            if (nt > 8) {
+                int acc0[FJ][4], acc1[FJ][4];
+                gx_warp16<Dec>(s, nt, blk, w, s.kt, NW, lane, acc0, acc1);
+                gx_store_acc(acc0, red + w * PL, lane);
+                __syncthreads();
+                for (int n = w; n < 8; n += NW) {
+                    int4 v = make_int4(0, 0, 0, 0);
+#pragma unroll
+                    for (int k = 0; k < NW; ++k) {
+                        const int4 q = *reinterpret_cast<const int4*>(red + k * PL + n * RSTR + ((4 * lane) ^ rsw(n)));
+                        v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                    }
+                    if constexpr (DOWN) gx_epi(s, blk, n, n, lane, v, y + size_t(p.members[first + n]) * ldy);
+                    else gx_epi(s, blk, n, s.tok_in[n], lane, v, nullptr);
+                }
+                __syncthreads();
+                gx_store_acc(acc1, red + w * PL, lane);
+                __syncthreads();
+                const int un = u + gridDim.x;
+                if (un < total) fill(un, b ^ 1);
+                const int nr = nt - 8;
+                for (int n = w; n < nr; n += NW) {
+                    int4 v = make_int4(0, 0, 0, 0);
+#pragma unroll
+                    for (int k = 0; k < NW; ++k) {
+                        const int4 q = *reinterpret_cast<const int4*>(red + k * PL + n * RSTR + ((4 * lane) ^ rsw(n)));
+                        v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
+                    }
+                    if constexpr (DOWN) gx_epi(s, blk, 8 + n, 8 + n, lane, v, y + size_t(p.members[first + 8 + n]) * ldy);
+                    else gx_epi(s, blk, 8 + n, s.tok_in[8 + n], lane, v, nullptr);
+                }
+                __syncthreads();
+                continue;
+            }
+        }
+#endif
         for (int r0 = 0; r0 < nt; r0 += 8) {
             gx_warp<Dec, false, GxNoPre, false, PIPE>(s, r0, nt, blk, w, s.kt, NW, lane, red + w * PL);
             __syncthreads();
