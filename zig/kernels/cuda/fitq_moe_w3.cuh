@@ -22,9 +22,9 @@ struct Pre4W3 {
 
 struct Pre8W3 {
     static constexpr int TOK = 128, CK = 64, BROW = 64, STAGES = 3;
-    static constexpr int W_T3P5 = 6 * 512;      // 3072 B
-    static constexpr int W_T4 = 7 * 512;        // 3584 B
-    static constexpr int W_T5 = 10 * 512;       // 5120 B
+    static constexpr int W_T3P5 = (Fq10T3p5::WORDS / 4) * 512; // 7 * 512 = 3584 B
+    static constexpr int W_T4 = (Fq10T4::WORDS / 4) * 512;     // 8 * 512 = 4096 B
+    static constexpr int W_T5 = (Fq10T5::WORDS / 4) * 512;     // 10 * 512 = 5120 B
     static constexpr int W_MAX_T6 = 12 * 512;   // 6144 B
     static constexpr int W_MAX_ALL = 16 * 512;  // 8192 B
     static constexpr int B_BYTES = TOK * BROW;  // 8192 B
@@ -32,8 +32,8 @@ struct Pre8W3 {
     static constexpr int STAGE_ALL = W_MAX_ALL + B_BYTES;  // 16384 B
     static constexpr int TOK_OFF_T6 = STAGES * STAGE_T6;   // 43008 B
     static constexpr int TOK_OFF_ALL = STAGES * STAGE_ALL; // 49152 B
-    static constexpr int SMEM_T3P5 = STAGES * (W_T3P5 + B_BYTES) + TOK * 12; // 35328 B (34.5 KiB -> occ=2 sm_120)
-    static constexpr int SMEM_T4 = STAGES * (W_T4 + B_BYTES) + TOK * 12;     // 36864 B (36.0 KiB -> occ=2 sm_120)
+    static constexpr int SMEM_T3P5 = STAGES * (W_T3P5 + B_BYTES) + TOK * 12; // 36864 B (36.0 KiB -> occ=2 sm_120)
+    static constexpr int SMEM_T4 = STAGES * (W_T4 + B_BYTES) + TOK * 12;     // 38400 B (37.5 KiB -> occ=2 sm_120)
     static constexpr int SMEM_T5 = STAGES * (W_T5 + B_BYTES) + TOK * 12;     // 41472 B (40.5 KiB -> occ=2 sm_120)
     static constexpr int SMEM_T6 = TOK_OFF_T6 + TOK * 12;  // 44544 B (43.5 KiB -> occ=2 sm_86, occ=3 sm_80)
     static constexpr int SMEM_ALL = TOK_OFF_ALL + TOK * 12;// 50688 B (49.5 KiB -> occ=2 sm_86/sm_80)
@@ -312,6 +312,7 @@ template <class Dec, bool SCATTER, int W_MAX = Pre8W3::W_MAX_T6, bool UNI = fals
 FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __restrict__ y_f32, int ldy,
                          const int* __restrict__ members, const uint16_t* __restrict__ hdn_base) {
     constexpr int TOK = 128, BROW = 64, STAGES = 3;
+    static_assert(W_MAX >= (Dec::WORDS / 4) * 512, "Pre8W3 W_MAX smaller than compressed weight tile");
     constexpr int B_BYTES = TOK * BROW;
     constexpr int STAGE = W_MAX + B_BYTES;
     constexpr int TOK_OFF = STAGES * STAGE;

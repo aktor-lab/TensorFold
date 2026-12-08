@@ -100,7 +100,7 @@ fn pre8UniIndex(c: Code) ?usize {
 }
 
 pub fn pre8UniShared(idx: usize) u32 {
-    const sh = [3]u32{ 35328, 36864, 41472 };
+    const sh = [3]u32{ 36864, 38400, 41472 };
     return sh[idx];
 }
 
@@ -436,8 +436,8 @@ test "fitq_rf: pre8UniIndex and pre8UniShared fit 2 CTAs/SM within 99 KiB Blackw
     try t.expectEqual(@as(?usize, null), pre8UniIndex(.t3));
     try t.expectEqual(@as(?usize, null), pre8UniIndex(.t6));
     try t.expectEqual(@as(?usize, null), pre8UniIndex(.plain8));
-    try t.expectEqual(@as(u32, 35328), pre8UniShared(0));
-    try t.expectEqual(@as(u32, 36864), pre8UniShared(1));
+    try t.expectEqual(@as(u32, 36864), pre8UniShared(0));
+    try t.expectEqual(@as(u32, 38400), pre8UniShared(1));
     try t.expectEqual(@as(u32, 41472), pre8UniShared(2));
     for (0..3) |i| {
         try t.expect(pre8UniShared(i) <= 49152);
