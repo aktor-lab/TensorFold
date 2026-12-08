@@ -244,6 +244,7 @@ pub const readout_w8192 = struct {
     const v_xqu: u32 = 2 * chunk * xqs; // 8,704
     const v_min_grid: u32 = 144; // 128 down/up + >=16 tail CTAs
     pub const smem_most: u32 = 48 * 1024;
+    pub const pdl_dn_smem: u32 = 64 * 1024;
 };
 
 /// fn_hro::Args, field for field.
@@ -404,37 +405,37 @@ pub fn hcReadout(g: *const Glue, s: cuda.Stream, code: cuda.fitq.Code, a: Readou
     if (v) at.scratch += readout.v_at;
     var args: cuda.Args = .{};
     args.add(at);
-    if (w8192 and !v and g.pdl) {
+    if (w8192 and !v and g.pdl and a.rows <= 8 and (a.tail_w == 0 or a.tail_sk >= 2)) {
         return hcReadoutW8192Pdl(g, s, &args, at);
     }
     const f = if (w8192) (if (v) g.f.readout_v8_w8192 else g.f.readout_p8_w8192) else (if (v) g.f.readout_v8 else g.f.readout_p8);
     try cuda.launch.launch(f, readoutConfig(p, v), s, &args);
 }
 
-/// Non-cooperative zero-spin PDL 3-kernel pipeline for wide=8192, low=256 decode (1..16 rows, sm_90+).
+/// Non-cooperative PDL 3-kernel pipeline for wide=8192, low=256 decode (1..8 rows, sm_90+ / sm_120).
+/// Uses 2-CTA/row prod2 + 8-split dn8_s8 (64 KiB SMEM, SMEM-preloaded tail, single barrier + SMEM act->rot256) + 64-CTA up8.
 fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: ReadoutArgs) !void {
     const rows: u32 = @intCast(a.rows);
-    const small: bool = rows <= 8;
     const n_tail: u32 = if (a.tail_w != 0) @intCast(a.tail_sk) else 0;
-    // Kernel 1: prod (1 CTA/row, 512t, 32 KiB SMEM, 0 global barriers, 0 bank conflicts)
-    try cuda.launch.launch(g.f.w8192_prod, .{
-        .grid = .{ .x = rows },
+    // Kernel 1: prod2 (2 CTAs/row, 256t, 16 KiB SMEM, 0 bank conflicts, preloaded nscale)
+    try cuda.launch.launch(g.f.w8192_prod2, .{
+        .grid = .{ .x = 2 * rows },
+        .block = .{ .x = 256 },
+        .shared = 16 * 1024,
+        .pdl = true,
+    }, s, args);
+    // Kernel 2: dn8_s8 + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail (16 dn CTAs + n_tail, 512t, 64 KiB SMEM)
+    try cuda.launch.launch(g.f.w8192_dn8_s8, .{
+        .grid = .{ .x = 16 + n_tail },
         .block = .{ .x = 512 },
-        .shared = 32 * 1024,
+        .shared = readout_w8192.pdl_dn_smem,
         .pdl = true,
     }, s, args);
-    // Kernel 2: dn + act + up_rot256 + tail (S_DN=32 -> 64 dn CTAs + n_tail, 128t, 16/32 KiB SMEM)
-    try cuda.launch.launch(if (small) g.f.w8192_dn8_s32 else g.f.w8192_dn16_s32, .{
-        .grid = .{ .x = 64 + n_tail },
-        .block = .{ .x = 128 },
-        .shared = if (small) 16 * 1024 else 32 * 1024,
-        .pdl = true,
-    }, s, args);
-    // Kernel 3: up + fused mix + warp-shuffle xsm (64 CTAs, 128t, 16/32 KiB SMEM)
-    try cuda.launch.launch(if (small) g.f.w8192_up8 else g.f.w8192_up16, .{
+    // Kernel 3: up8 + fused mix + warp-shuffle xsm (64 CTAs, 128t, 16 KiB SMEM)
+    try cuda.launch.launch(g.f.w8192_up8, .{
         .grid = .{ .x = 64 },
         .block = .{ .x = 128 },
-        .shared = if (small) 16 * 1024 else 32 * 1024,
+        .shared = 16 * 1024,
         .pdl = true,
     }, s, args);
 }

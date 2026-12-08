@@ -124,6 +124,12 @@ pub const Glue = struct {
                 try g.f.readout_v8_w8192.setAttribute(.preferred_shared_memory_carveout, 100);
                 g.hro_w8192 = try feed_.readoutPlanW8192(g.f.readout_p8_w8192, g.f.readout_v8_w8192, .plain8, @intCast(@max(sms, 1)));
             }
+            if (g.pdl and smem_optin >= @as(c_int, @intCast(feed_.readout_w8192.pdl_dn_smem))) {
+                try g.f.w8192_dn8_s8.allowDynamicShared(feed_.readout_w8192.pdl_dn_smem);
+                try g.f.w8192_dn8_s8.setAttribute(.preferred_shared_memory_carveout, 100);
+            } else {
+                g.pdl = false;
+            }
         }
         return g;
     }
