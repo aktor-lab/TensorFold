@@ -69,6 +69,8 @@ pub const Glue = struct {
     hro_w8192: ?feed_.ReadoutPlan = null,
     /// True on sm_80+ where flashnext_hc_bf16.cuh's cp.async / ldmatrix kernels are built and configured.
     bf16_hc_fast: bool = false,
+    /// True on sm_90+ where programmatic dependent launches (PDL) are supported.
+    pdl: bool = false,
     /// The device's multiprocessors (fn_hc_dense_mix_lut's grid).
     sms: u32 = 1,
 
@@ -99,6 +101,7 @@ pub const Glue = struct {
         try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
         g.sms = @intCast(@max(sms, 1));
         g.bf16_hc_fast = major >= 8;
+        g.pdl = major >= 9;
         if (g.bf16_hc_fast) {
             for ([_]cuda.Function{ g.f.bf16_dn8_act, g.f.bf16_dn8, g.f.bf16_dn16, g.f.bf16_up32_mix, g.f.bf16_up32 }) |f| {
                 try f.setAttribute(.preferred_shared_memory_carveout, 100);

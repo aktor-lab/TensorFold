@@ -404,8 +404,39 @@ pub fn hcReadout(g: *const Glue, s: cuda.Stream, code: cuda.fitq.Code, a: Readou
     if (v) at.scratch += readout.v_at;
     var args: cuda.Args = .{};
     args.add(at);
+    if (w8192 and !v and g.pdl) {
+        return hcReadoutW8192Pdl(g, s, &args, at);
+    }
     const f = if (w8192) (if (v) g.f.readout_v8_w8192 else g.f.readout_p8_w8192) else (if (v) g.f.readout_v8 else g.f.readout_p8);
     try cuda.launch.launch(f, readoutConfig(p, v), s, &args);
+}
+
+/// Non-cooperative zero-spin PDL 3-kernel pipeline for wide=8192, low=256 decode (1..16 rows, sm_90+).
+fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: ReadoutArgs) !void {
+    const rows: u32 = @intCast(a.rows);
+    const small: bool = rows <= 8;
+    const n_tail: u32 = if (a.tail_w != 0) @intCast(a.tail_sk) else 0;
+    // Kernel 1: prod (1 CTA/row, 512t, 32 KiB SMEM, 0 global barriers, 0 bank conflicts)
+    try cuda.launch.launch(g.f.w8192_prod, .{
+        .grid = .{ .x = rows },
+        .block = .{ .x = 512 },
+        .shared = 32 * 1024,
+        .pdl = true,
+    }, s, args);
+    // Kernel 2: dn + act + up_rot256 + tail (S_DN=32 -> 64 dn CTAs + n_tail, 128t, 16/32 KiB SMEM)
+    try cuda.launch.launch(if (small) g.f.w8192_dn8_s32 else g.f.w8192_dn16_s32, .{
+        .grid = .{ .x = 64 + n_tail },
+        .block = .{ .x = 128 },
+        .shared = if (small) 16 * 1024 else 32 * 1024,
+        .pdl = true,
+    }, s, args);
+    // Kernel 3: up + fused mix + warp-shuffle xsm (64 CTAs, 128t, 16/32 KiB SMEM)
+    try cuda.launch.launch(if (small) g.f.w8192_up8 else g.f.w8192_up16, .{
+        .grid = .{ .x = 64 },
+        .block = .{ .x = 128 },
+        .shared = if (small) 16 * 1024 else 32 * 1024,
+        .pdl = true,
+    }, s, args);
 }
 
 /// fn_hc_reduce_act_fitq's inject gates alone: `tsk` K slices of the exact tail's `t` columns into inj [rows][streams].
