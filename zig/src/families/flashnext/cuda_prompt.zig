@@ -157,6 +157,8 @@ pub const Engine = struct {
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
     /// A FITQ folder's kernels, uploads and the pass's planned tables (null: affine, ModelOpt or BF16 weights).
     fitq: ?*fitq_proj.Kit = null,
+    /// True when Phase 1 sm_120 FITQ GPU<->CPU expert offload is active (disables trunk CUDA graphs; 0% overhead when false).
+    fitq_offload: bool = false,
     /// A FITQ engine's loaded MTP head (set by mtp.Head before the first reserve), planned beside the trunk's calls.
     mtp_plan: ?@import("cuda_fitq_pass.zig").Head = null,
     /// TF_FLASHNEXT_DEVICE_ARGMAX, read at load: a round asked for ids takes them from the card (cuda_round_argmax.zig)
@@ -195,6 +197,7 @@ pub const Engine = struct {
         e.device_argmax = round_argmax.on();
         e.round_ids = null;
         e.rollback_pending = false;
+        e.fitq_offload = false;
         e.ngram_dev = null;
         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
         e.model_dir = try gpa.dupe(u8, model_dir);
@@ -255,7 +258,10 @@ pub const Engine = struct {
         e.heads = e.layers[0].heads;
         for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
         if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
-        if (e.fitq) |k| try ahead.finishUploads(k); // the layers' queued transfers and repacks done (a failure shows he
+        if (e.fitq) |k| {
+            try ahead.finishUploads(k); // the layers' queued transfers and repacks done (a failure shows here)
+            if (k.experts.offload_pool) |p| p.finishLoad();
+        }
         steps.end();
         const cached = ahead.resident(gpa, &e.store);
         e.store.loaded(); // every layer is on the device: no pinned staging, borrowed plane or open shard while serving
@@ -306,6 +312,7 @@ pub const Engine = struct {
         e.batch_k.deinit();
         if (e.ngram_dev) |*x| x.deinit(); // unmapped before the table it maps
         e.ngram.deinit();
+        if (e.fitq) |k| if (k.experts.offload_pool) |p| p.flushTelemetryAndSave();
         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
         e.head_q.free();
         e.mixer.free();
@@ -386,6 +393,7 @@ pub const Engine = struct {
 
     /// Graphs at all here: on one GPU, or at two ranks when the step's exchanges are graph nodes (never over NCCL).
     pub fn graphable(e: *const Engine) bool {
+        if (e.fitq_offload) return false;
         return !e.ranked() or e.capturable();
     }
 
@@ -396,6 +404,7 @@ pub const Engine = struct {
 
     /// Step graphs on undrafted rounds (cuda_round_graph.zig): no pockets; at two ranks only over a capturable exchange
     pub fn roundGraphs(e: *const Engine) bool {
+        if (e.fitq_offload) return false;
         return e.pockets.mask() == 0 and (e.layers[0].dense_cut == null or e.capturable()) and round_graph.on(if (e.ranked()) 2 else 1, e.capturable());
     }
 

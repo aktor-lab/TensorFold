@@ -242,6 +242,37 @@ pub fn upload(u: *Uploads, store: anytype, name: []const u8, n: usize, k: usize)
     return .{ .m = m, .isign = if (a.signs) |sr| try u.signsOf(r.sign_in.?, sr) else 0 };
 }
 
+/// Repack record `name` [n, k] on GPU into temporary reusable `repack_dev` and copy the repacked weight tiles
+/// asynchronously into pinned host memory `dst_w` while copying `s_row` and `out_signs` directly to host memory.
+/// Used by `cuda_fitq_offload.zig` to populate pinned host banks without allocating full expert VRAM.
+pub fn uploadToPinned(u: *Uploads, store: anytype, name: []const u8, n: usize, k: usize, repack_dev: *?cuda.DeviceBuffer, dst_w: []u8, dst_srow: []u8, dst_osign: []u8) !Fq {
+    const t0 = pipe_mod.nowNs();
+    defer {
+        u.records += 1;
+        u.upload_ns += pipe_mod.nowNs() - t0;
+    }
+    const a = try admit(store, name, n, k);
+    const r = a.r;
+    const n32: u32 = @intCast(n);
+    const k32: u32 = @intCast(k);
+    const w_bytes = try fq.layout(a.code, n32, k32);
+    if (dst_w.len != w_bytes or dst_srow.len != r.parts.s_row.len or dst_osign.len != r.parts.out_signs.len) return error.UnexpectedTensor;
+    if (repack_dev.* == null or repack_dev.*.?.len < w_bytes) {
+        try u.stream.synchronize();
+        if (repack_dev.*) |*old| old.free();
+        repack_dev.* = try cuda.DeviceBuffer.alloc(u.d, w_bytes);
+    }
+    const part = filePart(r);
+    const src = try u.stageOf(part.len);
+    try u.pipe.send(u.d, u.stream, src, part);
+    try u.k.repack(u.stream, a.code, src, n32, k32, repack_dev.*.?.ptr);
+    try u.d.check(u.d.api.cuMemcpyDtoHAsync_v2(dst_w.ptr, repack_dev.*.?.ptr, w_bytes, u.stream.handle), "cuMemcpyDtoHAsync");
+    @memcpy(dst_srow, r.parts.s_row);
+    if (r.parts.out_signs.len > 0) @memcpy(dst_osign, r.parts.out_signs);
+    const m = matrix(a, 0, 0, 0);
+    return .{ .m = m, .isign = if (a.signs) |sr| try u.signsOf(r.sign_in.?, sr) else 0 };
+}
+
 /// Admitted record `a` cut to its output rows `rows` (each on whole 16-row tiles and output rotation blocks; every
 pub fn cutRows(arena: std.mem.Allocator, name: []const u8, a: Admitted, rows: []const [2]usize) !cut.Sliced {
     return cut.slice(arena, name, a.r, a.signs, a.code, .{ .rows = rows }) catch |err| switch (err) {

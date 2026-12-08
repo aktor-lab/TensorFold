@@ -15,6 +15,13 @@ pub const rules = [_]env.Rule{
     .{ .name = "TF_DFLASH2_SUFFIX", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables per-request in-RAM hybrid suffix-draft fallback alongside DFlash2 for real serving)" },
     .{ .name = "TF_DFLASH2_SUFFIX_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 logs per-request DFlash2 suffix hit/propose/lost telemetry on lane close)" },
     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
+    .{ .name = "TF_FITQ_EXPERT_OFFLOAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables sm_120 GPU<->CPU FITQ expert offload)" },
+    .{ .name = "TF_FITQ_EXPERT_LINES", .scope = .cuda, .kind = .path, .forms = "fit or a positive whole resident expert line count per layer (default fit)" },
+    .{ .name = "TF_FITQ_EXPERT_PROFILE", .scope = .cuda, .kind = .path, .forms = "path to a Basalt-compatible (layer, expert) warm-pinning profile without control characters" },
+    .{ .name = "TF_FITQ_EXPERT_PROFILE_SAVE", .scope = .cuda, .kind = .path, .forms = "output path to save the learned Basalt-compatible expert profile on close" },
+    .{ .name = "TF_FITQ_EXPERT_PIN", .scope = .cuda, .kind = .u32, .forms = "pinned warm-expert slots per layer (default min(lines/2, 32))" },
+    .{ .name = "TF_FITQ_EXPERT_SCRATCH", .scope = .cuda, .kind = .u32, .min = 1, .max = 32, .forms = "non-evicting fetch_scratch slots per layer from 1 to 32 (default 8)" },
+    .{ .name = "TF_FITQ_EXPERT_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 logs per-layer FITQ expert offload hit/miss/DMA-ms breakdown on close)" },
 };
 
 pub const Case = @import("environment_valid_cases.zig").Case;
@@ -48,6 +55,16 @@ pub const valid = [_]Case{
     .{ .name = "TF_DFLASH2_SUFFIX_LOG", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "1", .n = 1 },
+    .{ .name = "TF_FITQ_EXPERT_OFFLOAD", .raw = "0", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_OFFLOAD", .raw = "1", .n = 1 },
+    .{ .name = "TF_FITQ_EXPERT_LINES", .raw = "fit", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_LINES", .raw = "112", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_PROFILE", .raw = "/fixture/qwen4exp-40x256.prof", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_PROFILE_SAVE", .raw = "/fixture/learned.prof", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_PIN", .raw = "32", .n = 32 },
+    .{ .name = "TF_FITQ_EXPERT_SCRATCH", .raw = "8", .n = 8 },
+    .{ .name = "TF_FITQ_EXPERT_LOG", .raw = "0", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_LOG", .raw = "1", .n = 1 },
 };
 
 test "environment_fitq: all switches accept valid values and refuse invalid text" {

@@ -14,6 +14,9 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.FlashNextSoloChunkOverRoom => "TF_FLASHNEXT_CHUNK_SOLO's prompt pass does not fit the card beside one stream at this --context: lower it, or unset it for the widest pass that fits",
         error.FlashNextPassOverRoom => "the prompt pass's scratch at TF_FLASHNEXT_CHUNK's rows does not fit the card after the weights: lower --context or TF_FLASHNEXT_CHUNK, or free device memory",
         error.FlashNextRoomUnread => "the CUDA memory budget could not be read after the weights loaded; the log names the cause",
+        error.FitqOffloadUnsupportedGpu => "TF_FITQ_EXPERT_OFFLOAD=1 enforces the sm_120-only gate: sm_121 (GB10 unified memory) and non-sm_120 GPUs are refused; unset TF_FITQ_EXPERT_OFFLOAD",
+        error.FitqOffloadUnsupportedTp => "TF_FITQ_EXPERT_OFFLOAD=1 runs on a single sm_120 GPU (--tp 1); unset TF_FITQ_EXPERT_OFFLOAD for --tp 2",
+        error.FitqOffloadBadProfile => "TF_FITQ_EXPERT_PROFILE could not be parsed as a valid Basalt (layer, expert) profile for this model",
         else => null,
     };
 }

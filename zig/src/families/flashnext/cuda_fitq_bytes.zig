@@ -4,6 +4,7 @@ const std = @import("std");
 const core = @import("core");
 const plan = @import("cuda_shared_plan.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const offload_mod = @import("cuda_fitq_offload.zig");
 
 /// The folder's FITQ header text (the caller frees it).
 pub fn header(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
@@ -111,6 +112,9 @@ pub fn headerRankBytesMode(gpa: std.mem.Allocator, text: []const u8, world: usiz
     const tensors = parsed.value.object.get("tensors") orelse return error.BadTopLevel;
     if (tensors != .object) return error.BadFieldType;
     var total: u64 = 0;
+    var expert_total: u64 = 0;
+    var max_expert_id: usize = 0;
+    var saw_expert = false;
     var it = tensors.object.iterator();
     while (it.next()) |e| {
         if (wt.hostOnly(e.key_ptr.*)) continue;
@@ -120,13 +124,31 @@ pub fn headerRankBytesMode(gpa: std.mem.Allocator, text: []const u8, world: usiz
         const r = e.value_ptr.object;
         const parts = r.get("parts") orelse return error.BadFieldType;
         if (parts != .object) return error.BadFieldType;
+        const exp_id = expertOf(e.key_ptr.*);
         for (parts.object.values()) |p| {
             if (p != .array or p.array.items.len != 2) return error.BadFieldType;
             const bytes = try count(p.array.items[1]);
-            total = try std.math.add(u64, total, if (share == .part) bytes / world else bytes);
+            const add_b = if (share == .part) bytes / world else bytes;
+            if (exp_id) |eid| {
+                saw_expert = true;
+                max_expert_id = @max(max_expert_id, eid);
+                expert_total = try std.math.add(u64, expert_total, add_b);
+            } else {
+                total = try std.math.add(u64, total, add_b);
+            }
         }
     }
-    return total;
+    if (saw_expert and world == 1 and offload_mod.enabled()) {
+        const cfg = offload_mod.readConfig() catch offload_mod.Config{};
+        const n_experts: u64 = @max(1, max_expert_id + 1);
+        const resident_slots: u64 = switch (cfg.lines) {
+            .fixed => |n| @min(@as(u64, n) + cfg.scratch_slots, n_experts),
+            .fit => @min(@as(u64, offload_mod.min_cache_slots) + cfg.scratch_slots, n_experts),
+        };
+        const scaled = (expert_total * resident_slots + n_experts - 1) / n_experts;
+        return std.math.add(u64, total, scaled);
+    }
+    return std.math.add(u64, total, expert_total);
 }
 
 /// headerBytes over parsed records (a FITQ header's or a converter's plan): what the engine's admission will count.

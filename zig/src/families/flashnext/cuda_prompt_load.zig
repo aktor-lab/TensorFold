@@ -459,7 +459,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
     if (fk) |k| {
         var shared = try fitq.shared(gpa, &k.up, store, mlp_root, shared_split);
         errdefer for (&shared) |*p| p.free();
-        native_experts = try fitq_experts.native(gpa, driver, &k.up, &k.experts, store, mlp_root, world, rank, shared, shared_part);
+        native_experts = try fitq_experts.nativeAt(gpa, driver, &k.up, &k.experts, store, mlp_root, layer_n, world, rank, shared, shared_part);
     } else if (@import("cuda_tfq3.zig").layerFile(gpa, store.io, store.dir, root)) |tffpw_path| {
         defer gpa.free(tffpw_path);
         if (world != 1 or rank != 0) return error.UnsupportedQuantization;

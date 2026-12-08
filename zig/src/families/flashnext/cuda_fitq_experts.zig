@@ -4,6 +4,7 @@ const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const fm = @import("cuda_fitq_matrix.zig");
 const mixed = @import("cuda_mixed_experts.zig");
+const offload_mod = @import("cuda_fitq_offload.zig");
 
 const moe = cuda.fitq.moe;
 
@@ -17,6 +18,8 @@ pub const Kit = struct {
     experts: moe.Experts,
     /// prepare()'s scratch: none until the pass knows its rows
     work: ?moe.Work = null,
+    /// Phase 1 sm_120 GPU<->CPU expert offload pool (null when TF_FITQ_EXPERT_OFFLOAD=0 -> 0% overhead).
+    offload_pool: ?*offload_mod.Pool = null,
 
     pub fn init(d: *const cuda.Driver, fq: *const cuda.fitq.Kernels) !Kit {
         return .{ .fq = fq, .experts = try moe.Experts.load(d) };
@@ -30,6 +33,10 @@ pub const Kit = struct {
     }
 
     pub fn deinit(k: *Kit) void {
+        if (k.offload_pool) |p| {
+            p.deinit();
+            k.offload_pool = null;
+        }
         if (k.work) |*w| w.free();
         k.experts.unload();
     }
@@ -39,8 +46,14 @@ pub const Kit = struct {
 pub const Layer = struct {
     owned: moe.Owned,
     kit: *const Kit,
+    /// Optional Phase 1 sm_120 expert offload state (null when offload is OFF -> full-VRAM path untouched).
+    offload: ?*offload_mod.Layer = null,
 
     pub fn free(l: *Layer) void {
+        if (l.offload) |o| {
+            o.deinit();
+            l.offload = null;
+        }
         l.owned.free();
     }
 };
@@ -97,6 +110,14 @@ pub const Owned = struct {
 
 /// The layer's experts on the card (admit() first: every expert of the layer, on every rank), the rank's `own` of them
 pub fn load(gpa: std.mem.Allocator, u: *fm.Uploads, kit: *const Kit, store: anytype, prefix: []const u8, count: usize, width: usize, dims: usize, own: Owned) !Layer {
+    return loadAt(gpa, u, kit, store, prefix, 0, count, width, dims, own);
+}
+
+/// As load(), with explicit `layer_idx` for Phase 1 sm_120 expert offload profile warm-pinning and telemetry.
+pub fn loadAt(gpa: std.mem.Allocator, u: *fm.Uploads, kit: *const Kit, store: anytype, prefix: []const u8, layer_idx: usize, count: usize, width: usize, dims: usize, own: Owned) !Layer {
+    if (kit.offload_pool) |pool| {
+        return offload_mod.loadLayer(gpa, u, kit, pool, store, prefix, @intCast(layer_idx), count, width, dims, own);
+    }
     try admit(store, prefix, count, width, dims);
     const local = own.count;
     const ms = try gpa.alloc(cuda.fitq.Matrix, 2 * local);
@@ -120,10 +141,15 @@ pub fn load(gpa: std.mem.Allocator, u: *fm.Uploads, kit: *const Kit, store: anyt
 
 /// moe_native's value for a FITQ layer: the rank's routed experts (format .fitq; at two ranks every second id, picked
 pub fn native(gpa: std.mem.Allocator, d: *const cuda.Driver, u: *fm.Uploads, kit: *const Kit, store: anytype, prefix: []const u8, world: usize, rank: usize, shared: [3]wt.Q4, part: @import("cuda_shared_plan.zig").Part) !mixed.Owned {
+    return nativeAt(gpa, d, u, kit, store, prefix, 0, world, rank, shared, part);
+}
+
+/// As native(), with explicit decoder `layer_idx`.
+pub fn nativeAt(gpa: std.mem.Allocator, d: *const cuda.Driver, u: *fm.Uploads, kit: *const Kit, store: anytype, prefix: []const u8, layer_idx: usize, world: usize, rank: usize, shared: [3]wt.Q4, part: @import("cuda_shared_plan.zig").Part) !mixed.Owned {
     if (world != 1 and world != 2) return refuse(prefix, "unsupported --tp {d}", .{world});
     const own = Owned.of(kit.count, world, rank) catch return refuse(prefix, "--tp {d} rank {d}: {d} experts do not split evenly", .{ world, rank, kit.count });
     const none: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
-    const layer = try load(gpa, u, kit, store, prefix, kit.count, kit.width, kit.hidden, own);
+    const layer = try loadAt(gpa, u, kit, store, prefix, layer_idx, kit.count, kit.width, kit.hidden, own);
     return .{
         .experts = .{ .up = none, .down = none, .up_scale = none, .down_scale = none, .width = kit.width, .dims = kit.hidden, .count = own.count, .first = own.first, .stride = own.stride, .format = .fitq },
         .shared = shared,
@@ -141,6 +167,7 @@ pub fn run(s: cuda.Stream, router: cuda.grouped.Router, l: *const Layer, x: u64,
 }
 
 pub fn runWith(s: cuda.Stream, router: cuda.grouped.Router, l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64, xin_ready: bool, y_bf16: bool) !void {
+    if (l.offload) |o| return o.runWith(s, router, l, x, n, picks, plan, y, xin_ready, y_bf16);
     const lay = l.owned.layer;
     const t = moe.capTileForSmem(moe.tileFor(lay, n, l.kit.slots), l.kit.fq.smem_optin);
     if (!moe.plansItself(lay, n, l.kit.slots)) try router.route(s, picks, n * l.kit.slots, lay.experts + 1, t, plan);
@@ -170,4 +197,5 @@ fn work(l: *const Layer) !*const moe.Work {
 
 test {
     _ = @import("cuda_fitq_experts_test.zig");
+    _ = @import("cuda_fitq_offload.zig");
 }
