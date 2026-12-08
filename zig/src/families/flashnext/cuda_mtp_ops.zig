@@ -142,6 +142,7 @@ pub fn Ops(comptime Tri: type) type {
             const tri = o.tri;
             const h = o.h;
             if (next.len == 0) return;
+            try e.joinRollback();
             if (d.len + next.len > d.cap) return error.PromptTooLong;
             const want = if (lean) plan.reservePrefillRows(next.len) else plan.reserveRows(next.len);
             const s = try e.reserve(want);
@@ -220,6 +221,7 @@ pub fn Ops(comptime Tri: type) type {
             const e = o.e;
             const n_l = ds.len;
             if (n_l == 0) return;
+            try e.joinRollback();
             var total: usize = 0;
             var cap: usize = 0;
             for (ds, nexts) |d, nx| {

@@ -49,6 +49,7 @@ pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hoo
         d.best_queued = ahead;
         if (ahead and tail.best_dst != null) graph_tail.notePinned(d.best.ptr, n);
     } else {
+        if (comptime @hasField(@TypeOf(o.e.*), "rollback_pending")) try o.e.joinRollback();
         if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
         try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, hooks);
         if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow, n * wide * 2);
