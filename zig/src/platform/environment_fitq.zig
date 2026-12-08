@@ -10,6 +10,8 @@ pub const rules = [_]env.Rule{
     .{ .name = "TF_DENSE_FAST_ATTN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses legacy 8-segment chunk/merge decode attention in cuda_dense)" },
     .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses scalar bit-exact QSA indexer scores instead of BF16 tensor cores)" },
     .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses strict bit-exact v4_2w GDN chunk scan instead of shared-K-head khead_v8_k2)" },
+    .{ .name = "TF_DFLASH2_SUFFIX", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables per-request in-RAM hybrid suffix-draft fallback alongside DFlash2 for real serving)" },
+    .{ .name = "TF_DFLASH2_SUFFIX_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 logs per-request DFlash2 suffix hit/propose/lost telemetry on lane close)" },
     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
 };
 
@@ -34,6 +36,10 @@ pub const valid = [_]Case{
     .{ .name = "TF_FLASHNEXT_QSA_TC", .raw = "1", .n = 1 },
     .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .raw = "0", .n = 0 },
     .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .raw = "1", .n = 1 },
+    .{ .name = "TF_DFLASH2_SUFFIX", .raw = "0", .n = 0 },
+    .{ .name = "TF_DFLASH2_SUFFIX", .raw = "1", .n = 1 },
+    .{ .name = "TF_DFLASH2_SUFFIX_LOG", .raw = "0", .n = 0 },
+    .{ .name = "TF_DFLASH2_SUFFIX_LOG", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "1", .n = 1 },
 };

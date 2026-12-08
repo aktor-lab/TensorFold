@@ -181,6 +181,7 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.draft == null) return null;
+            if (l.suffix_n > 0) return .{ .count = @intCast(l.suffix_n), .tokens = try gpa.dupe(u32, l.suffix_tokens[0..l.suffix_n]) };
             return .{ .count = @intCast(l.chain.n), .tokens = try gpa.dupe(u32, l.chain.slice()) };
         }
 
@@ -188,7 +189,17 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
         pub fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
             const self = of(ptr);
             const l = try self.lane(s);
-            if (l.draft == null or out.len > l.chain.n) return false;
+            if (l.draft == null) return false;
+            if (l.suffix_n > 0) {
+                if (out.len > l.suffix_n) return false;
+                var chance: f64 = 1;
+                for (out) |*o| {
+                    chance *= l.suffix_q;
+                    o.* = chance;
+                }
+                return true;
+            }
+            if (out.len > l.chain.n) return false;
             var chance: f64 = 1;
             for (out, l.chain.probs[0..out.len]) |*o, p| {
                 chance *= p;

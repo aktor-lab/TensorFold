@@ -180,6 +180,20 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             slot: ?@import("dflash.zig").Slot = null, // DFlash2's ring and last verify rows (--drafter)
             /// Realized accepted drafts per round EMA for adaptive MoE draft width (bit-exact speculative control).
             acc_ema: f32 = 3.0,
+            /// Realized DFlash2 proposed chain length EMA for suffix-vs-DFlash2 arbitration.
+            df_proposed_ema: f32 = 5.0,
+            /// Strictly per-request in-RAM suffix matcher (null when TF_DFLASH2_SUFFIX=0, freed on dropLane).
+            suffix: ?@import("drafts.zig").SuffixIndex = null,
+            suffix_policy: @import("drafts.zig").SuffixPolicy = .{},
+            suffix_tokens: [mtp.base_rows - 1]u32 = undefined,
+            suffix_n: usize = 0,
+            suffix_q: f64 = 0.0,
+            suffix_last_match: usize = 0,
+            suffix_last_proposed: usize = 0,
+            suffix_req_rounds: u64 = 0,
+            suffix_req_hits: u64 = 0,
+            suffix_req_proposed: u64 = 0,
+            suffix_req_accepted: u64 = 0,
         };
 
         const Parts = @import("cuda_lane_parts.zig").Parts;
@@ -349,6 +363,11 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 // without the head's drafts, one row a stream a round: only a drafted window can rewind its states
                 if (!drafting) {
                     s.drafts = false;
+                    s.proposer = null;
+                } else if (self.dflash != null and lanes_dflash.suffixEnabled()) {
+                    // Hybrid in-session suffix arbitration runs inside cuda_lanes_dflash.draft() so it skips the
+                    // DFlash2 GPU block pass while keeping DFlash2's context ring in sync; suppress redundant
+                    // core/lanes SuffixLookup on this lane. Flag OFF leaves s.proposer completely untouched.
                     s.proposer = null;
                 }
                 // a window's rows past the reply's last token (its drafts) still need cache slots

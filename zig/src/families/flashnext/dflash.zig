@@ -242,6 +242,9 @@ pub const Drafter = struct {
     plain: Plain = .{}, // TF_FLASHNEXT_DFLASH2_PLAIN_*: where a round's streams draft none
     asks: u64 = 0, // the lanes' draft calls (TF_FLASHNEXT_DEPTH_LOG=2 counts them)
     plain_asks: u64 = 0, // and those the plain rule made plain
+    suffix_rounds: u64 = 0, // draft requests evaluated when TF_DFLASH2_SUFFIX=1 (0 when flag OFF)
+    suffix_hits: u64 = 0, // rounds served by in-session suffix fallback (skips DFlash2 block pass)
+    suffix_tokens_proposed: u64 = 0, // total suffix draft tokens proposed across active session
     mma: bool = false, // TF_FLASHNEXT_DFLASH2_ATTN_MMA (default on): the block's attention past 512 keys on tensor core
     head64: bool = true, // TF_FLASHNEXT_DFLASH2_HEAD64 (default on): compact pred rows (skip slot 0) + 2x<=64 _8p FITQ
     banded: bool = true, // TF_FLASHNEXT_DFLASH2_BANDED (default on): per-stream 2-band plain8 drafter LM head

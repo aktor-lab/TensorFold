@@ -5,8 +5,21 @@ const mtp = @import("cuda_mtp.zig");
 const lanes_draft = @import("cuda_lanes_draft.zig");
 const df = @import("dflash.zig");
 const df_frame = @import("dflash_frame.zig");
+const drafts = @import("drafts.zig");
 const be = lanes.backend;
 const fast = @import("cuda_window_fast.zig");
+
+/// Serving-only opt-in for per-request in-RAM hybrid suffix-draft fallback (strictly OFF by default).
+pub fn suffixEnabled() bool {
+    const raw = std.c.getenv("TF_DFLASH2_SUFFIX") orelse return false;
+    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1");
+}
+
+/// Optional per-request suffix telemetry logging on lane close (strictly OFF by default).
+pub fn suffixLogEnabled() bool {
+    const raw = std.c.getenv("TF_DFLASH2_SUFFIX_LOG") orelse return false;
+    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1");
+}
 
 /// A drafting lane's context ring, its sequence starting at position 0 (a lane without drafts takes none).
 pub fn openSlot(self: anytype, l: anytype) !void {
@@ -20,9 +33,47 @@ pub fn openSlot(self: anytype, l: anytype) !void {
         }
     }
     self.dflash.?.restart(&l.slot.?, 0);
+    if (l.suffix) |*sx| sx.reset();
+    l.suffix_policy = .{};
+    l.suffix_n = 0;
+    l.suffix_q = 0.0;
+    l.suffix_last_match = 0;
+    l.suffix_last_proposed = 0;
+    l.df_proposed_ema = 5.0;
+    l.suffix_req_rounds = 0;
+    l.suffix_req_hits = 0;
+    l.suffix_req_proposed = 0;
+    l.suffix_req_accepted = 0;
 }
 
 pub fn dropSlot(self: anytype, l: anytype) void {
+    if (l.suffix) |*sx| {
+        if (suffixLogEnabled()) {
+            const total_hits: u64 = if (self.dflash) |dr| dr.suffix_hits else 0;
+            const lost: u64 = if (self.dflash) |dr| dr.lost else 0;
+            std.log.info(
+                "dflash2 suffix close: req_rounds={d} req_hits={d} req_proposed={d} req_accepted={d} total_hits={d} lost={d}",
+                .{ l.suffix_req_rounds, l.suffix_req_hits, l.suffix_req_proposed, l.suffix_req_accepted, total_hits, lost },
+            );
+        }
+        sx.deinit(self.gpa);
+        l.suffix = null;
+    } else if (suffixLogEnabled() and self.dflash != null and l.slot != null) {
+        const dr = self.dflash.?;
+        std.log.info(
+            "dflash2 suffix close: req_rounds={d} req_hits={d} req_proposed={d} req_accepted={d} total_hits={d} lost={d}",
+            .{ l.suffix_req_rounds, l.suffix_req_hits, l.suffix_req_proposed, l.suffix_req_accepted, dr.suffix_hits, dr.lost },
+        );
+    }
+    l.suffix_policy = .{};
+    l.suffix_n = 0;
+    l.suffix_q = 0.0;
+    l.suffix_last_match = 0;
+    l.suffix_last_proposed = 0;
+    l.suffix_req_rounds = 0;
+    l.suffix_req_hits = 0;
+    l.suffix_req_proposed = 0;
+    l.suffix_req_accepted = 0;
     if (l.slot) |*sl| {
         if (self.parts.on) self.parts.giveRing(self.gpa, sl.takeRing()) else sl.deinit();
     }
@@ -64,6 +115,8 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
     var positions: u64 = 0;
     for (requests) |r| positions += r.position;
     const plain = dr.plain.holds(requests.len, positions);
+    const suffix_on = suffixEnabled();
+    const row_cost = rowCostFor(requests.len);
     dr.asks += 1;
     dr.plain_asks += @intFromBool(plain);
     plainLog(dr, requests.len, positions, plain);
@@ -98,9 +151,17 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
             }
             kept = path.len;
             anchor = r.follow[path.len - 1];
-            if (l.chain.n > 0) {
+            if (suffix_on and l.suffix_last_proposed > 0) {
+                const accepted = path.len - 1;
+                l.suffix_policy.observe(l.suffix_last_match, l.suffix_last_proposed, accepted);
+                l.suffix_req_accepted += accepted;
+                l.suffix_last_match = 0;
+                l.suffix_last_proposed = 0;
+            } else if (l.chain.n > 0) {
                 const acc_f: f32 = @floatFromInt(path.len - 1);
                 l.acc_ema = 0.7 * l.acc_ema + 0.3 * acc_f;
+                const prop_f: f32 = @floatFromInt(l.chain.n);
+                l.df_proposed_ema = 0.7 * l.df_proposed_ema + 0.3 * prop_f;
             }
         } else {
             if (d.open and !together) {
@@ -111,19 +172,75 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
             }
             anchor = self.value(r.first orelse return error.NoFirstToken);
             l.acc_ema = 3.0;
+            l.df_proposed_ema = 5.0;
+            l.suffix_last_match = 0;
+            l.suffix_last_proposed = 0;
         }
         if (r.position != fed + 1) return error.PositionMismatch;
         l.chain.n = 0;
+        l.suffix_n = 0;
+        l.suffix_q = 0.0;
         // at most its depth, the cache's room and 7 (adaptive MoE cap per stream)
         const room = l.seq.cap - fed - 1;
         const base_k = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), @min(room, df.BLOCK - 1));
         const base_stop = lanes_draft.stopFor(self, rule, r.stream.sampling);
-        const row_cost = rowCostFor(requests.len);
         const eff: DraftCap = if (row_cost == null and !plain and base_k > 2 and base_stop < 0 and !mtp.isSampled(r.stream.sampling))
             adaptiveCap(l.acc_ema, base_k, base_stop, requests.len)
         else
             .{ .k = base_k, .stop = base_stop };
-        counts[n] = if (plain) 0 else eff.k;
+        var use_suffix = false;
+        if (suffix_on) {
+            dr.suffix_rounds += 1;
+            l.suffix_req_rounds += 1;
+            if (l.suffix == null) {
+                l.suffix = try drafts.SuffixIndex.init(
+                    self.gpa,
+                    drafts.SuffixIndex.DEFAULT_MIN_MATCH,
+                    drafts.SuffixIndex.DEFAULT_MAX_MATCH,
+                    drafts.SuffixIndex.DEFAULT_CAPACITY_TOKENS,
+                );
+            }
+            const sx = &l.suffix.?;
+            const ctx = r.stream.context.items;
+            const prefix_len = @min(ctx.len, fed + 1);
+            try sx.sync(self.gpa, ctx[0..prefix_len]);
+            if (sx.size() == fed) try sx.appendOne(self.gpa, anchor);
+            if (!plain and r.depth > 0 and room >= 2) {
+                const draft_room_i = r.stream.draftRoom();
+                const stream_room: usize = if (draft_room_i > 1) @intCast(draft_room_i - 1) else 0;
+                const suffix_cap: usize = if (requests.len == 1) (mtp.base_rows - 1) else mtp.max_chain;
+                const max_suf = @min(@min(room, suffix_cap), stream_room);
+                if (max_suf >= 2) {
+                    var suf_buf: [mtp.base_rows - 1]u32 = undefined;
+                    const prop = sx.propose(suf_buf[0..max_suf]);
+                    if (prop.count >= 2) {
+                        const rc = row_cost orelse default_row_cost;
+                        const suf_k = l.suffix_policy.chooseSuffixLen(
+                            prop.match_len,
+                            prop.count,
+                            rc,
+                            l.acc_ema,
+                            l.df_proposed_ema,
+                            requests.len,
+                        );
+                        if (suf_k >= 2) {
+                            const q = l.suffix_policy.lookupRate(prop.match_len);
+                            @memcpy(l.suffix_tokens[0..suf_k], suf_buf[0..suf_k]);
+                            l.suffix_n = suf_k;
+                            l.suffix_q = q;
+                            l.suffix_last_match = prop.match_len;
+                            l.suffix_last_proposed = suf_k;
+                            dr.suffix_hits += 1;
+                            dr.suffix_tokens_proposed += suf_k;
+                            l.suffix_req_hits += 1;
+                            l.suffix_req_proposed += suf_k;
+                            use_suffix = true;
+                        }
+                    }
+                }
+            }
+        }
+        counts[n] = if (plain or use_suffix) 0 else eff.k;
         stops[n] = eff.stop;
         reqs[n] = .{ .slot = &l.slot.?, .pos = @intCast(fed), .n = kept, .anchor = anchor, .propose = counts[n] > 0, .depth = @intCast(counts[n]), .out = &outs[n], .probs = &probs[n] };
         which[n] = ri;
@@ -277,6 +394,16 @@ test "DFlash2 expected-throughput policy keeps prose chains that -0.4 truncated 
     try std.testing.expectEqual(@as(usize, 0), chooseDraftCount(&low, default_row_cost));
     try std.testing.expectEqual(@as(usize, 7), chooseDraftCount(&prose, 0.0));
     try std.testing.expectEqual(@as(usize, 0), chooseDraftCount(&.{}, default_row_cost));
+}
+
+test "DFlash2 hybrid suffix fallback defaults strictly OFF unless TF_DFLASH2_SUFFIX=1" {
+    // Unless explicitly enabled by the test harness environment, default serving & benchmark mode keeps suffix OFF.
+    if (std.c.getenv("TF_DFLASH2_SUFFIX") == null) {
+        try std.testing.expect(!suffixEnabled());
+    }
+    if (std.c.getenv("TF_DFLASH2_SUFFIX_LOG") == null) {
+        try std.testing.expect(!suffixLogEnabled());
+    }
 }
 
 /// --tp 2: rank 0's drafter call to rank 1, sent before its own block pass (the two passes meet in its top-16 gather),
