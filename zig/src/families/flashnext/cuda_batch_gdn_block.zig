@@ -42,7 +42,7 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     // a shared round's steps in one launch each (with normShiftOn its gated norm too), else the lane loop below
     const ran: gdn_lanes.Ran = if (self.lanes.len > 0 and !lanes_fused and !self.prompt_lanes) try gdn_lanes.once(self, lw, layer, li) else .none;
     const use_q4_bf16_gdn = self.lanes.len == 0 and keep.log == 0 and !fused and !carried and
-        n >= 64 and parts.chainTprKh48(h, self.k.sms) and
+        n >= 64 and parts.chainTprKhBf16(h, self.k.sms) and
         !(parts.chainChunk(h, n) or (self.hooks.prompt and self.pos0 >= 64 and (self.pos0 & 31) == 0 and (h.eql(.full) or h.eql(.half)) and parts.chunkOn())) and
         s.proj % 16 == 0 and s.gv % 16 == 0 and s.ys % 16 == 0 and s.gout % 8 == 0 and
         lw.cw.ptr % 8 == 0 and lw.norm.ptr % 8 == 0 and self.seq.conv[li].ptr % 8 == 0 and
@@ -66,7 +66,12 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
         inline for (.{ s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, if (keep.state_out != 0) keep.state_out else self.seq.state[li].ptr }) |v| a.add(v);
         a.add(cint(n));
         a.add(s.ys);
-        try cuda.launch.launch(q4.chain_kh48_bf16, parts.chainTprKh48Bf16Config(), self.stream, &a);
+        if (self.k.sms == 48) {
+            try cuda.launch.launch(q4.chain_kh48_bf16, parts.chainTprKh48Bf16Config(), self.stream, &a);
+        } else {
+            a.add(cint(parts.chainTprKhBf16Cpk(self.k.sms)));
+            try cuda.launch.launch(q4.chain_kh_bf16, parts.chainTprKhBf16Config(self.k.sms), self.stream, &a);
+        }
     } else if (self.lanes.len == 0) {
         try front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
         try chain(self, g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, self.pos0, n, s.ys);

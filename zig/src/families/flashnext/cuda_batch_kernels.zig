@@ -63,20 +63,24 @@ pub const Gdn = struct {
     }
 };
 
-/// Qwen4-35B-A3B (NK=16, NV=32) 48-SM BF16-intermediate exact (KL=0) GDN prefill pipeline.
+/// Qwen4-35B-A3B (NK=16, NV=32) BF16-intermediate exact (KL=0) GDN prefill pipeline (sm_121 48-SM + sm_120 >=64-SM).
 pub const GdnQ4Bf16 = struct {
     front_bf16v: cuda.Function,
     chain_kh48_bf16: cuda.Function,
+    chain_kh_bf16: cuda.Function,
     norm_bf16: cuda.Function,
 
     fn load(m: cuda.Module) !GdnQ4Bf16 {
         const g: GdnQ4Bf16 = .{
             .front_bf16v = try m.function("fn_gdn_front_q4_bf16v"),
             .chain_kh48_bf16 = try m.function("fn_gdn_chain_tpr_short_kh48_bf16"),
+            .chain_kh_bf16 = try m.function("fn_gdn_chain_tpr_short_kh_bf16"),
             .norm_bf16 = try m.function("fn_gdn_norm_q4_bf16"),
         };
         try g.chain_kh48_bf16.allowDynamicShared(state.chain_tpr_kh48_bf16_smem);
         try g.chain_kh48_bf16.setAttribute(.preferred_shared_memory_carveout, 100);
+        try g.chain_kh_bf16.allowDynamicShared(state.chain_tpr_kh_bf16_smem);
+        try g.chain_kh_bf16.setAttribute(.preferred_shared_memory_carveout, 100);
         return g;
     }
 };
@@ -167,7 +171,7 @@ pub const Kernels = struct {
     gdn_h8: Gdn,
     /// Optimized TP2 (`_h8`) GDN front, norm, and 2-stage chunked scan kernels.
     gdn_b3: GdnB3 = undefined,
-    /// Qwen4-35B-A3B 48-SM BF16-intermediate exact GDN prefill pipeline (loaded when full_heads == .qwen4_moe).
+    /// Qwen4-35B-A3B BF16-intermediate exact GDN prefill pipeline (loaded when full_heads == .qwen4_moe).
     gdn_q4_bf16: ?GdnQ4Bf16 = null,
     /// The device's SMs: fn_gdn_chain_tpr's ranges, one an SM (cuda_batch_state.chainTpr).
     sms: u32,

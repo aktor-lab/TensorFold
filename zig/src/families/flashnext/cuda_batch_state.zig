@@ -86,16 +86,31 @@ pub fn chainTprShort(h: anytype, rows: usize) bool {
 /// 48-SM adapted key-head-aligned fn_gdn_chain_tpr_short_kh48 for Qwen4-35B-A3B (NK=16, NV=32):
 /// 48 CTAs (16 key heads x 3 splits = 88+80+88 rows/head), 352 threads, STEPS=32 double-buffered (89,088 B <= 99 KiB).
 pub const chain_tpr_kh48_smem: u32 = 2 * 32 * (2 * 128 * 4 + 88 * 4 + 16);
-/// 48-SM GB10 Qwen4-35B-A3B (NK=16, NV=32) BF16-intermediate GDN prefill chain config (89,088 B SMEM <= 99 KiB).
-pub const chain_tpr_kh48_bf16_smem: u32 = 2 * 32 * (2 * 128 * 4 + 88 * 2 + 16) + 2 * 32 * 88 * 2;
 pub fn chainTprKh48(h: anytype, sms: u32) bool {
-    return h.eql(.qwen4_moe) and sms == 48;
+    return sms == 48 and h.eql(.qwen4_moe);
 }
 pub fn chainTprKh48Config() cuda.launch.Config {
     return .{ .grid = .{ .x = 48 }, .block = .{ .x = 352 }, .shared = chain_tpr_kh48_smem };
 }
+/// Qwen4-35B-A3B (NK=16, NV=32) BF16-intermediate exact (KL=0) GDN prefill chain configs:
+/// - sms == 48 (GB10 sm_121): 48 CTAs, 352 threads, MAX_ROWS=88, 89,088 B SMEM (<= 99 KiB).
+/// - sms >= 64 (sm_120 PRO 4500 / 5090 / PRO 6000): 16*cpk CTAs (1 wave), MAX_ROWS=64, 82,944 B SMEM (<= 99 KiB).
+pub const chain_tpr_kh48_bf16_smem: u32 = 2 * 32 * (2 * 128 * 4 + 88 * 2 + 16) + 2 * 32 * 88 * 2;
+pub const chain_tpr_kh_bf16_smem: u32 = 2 * 32 * (2 * 128 * 4 + 64 * 2 + 16) + 2 * 32 * 64 * 2;
+pub fn chainTprKhBf16(h: anytype, sms: u32) bool {
+    return h.eql(.qwen4_moe) and (sms == 48 or sms >= 64);
+}
 pub fn chainTprKh48Bf16Config() cuda.launch.Config {
     return .{ .grid = .{ .x = 48 }, .block = .{ .x = 352 }, .shared = chain_tpr_kh48_bf16_smem };
+}
+pub fn chainTprKhBf16Cpk(sms: u32) u32 {
+    return @min(@as(u32, 32), @max(@as(u32, 4), sms / 16));
+}
+pub fn chainTprKhBf16Config(sms: u32) cuda.launch.Config {
+    const cpk = chainTprKhBf16Cpk(sms);
+    const max_u = (32 + cpk - 1) / cpk;
+    const max_rows = max_u * 8;
+    return .{ .grid = .{ .x = 16 * cpk }, .block = .{ .x = max_rows * 4 }, .shared = chain_tpr_kh_bf16_smem };
 }
 /// On by default (DECISIONS 26 Nov, 423-item quality gate + 164/164 MODE=self): a prompt pass of 64 rows or more
 pub fn chunkOn() bool {
