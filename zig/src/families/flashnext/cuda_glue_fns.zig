@@ -35,6 +35,7 @@ pub const Fns = struct {
     readout_v8_w8192: cuda.Function,
     w8192_prod2: cuda.Function,
     w8192_dn8_s8: cuda.Function,
+    w8192_dn8_s8_mid: cuda.Function,
     w8192_up8: cuda.Function,
     inject_fitq: cuda.Function,
     // fast decode exact BF16 read-out (flashnext_hc_bf16.cuh)
@@ -181,6 +182,7 @@ pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
             .readout_v8_w8192 = try hc.function("fn_hc_readout_v_plain8_w8192"),
             .w8192_prod2 = try hc.function("fn_hc_w8192_prod2"),
             .w8192_dn8_s8 = try hc.function("fn_hc_w8192_dn8_s8"),
+            .w8192_dn8_s8_mid = try hc.function("fn_hc_w8192_dn8_s8_mid"),
             .w8192_up8 = try hc.function("fn_hc_w8192_up8"),
             .inject_fitq = try hc.function("fn_hc_inject_fitq"),
             .bf16_wbn = try hc.function("fn_hc_bf16_wbn"),

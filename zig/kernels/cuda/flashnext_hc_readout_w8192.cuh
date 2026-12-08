@@ -1263,7 +1263,7 @@ FQ_DEV void up_rot256_warp_smem(const uint16_t* act_row, const uint32_t* isign_u
 // Kernel 2 (dn + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail_task):
 // 2*S_DN down CTAs + tail_sk tail CTAs. Single global barrier cnt[0] -> last CTA computes both blk=0 and blk=1
 // act_vals_lut into SMEM actb[rows][256] and runs up_rot256 straight from SMEM (zero 2nd global barrier!).
-template <int S_DN, int NT8, bool NOATOM_R1>
+template <int S_DN, int NT8, bool NOATOM_R1, int PDL_MODE = 0>
 FQ_DEV void pdl_dn_body(const Args& a) {
     constexpr int WPC = 128 / S_DN;
     constexpr int NT_DN = WPC * 32;
@@ -1272,7 +1272,7 @@ FQ_DEV void pdl_dn_body(const Args& a) {
     extern __shared__ __align__(128) int red[];
     __shared__ unsigned s_flag;
 
-    pdl_launch();
+    if constexpr (PDL_MODE == 0) pdl_launch();
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int bid = blockIdx.x, rows = a.rows;
@@ -1303,6 +1303,7 @@ FQ_DEV void pdl_dn_body(const Args& a) {
         }
     }
 
+    if constexpr (PDL_MODE == 1) pdl_launch();
     pdl_wait();
 
     unsigned* const cnt = reinterpret_cast<unsigned*>(a.scratch);
@@ -1602,7 +1603,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) fn_hc_w8192_prod2(fn_hro::A
     fn_hro_w8192::pdl_prod2_body(a);
 }
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8(fn_hro::Args a) {
-    fn_hro_w8192::pdl_dn_body<8, 1, false>(a);
+    fn_hro_w8192::pdl_dn_body<8, 1, false, 0>(a);
+}
+extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8_mid(fn_hro::Args a) {
+    fn_hro_w8192::pdl_dn_body<8, 1, true, 1>(a);
 }
 extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_up8(fn_hro::Args a) {
     fn_hro_w8192::pdl_up_body<1>(a);
@@ -1612,5 +1616,6 @@ extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_
 extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_v_plain8_w8192(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(256, 2) fn_hc_w8192_prod2(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8(fn_hro::Args a) { (void)a; }
+extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8_mid(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_up8(fn_hro::Args a) { (void)a; }
 #endif

@@ -385,12 +385,28 @@ pub fn readoutConfig(p: ReadoutPlan, v: bool) cuda.Config {
     };
 }
 
+/// Whether the non-cooperative 3-kernel PDL w8192 decode pipeline handles this launch (independent of cooperative grid SM floor).
+pub fn pdlW8192Eligible(pdl: bool, code: cuda.fitq.Code, rows: usize, has_tail: bool, tail_sk: usize) bool {
+    return pdl and code == .plain8 and rows >= 1 and rows <= 8 and (!has_tail or tail_sk >= 2);
+}
+
 /// The fused read-out of `a.rows` (1 .. readout.rows) rows on plan `p`: from readout.v_from rows the verify kernel (its
 pub fn hcReadout(g: *const Glue, s: cuda.Stream, code: cuda.fitq.Code, a: ReadoutArgs) !void {
     const w8192 = a.up.n == feed_down_w8192.d;
-    const p = (if (w8192) g.readoutPlanW8192Of(code) else g.readoutPlanOf(code)) orelse return error.RowShape;
     const v = a.rows >= @as(c_int, readout.v_from);
-    if (a.rows < 1 or a.rows > @as(c_int, readout.rows) or (v and !p.v) or a.tile_bytes != @as(c_int, @intCast(p.tile_bytes))) return error.RowShape;
+    if (a.rows < 1 or a.rows > @as(c_int, readout.rows)) return error.RowShape;
+    const rows_u: usize = @intCast(a.rows);
+    const tail_sk_u: usize = if (a.tail_sk > 0) @intCast(a.tail_sk) else 0;
+    const pdl_ok = w8192 and !v and pdlW8192Eligible(g.pdl, code, rows_u, a.tail_w != 0, tail_sk_u);
+    const plan_opt = if (w8192) g.readoutPlanW8192Of(code) else g.readoutPlanOf(code);
+    if (!pdl_ok) {
+        const p = plan_opt orelse return error.RowShape;
+        if ((v and !p.v) or a.tile_bytes != @as(c_int, @intCast(p.tile_bytes))) return error.RowShape;
+    } else if (plan_opt) |p| {
+        if (a.tile_bytes != 0 and a.tile_bytes != @as(c_int, @intCast(p.tile_bytes))) return error.RowShape;
+    } else if (a.tile_bytes != 0) {
+        return error.RowShape;
+    }
     if (a.h != 0 and (a.pss == 0 or a.nscale == 0)) return error.RowShape;
     if (a.wb_mode != 0) {
         if (a.h == 0 or a.wb_mode < 0 or a.wb_mode > 4) return error.RowShape;
@@ -405,18 +421,20 @@ pub fn hcReadout(g: *const Glue, s: cuda.Stream, code: cuda.fitq.Code, a: Readou
     if (v) at.scratch += readout.v_at;
     var args: cuda.Args = .{};
     args.add(at);
-    if (w8192 and !v and g.pdl and a.rows <= 8 and (a.tail_w == 0 or a.tail_sk >= 2)) {
+    if (pdl_ok) {
         return hcReadoutW8192Pdl(g, s, &args, at);
     }
+    const p = plan_opt orelse return error.RowShape;
     const f = if (w8192) (if (v) g.f.readout_v8_w8192 else g.f.readout_p8_w8192) else (if (v) g.f.readout_v8 else g.f.readout_p8);
     try cuda.launch.launch(f, readoutConfig(p, v), s, &args);
 }
 
-/// Non-cooperative PDL 3-kernel pipeline for wide=8192, low=256 decode (1..8 rows, sm_90+ / sm_120).
-/// Uses 2-CTA/row prod2 + 8-split dn8_s8 (64 KiB SMEM, SMEM-preloaded tail, single barrier + SMEM act->rot256) + 64-CTA up8.
+/// Non-cooperative PDL 3-kernel pipeline for wide=8192, low=256 decode (1..8 rows, sm_90+ / sm_120 / sm_121).
+/// Uses 2-CTA/row prod2 + 8-split dn8 (mid-PDL + zero-atomic rows<=4 on <=64-SM GPUs like GB10, early-PDL on >64-SM) + 64-CTA up8.
 fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: ReadoutArgs) !void {
     const rows: u32 = @intCast(a.rows);
     const n_tail: u32 = if (a.tail_w != 0) @intCast(a.tail_sk) else 0;
+    const dn_fn = if (g.sms <= 64) g.f.w8192_dn8_s8_mid else g.f.w8192_dn8_s8;
     // Kernel 1: prod2 (2 CTAs/row, 256t, 16 KiB SMEM, 0 bank conflicts, preloaded nscale)
     try cuda.launch.launch(g.f.w8192_prod2, .{
         .grid = .{ .x = 2 * rows },
@@ -424,8 +442,8 @@ fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: Readou
         .shared = 16 * 1024,
         .pdl = true,
     }, s, args);
-    // Kernel 2: dn8_s8 + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail (16 dn CTAs + n_tail, 512t, 64 KiB SMEM)
-    try cuda.launch.launch(g.f.w8192_dn8_s8, .{
+    // Kernel 2: dn8 + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail (16 dn CTAs + n_tail, 512t, 64 KiB SMEM)
+    try cuda.launch.launch(dn_fn, .{
         .grid = .{ .x = 16 + n_tail },
         .block = .{ .x = 512 },
         .shared = readout_w8192.pdl_dn_smem,
@@ -469,4 +487,13 @@ test "fused read-out: decode and verify launches always set cooperative=true for
     try std.testing.expect(ver.cooperative);
     try std.testing.expectEqual(@as(u32, 222), ver.grid.x);
     try std.testing.expectEqual(@as(u32, 51712), ver.shared);
+}
+
+test "fused read-out w8192 PDL eligibility: independent of cooperative SM floor for 1..8 decode rows" {
+    try std.testing.expect(pdlW8192Eligible(true, .plain8, 1, true, 8));
+    try std.testing.expect(pdlW8192Eligible(true, .plain8, 8, false, 0));
+    try std.testing.expect(!pdlW8192Eligible(true, .plain8, 9, true, 8));
+    try std.testing.expect(!pdlW8192Eligible(true, .plain8, 1, true, 1));
+    try std.testing.expect(!pdlW8192Eligible(false, .plain8, 1, true, 8));
+    try std.testing.expect(!pdlW8192Eligible(true, .t4, 1, true, 8));
 }

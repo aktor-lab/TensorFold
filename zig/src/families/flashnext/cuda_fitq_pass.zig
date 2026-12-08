@@ -365,14 +365,32 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
     const is_w10240 = dl.k == wide and dl.rot_in == g_feed.feed_down.rot_in and
         ul.k == low and ul.rot_in == g_feed.feed_up.rot_in;
     if (!is_w8192 and !is_w10240) return null;
-    const rp = (if (is_w8192) g.readoutPlanW8192Of(dl.code) else g.readoutPlanOf(dl.code)) orelse return null;
-    if (n >= g_feed.readout.v_from and !rp.v) return null;
+    // the inject tail in the launch: the native lane's plain BF16 tile at these rows (fewer than its fused 256; the pla
+    var tail_w: u64 = 0;
+    var inj: u64 = 0;
+    var tail_sk: c_int = 0;
+    if (f.tail) |tw| if (hc_w.has_inj == 1 and tw.mode == .bf16 and tw.scale == 1.0 and tw.n == streams and tw.k == dl.k) {
+        const sk = cuda.qmmf.slices(tw);
+        if (sk <= g_feed.readout.tail_slices and (dl.k / 64) % sk == 0) {
+            tail_w = tw.codes;
+            inj = s.inj;
+            tail_sk = @intCast(sk);
+        }
+    };
+    const rp_opt = if (is_w8192) g.readoutPlanW8192Of(dl.code) else g.readoutPlanOf(dl.code);
+    const tile_bytes: c_int = if (rp_opt) |rp| blk: {
+        if (n >= g_feed.readout.v_from and !rp.v) return null;
+        break :blk @intCast(rp.tile_bytes);
+    } else blk: {
+        if (!is_w8192 or !g_feed.pdlW8192Eligible(g.pdl, dl.code, n, tail_w != 0, @intCast(@max(tail_sk, 0)))) return null;
+        break :blk 0;
+    };
     // the plan's own segments (Kit.tabs on the host), passed by value
     const dn = kit.tabs.items[dl.tab][0];
     const us = kit.tabs.items[ul.tab][0];
     if (dn.n != ul.k or us.n != dl.k or us.ldo != dl.k) return null;
     if (if (f.tail != null) f.tail_col != ul.k else hc_w.has_inj != 0) return null;
-    var a: g_feed.ReadoutArgs = .{
+    return .{
         .dn = dn,
         .up = us,
         .norm = s.norm,
@@ -383,20 +401,13 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
         .xs = s.xs_act,
         .mixed = s.mixed,
         .xsm = s.xsm,
+        .tail_w = tail_w,
+        .inj = inj,
         .rows = @intCast(n),
-        .tile_bytes = @intCast(rp.tile_bytes),
+        .tile_bytes = tile_bytes,
+        .tail_sk = tail_sk,
         .flags = roFlags(),
     };
-    // the inject tail in the launch: the native lane's plain BF16 tile at these rows (fewer than its fused 256; the pla
-    if (f.tail) |tw| if (hc_w.has_inj == 1 and tw.mode == .bf16 and tw.scale == 1.0 and tw.n == streams and tw.k == dl.k) {
-        const sk = cuda.qmmf.slices(tw);
-        if (sk <= g_feed.readout.tail_slices and (dl.k / 64) % sk == 0) {
-            a.tail_w = tw.codes;
-            a.inj = s.inj;
-            a.tail_sk = @intCast(sk);
-        }
-    };
-    return a;
 }
 
 /// The FITQ shared down projection over `input` [n, moe_w] on `st`: into `ys` (left in BF16 when `keep_bf16` is true

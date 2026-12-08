@@ -39,6 +39,7 @@ pub const rows_from = feed_.rows_from;
 pub const wbnRows = feed_.wbnRows;
 pub const readout = feed_.readout;
 pub const readout_w8192 = feed_.readout_w8192;
+pub const pdlW8192Eligible = feed_.pdlW8192Eligible;
 pub const ReadoutArgs = feed_.ReadoutArgs;
 pub const ReadoutPlan = feed_.ReadoutPlan;
 
@@ -127,6 +128,8 @@ pub const Glue = struct {
             if (g.pdl and smem_optin >= @as(c_int, @intCast(feed_.readout_w8192.pdl_dn_smem))) {
                 try g.f.w8192_dn8_s8.allowDynamicShared(feed_.readout_w8192.pdl_dn_smem);
                 try g.f.w8192_dn8_s8.setAttribute(.preferred_shared_memory_carveout, 100);
+                try g.f.w8192_dn8_s8_mid.allowDynamicShared(feed_.readout_w8192.pdl_dn_smem);
+                try g.f.w8192_dn8_s8_mid.setAttribute(.preferred_shared_memory_carveout, 100);
             } else {
                 g.pdl = false;
             }
