@@ -104,7 +104,7 @@ pub const Glue = struct {
         g.bf16_hc_fast = major >= 8;
         g.pdl = major >= 9;
         if (g.bf16_hc_fast) {
-            for ([_]cuda.Function{ g.f.bf16_dn8_act, g.f.bf16_dn8, g.f.bf16_dn16, g.f.bf16_up32_mix, g.f.bf16_up32 }) |f| {
+            for ([_]cuda.Function{ g.f.bf16_dn8_act, g.f.bf16_dn8, g.f.bf16_dn16, g.f.bf16_up32_mix, g.f.bf16_up32, g.f.bf16_dn8_act_q4, g.f.bf16_dn8_q4, g.f.bf16_dn16_q4, g.f.bf16_up32_mix_q4, g.f.bf16_up32_q4 }) |f| {
                 try f.setAttribute(.preferred_shared_memory_carveout, 100);
             }
         }
@@ -572,4 +572,5 @@ test {
     _ = @import("cuda_paging_launch_test.zig");
     _ = @import("cuda_glue_shapes.zig");
     _ = @import("cuda_glue_lanes.zig");
+    _ = bf16_;
 }

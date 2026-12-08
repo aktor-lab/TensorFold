@@ -97,15 +97,16 @@ pub fn bf16FastOn() bool {
 pub fn bf16FastEligible(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, keep: parts.HcKeep) bool {
     if (!bf16FastOn() or r0 != 0 or n == 0 or n > 16) return false;
     if (!std.meta.eql(keep, parts.HcKeep{})) return false;
-    if (dims != 2560 or streams != 4 or low != 320) return false;
+    if (streams != 4) return false;
     const g = pass.tri.own orelse return false;
     if (!g.bf16_hc_fast) return false;
     if (pass.s.hc_bf16_cnt == 0 or 8 * n * hc_w.n_down * 4 > pass.s.hc_part_bytes) return false;
     const dn = hc_w.down.native orelse return false;
     const up = hc_w.up.native orelse return false;
     if (dn.mode != .bf16 or up.mode != .bf16 or dn.scale != 1.0 or up.scale != 1.0) return false;
-    if (dn.k != wide or dn.n != hc_w.n_down or up.k != low or up.n != wide) return false;
-    const want_ndn = if (hc_w.has_inj == 1) low + streams else low;
+    const supported = (dn.k == 10240 and up.k == 320) or (dn.k == 8192 and up.k == 256);
+    if (!supported or dn.n != hc_w.n_down or up.n != dn.k) return false;
+    const want_ndn = if (hc_w.has_inj == 1) up.k + streams else up.k;
     if (hc_w.n_down != want_ndn) return false;
     return @import("cuda").qmmf.slices(dn) == 8 and @import("cuda").qmmf.slices(up) == 1;
 }
@@ -114,7 +115,8 @@ pub fn bf16FastEligible(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, keep: 
 pub fn writebackNormBf16Fast(pass: anytype, hc_w: wt.HcW, n: usize, br: u64, inj: u64, y: u64, wts: u64, rs: usize, wb_mode: usize, world: usize) !void {
     const s = pass.s;
     const g = pass.tri.own.?;
-    try g.hcBf16Wbn(pass.stream, s.h, s.h, s.pss, br, inj, y, wts, hc_w.scale.ptr, s.norm, rs, eps, n, wb_mode, s.slots - 1, s.slots, world);
+    const dims_w = hc_w.down.native.?.k / streams;
+    try g.hcBf16Wbn(pass.stream, s.h, s.h, s.pss, br, inj, y, wts, hc_w.scale.ptr, s.norm, rs, eps, n, wb_mode, s.slots - 1, s.slots, world, dims_w);
 }
 
 /// Fast zero-spin BF16 read-out over rows [0, n) whose normed rows are already in s.norm (same bits as readoutNative).
@@ -123,26 +125,28 @@ pub fn readoutBf16Fast(pass: anytype, hc_w: wt.HcW, n: usize) !void {
     const g = pass.tri.own.?;
     const dn = hc_w.down.native.?;
     const up = hc_w.up.native.?;
+    const dims_w: usize = dn.k / streams;
+    const low_w: usize = up.k;
     const inj_ptr = if (hc_w.has_inj == 1) s.inj else s.act;
     if (n <= 2) {
-        try g.hcBf16Dn8Act(pass.stream, s.norm, dn.codes, s.act, s.xs_act, inj_ptr, s.hc_part, s.hc_bf16_cnt, n, hc_w.has_inj);
+        try g.hcBf16Dn8Act(pass.stream, s.norm, dn.codes, s.act, s.xs_act, inj_ptr, s.hc_part, s.hc_bf16_cnt, n, hc_w.has_inj, low_w);
     } else {
         if (n <= 8) {
-            try g.hcBf16Dn8(pass.stream, s.norm, dn.codes, s.hc_part, n, hc_w.has_inj);
+            try g.hcBf16Dn8(pass.stream, s.norm, dn.codes, s.hc_part, n, hc_w.has_inj, low_w);
         } else {
-            try g.hcBf16Dn16(pass.stream, s.norm, dn.codes, s.hc_part, n, hc_w.has_inj);
+            try g.hcBf16Dn16(pass.stream, s.norm, dn.codes, s.hc_part, n, hc_w.has_inj, low_w);
         }
-        try g.hcReduceAct(pass.stream, s.hc_part, s.act, s.xs_act, inj_ptr, 8, n, streams, low, hc_w.n_down, hc_w.has_inj);
+        try g.hcReduceAct(pass.stream, s.hc_part, s.act, s.xs_act, inj_ptr, 8, n, streams, low_w, hc_w.n_down, hc_w.has_inj);
     }
     if (n <= 4) {
-        try g.hcBf16Up32Mix(pass.stream, s.act, up.codes, s.norm, s.hc_up, s.mixed, s.xsm, s.hc_bf16_cnt, n);
+        try g.hcBf16Up32Mix(pass.stream, s.act, up.codes, s.norm, s.hc_up, s.mixed, s.xsm, s.hc_bf16_cnt, n, dims_w);
     } else {
         if (n <= 8) {
-            try g.hcBf16Up32(pass.stream, s.act, up.codes, s.hc_up, n);
+            try g.hcBf16Up32(pass.stream, s.act, up.codes, s.hc_up, n, dims_w);
         } else {
-            try pass.k.nativeMatmul(pass.stream, s.act, low, n, up, s.hc_up, s.native_part, .bf16);
+            try pass.k.nativeMatmul(pass.stream, s.act, low_w, n, up, s.hc_up, s.native_part, .bf16);
         }
-        try g.hcDenseMix(pass.stream, s.hc_up, s.norm, s.mixed, s.xsm, n, dims, streams);
+        try g.hcDenseMix(pass.stream, s.hc_up, s.norm, s.mixed, s.xsm, n, dims_w, streams);
     }
 }
 
@@ -191,4 +195,32 @@ test "fused read-out: on takes the tiles from 768 rows and 0 keeps the five laun
     try std.testing.expect(!promptFused(disabled, hc_w, 3072));
     try std.testing.expect(!promptFused(enabled, hc_w, tiles.fused_rows - 1));
     try std.testing.expect(!promptFused(decode, hc_w, 3072));
+}
+
+test "bf16FastEligible: admits Qwen4 (8192, 256) and Flash Next (10240, 320) decode shapes" {
+    const cuda = @import("cuda");
+    const zero: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 };
+    const mk = struct {
+        fn of(w_cols: usize, l_cols: usize) wt.HcW {
+            return .{
+                .scale = zero,
+                .down = .{ .w = zero, .s = zero, .b = zero, .n = l_cols + 4, .k = w_cols, .native = cuda.modelopt.bf16Weight(0, l_cols + 4, w_cols) },
+                .up = .{ .w = zero, .s = zero, .b = zero, .n = w_cols, .k = l_cols, .native = cuda.modelopt.bf16Weight(0, w_cols, l_cols) },
+                .n_down = l_cols + 4,
+                .has_inj = 1,
+            };
+        }
+    }.of;
+    const GlueStub = struct { bf16_hc_fast: bool = true };
+    const g_stub = GlueStub{};
+    const Pass = struct {
+        tri: struct { own: ?*const GlueStub },
+        s: struct { hc_bf16_cnt: u64 = 0x1000, hc_part_bytes: usize = 8 * 16 * 324 * 4 },
+    };
+    const p = Pass{ .tri = .{ .own = &g_stub }, .s = .{} };
+    try std.testing.expect(bf16FastEligible(p, mk(10240, 320), 0, 1, parts.HcKeep{}));
+    try std.testing.expect(bf16FastEligible(p, mk(8192, 256), 0, 1, parts.HcKeep{}));
+    try std.testing.expect(bf16FastEligible(p, mk(8192, 256), 0, 16, parts.HcKeep{}));
+    try std.testing.expect(!bf16FastEligible(p, mk(8192, 256), 0, 17, parts.HcKeep{}));
+    try std.testing.expect(!bf16FastEligible(p, mk(8192, 192), 0, 1, parts.HcKeep{}));
 }
