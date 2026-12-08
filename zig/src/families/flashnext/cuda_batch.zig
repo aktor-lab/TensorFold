@@ -460,7 +460,8 @@ pub fn Pass(comptime Tri: type) type {
             if (self.hooks.taps) |t| if (layer > 0) try t.at(self.stream, layer - 1, s.h, s.mixed, n);
             self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
             const mlp_fuses = hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc);
-            const fuse_bf16 = mlp_fuses and n >= @import("cuda_glue_feed.zig").rows_from and @import("cuda_glue_feed.zig").rowsOn() and cuda.fitq.moe.selfplanOn();
+            const glue_feed = @import("cuda_glue_feed.zig");
+            const fuse_bf16 = mlp_fuses and (n >= glue_feed.rows_from or (lw.mlp_hc.down.native != null and lw.mlp_hc.down.k == glue_feed.feed_down_w8192.d and n >= 64)) and glue_feed.rowsOn() and cuda.fitq.moe.selfplanOn();
             self.out_bf16 = (self.ov == null or cuda.fitq.moe.selfplanOn()) and keep.mix_branch == 0 and (!mlp_fuses or fuse_bf16) and
                 self.tri.writebackOwned() and self.k.fitq != null and lw.out.fitq != null and lw.out.fitq.?.tail == null;
             if (lw.linear) {

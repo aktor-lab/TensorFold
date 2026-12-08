@@ -50,7 +50,7 @@ pub fn rowsOn() bool {
 /// hcWritebackNorm, then (`feed`) the FITQ down's producer over each normed row in the same block.
 pub fn hcWritebackNormFeed(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize, feed: ?HcFeed) !void {
     if (dims == 2048 and streams == 4) {
-        if (rows >= rows_from and rowsOn()) return wbnRowsDims(g, s, h, hout, pss, branch, inj, y, wts, scale, norm, eps, rs, rows, dims, mode, topk, slots, world, feed);
+        if ((rows >= rows_from or (feed == null and rows >= 64)) and rowsOn()) return wbnRowsDims(g, s, h, hout, pss, branch, inj, y, wts, scale, norm, eps, rs, rows, dims, mode, topk, slots, world, feed);
         return error.RowShape;
     }
     if (dims != 2560 or streams != 4) return error.RowShape;

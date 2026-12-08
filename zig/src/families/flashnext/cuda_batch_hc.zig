@@ -22,7 +22,7 @@ pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
     const feed = @import("cuda_glue_feed.zig");
     const fitq_rows = n >= feed.rows_from and feed.rowsOn();
     const down = (hc_w.down.native != null and n >= 64 and !promptFused(pass, hc_w, n)) or (hc_w.down.fitq != null and fitq_rows);
-    const ok_k = hc_w.down.k == wide or (hc_w.down.fitq != null and hc_w.down.k == feed.feed_down_w8192.d);
+    const ok_k = hc_w.down.k == wide or (hc_w.down.k == feed.feed_down_w8192.d and feed.rowsOn());
     return down and std.meta.eql(keep, parts.HcKeep{}) and ok_k and streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
 }
 
