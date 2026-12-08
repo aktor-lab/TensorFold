@@ -158,11 +158,16 @@ fn chain(self: anytype, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb:
         return cuda.launch.launch(g.chain_chunk, .{ .grid = .{ .x = h.nv, .y = splits }, .block = .{ .x = parts.chain_chunk_threads / splits }, .shared = smem }, self.stream, &a);
     }
     if (rows >= 64) {
-        // a range of state rows a block, one an SM, four threads a row (fn_gdn_chain_tpr), fn_gdn_rows' bits; in place
-        const range = parts.chainTprRows(h.nv, self.k.sms);
         a.add(if (state_out != 0) state_out else state);
         a.add(cint(rows));
         a.add(ys);
+        if (parts.chainTprKh48(h, self.k.sms)) {
+            if (self.k.chain_tpr_kh48) |f_kh48| {
+                return cuda.launch.launch(f_kh48, parts.chainTprKh48Config(), self.stream, &a);
+            }
+        }
+        // a range of state rows a block, one an SM, four threads a row (fn_gdn_chain_tpr), fn_gdn_rows' bits; in place
+        const range = parts.chainTprRows(h.nv, self.k.sms);
         a.add(cint(range));
         const f = if (parts.chainTprShort(h, rows)) g.chain_tpr_short else g.chain_tpr;
         return cuda.launch.launch(f, parts.chainTpr(h.nv, range), self.stream, &a);

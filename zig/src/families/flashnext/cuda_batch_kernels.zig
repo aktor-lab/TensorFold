@@ -140,6 +140,8 @@ pub const Kernels = struct {
     gdn_b3: GdnB3 = undefined,
     /// The device's SMs: fn_gdn_chain_tpr's ranges, one an SM (cuda_batch_state.chainTpr).
     sms: u32,
+    /// 48-SM adapted key-head-aligned fn_gdn_chain_tpr_short_kh48 (Qwen4-35B-A3B on GB10 sm_121a).
+    chain_tpr_kh48: ?cuda.Function = null,
     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
     front_log: cuda.Function,
     chain_late: cuda.Function,
@@ -227,6 +229,12 @@ pub const Kernels = struct {
         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
         k.gdn_b3 = try GdnB3.load(k.batch);
         k.sms = @intCast(sms);
+        k.chain_tpr_kh48 = null;
+        if (qwen) {
+            const f_kh48 = try k.batch.function("fn_gdn_chain_tpr_short_kh48");
+            try f_kh48.allowDynamicShared(state.chain_tpr_kh48_smem);
+            k.chain_tpr_kh48 = f_kh48;
+        }
         k.front_log = try k.batch.function("fn_gdn_front_log");
         k.chain_late = try k.batch.function("fn_gdn_rows_late");
         k.lanes_norm = try k.batch.function("fn_gdn_lanes_norm");

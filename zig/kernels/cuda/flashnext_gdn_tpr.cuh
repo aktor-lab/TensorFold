@@ -124,6 +124,212 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
         }
     }
 }
+
+__device__ __forceinline__ float4 ldcs_f4(const float* p) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void stcs_f4(float* p, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
+
+template <int NV, int MAX_ROWS>
+__device__ __forceinline__ void step_tpr4_kh48(float (&s)[8][4], const unsigned char* d, int lrow, int t, int j,
+                                               int fr0, float* __restrict__ ys_out, int row_idx) {
+    constexpr int TPR = 4;
+    constexpr int L = 8;
+    const float4* kd4 = reinterpret_cast<const float4*>(d);
+    const float4* qd4 = reinterpret_cast<const float4*>(d + DK * 4);
+    const float vv = reinterpret_cast<const float*>(d + 2 * DK * 4)[lrow];
+    const float2 gbv = *reinterpret_cast<const float2*>(d + 2 * DK * 4 + MAX_ROWS * 4 + j * 8);
+    const float g = gbv.x;
+    const float beta = gbv.y;
+
+    float4 k4[L];
+#pragma unroll
+    for (int l = 0; l < L; ++l) k4[l] = kd4[l * TPR + t];
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        s[l][0] = s[l][0] * g;
+        s[l][1] = s[l][1] * g;
+        s[l][2] = s[l][2] * g;
+        s[l][3] = s[l][3] * g;
+    }
+    float x[L], p1[L];
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        x[l] = s[l][0] * k4[l].x;
+        p1[l] = s[l][1] * k4[l].y;
+    }
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][2] * k4[l].z;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][3] * k4[l].w;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+
+    const float kv = tree<TPR>(x) + 0.0f;
+    const float delta = (vv - kv) * beta;
+
+    float4 q4[L];
+#pragma unroll
+    for (int l = 0; l < L; ++l) q4[l] = qd4[l * TPR + t];
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        s[l][0] = s[l][0] + k4[l].x * delta;
+        s[l][1] = s[l][1] + k4[l].y * delta;
+        s[l][2] = s[l][2] + k4[l].z * delta;
+        s[l][3] = s[l][3] + k4[l].w * delta;
+    }
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        x[l] = s[l][0] * q4[l].x;
+        p1[l] = s[l][1] * q4[l].y;
+    }
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][2] * q4[l].z;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][3] * q4[l].w;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+
+    const float o = bf(tree<TPR>(x) + 0.0f);
+    if (t == 0) ys_out[(size_t)row_idx * NV * DV + fr0 + lrow] = o;
+}
+
+// 48-SM adapted key-head-aligned register/SMEM-resident scan for Qwen4-35B-A3B (NK=16, NV=32):
+// 16 key heads x 3 CTAs/key-head = 48 CTAs (1 CTA/SM, 0 idle SMs); 256 state rows/key-head split
+// as 88 + 80 + 88 (exact warp multiples at TPR=4, 0 warps crossing value-head boundary, 1 k+q slot
+// in SMEM -> 2x lower L2 k+q traffic, STEPS=32 double-buffered = 89,088 B <= 99 KiB, UNROLL=16,
+// bit-identical FP32 --fmad=false order to fn_gdn_chain_tpr_short).
+template <int NK, int NV, int STEPS, int UNROLL>
+__device__ __forceinline__ void chain_kh48(const float* __restrict__ qn, const float* __restrict__ kn,
+                                           const float* __restrict__ v, const float* __restrict__ gb,
+                                           const float* state_in, float* state_out, int rows,
+                                           float* __restrict__ ys_out) {
+    constexpr int TPR = 4;
+    constexpr int L = 8;
+    constexpr int MAX_ROWS = 88;
+    constexpr int THREADS = MAX_ROWS * TPR;              // 352 threads (11 warps)
+    constexpr int ROW_KH = 2 * DK * 4 + MAX_ROWS * 4 + 16;  // 1,392 B (16B aligned)
+    extern __shared__ __align__(16) unsigned char smem[];
+
+    const int hk = blockIdx.x / 3;
+    const int sub = blockIdx.x % 3;
+    const int hv0 = hk * 2;
+    const int hv1 = hv0 + 1;
+    const int fr0 = (sub == 0) ? (hv0 * DV) : (sub == 1 ? (hv0 * DV + 88) : (hv1 * DV + 40));
+    const int n_rows = (sub == 1) ? 80 : 88;
+    const int nq = n_rows >> 2;
+
+    const int lrow = threadIdx.x >> 2;
+    const int t = threadIdx.x & 3;
+    const int warp = threadIdx.x >> 5;
+    const bool warp_live = (warp * 8) < n_rows;
+    const int j = (sub == 0) ? 0 : (sub == 2 ? 1 : (warp >= 5 ? 1 : 0));
+
+    const bool a16_in = (reinterpret_cast<uintptr_t>(state_in) & 15) == 0;
+    const bool a16_out = (reinterpret_cast<uintptr_t>(state_out) & 15) == 0;
+
+    float s[L][4];
+    if (warp_live) {
+        const size_t sbase = (size_t)(fr0 + lrow) * DK;
+#pragma unroll
+        for (int l = 0; l < L; ++l) {
+            if (a16_in) {
+                const float4 a = ldcs_f4(state_in + sbase + (l * TPR + t) * 4);
+                s[l][0] = a.x;
+                s[l][1] = a.y;
+                s[l][2] = a.z;
+                s[l][3] = a.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+            }
+        }
+    }
+
+    auto load = [&](int buf, int r0) {
+        unsigned char* base = smem + buf * STEPS * ROW_KH;
+        const int n = min(STEPS, rows - r0);
+        for (int c = threadIdx.x; c < (n << 6); c += THREADS) {
+            const int r = c >> 6;
+            const int u = c & 63;
+            const int rr = r0 + r;
+            cp16(base + r * ROW_KH + u * 16, (u < 32 ? kn : qn) + ((size_t)rr * NK + hk) * DK + (u & 31) * 4);
+        }
+        for (int c = threadIdx.x; c < (n << 5); c += THREADS) {
+            const int r = c >> 5;
+            const int u = c & 31;
+            const int rr = r0 + r;
+            if (u < nq) {
+                cp16(base + r * ROW_KH + 2 * DK * 4 + u * 16, v + (size_t)rr * NV * DV + fr0 + u * 4);
+            } else if (u < nq + 2) {
+                const int slot = u - nq;
+                cp8(base + r * ROW_KH + 2 * DK * 4 + MAX_ROWS * 4 + slot * 8,
+                    gb + ((size_t)rr * NV + (slot ? hv1 : hv0)) * 2);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    const int batches = (rows + STEPS - 1) / STEPS;
+    if (batches > 0) load(0, 0);
+
+    for (int bi = 0; bi < batches; ++bi) {
+        if (bi + 1 < batches) {
+            load((bi + 1) & 1, (bi + 1) * STEPS);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+
+        const unsigned char* base = smem + (bi & 1) * STEPS * ROW_KH;
+        const int r0 = bi * STEPS;
+        const int n = min(STEPS, rows - r0);
+
+        if (warp_live) {
+            int rr = 0;
+            for (; rr + UNROLL <= n; rr += UNROLL) {
+#pragma unroll
+                for (int u = 0; u < UNROLL; ++u) {
+                    step_tpr4_kh48<NV, MAX_ROWS>(s, base + (rr + u) * ROW_KH, lrow, t, j, fr0, ys_out, r0 + rr + u);
+                }
+            }
+            for (; rr < n; ++rr) {
+                step_tpr4_kh48<NV, MAX_ROWS>(s, base + rr * ROW_KH, lrow, t, j, fr0, ys_out, r0 + rr);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp_live) {
+        const size_t sbase = (size_t)(fr0 + lrow) * DK;
+#pragma unroll
+        for (int l = 0; l < L; ++l) {
+            if (a16_out) {
+                stcs_f4(state_out + sbase + (l * TPR + t) * 4,
+                        make_float4(s[l][0], s[l][1], s[l][2], s[l][3]));
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
+            }
+        }
+    }
+}
 }  // namespace gdn_tpr
 
 // The prompt chain on four threads a state row, a contiguous range of the layer's 48 x 128 state rows a block, the
@@ -148,6 +354,17 @@ extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_s
                                                                                     float* state_out, int rows, float* ys_out,
                                                                                     int range) {
     gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+// fn_gdn_chain_tpr_short adapted for 48-SM GPUs (GB10 sm_121a) with Qwen4-35B-A3B heads (NK=16, NV=32).
+extern "C" __global__ void __launch_bounds__(352, 1) fn_gdn_chain_tpr_short_kh48(const float* qn, const float* kn,
+                                                                                 const float* v, const float* gb,
+                                                                                 const float* state_in,
+                                                                                 float* state_out, int rows,
+                                                                                 float* ys_out) {
+    if constexpr (FN_GDN_VALUE_HEADS == 32) {
+        gdn_tpr::chain_kh48<16, 32, 32, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+    }
 }
 
 // fn_gdn_chain_tpr_short on one rank's 8 key and 24 value heads.
