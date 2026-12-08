@@ -248,6 +248,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     const plain_context = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DFLASH2_PLAIN_CONTEXT", df.plain_context);
     const mma = true;
     const head64 = true;
+    const banded = try @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH2_BANDED", true);
     const qwen = if (store) |st| st.isQwen4Moe() else if (target) |t| std.mem.eql(u8, t.modelType() orelse "", "qwen4_moe") else false;
     const cfg: configs.Config = if (qwen) try readConfig(gpa, io, dir, configs.qwen4_moe) else blk: {
         try checkConfig(gpa, io, dir);
@@ -286,7 +287,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     errdefer mm_module.unload();
     const dr = try gpa.create(Drafter);
     errdefer gpa.destroy(dr);
-    dr.* = .{ .config = cfg, .gpa = gpa, .d = d, .module = module, .mm_module = mm_module, .k = try df.Kernels.load(module), .mk = try mm.Kernels.load(mm_module, ctx), .weights = wbuf, .tap_rows = tap_rows, .tip = tip, .mma = mma and !tip, .head64 = head64 and !tip };
+    dr.* = .{ .config = cfg, .gpa = gpa, .d = d, .module = module, .mm_module = mm_module, .k = try df.Kernels.load(module), .mk = try mm.Kernels.load(mm_module, ctx), .weights = wbuf, .tap_rows = tap_rows, .tip = tip, .mma = mma and !tip, .head64 = head64 and !tip, .banded = banded and !tip };
     dr.mk.tip = tip;
     if (coded) dr.kit = try fp.Kit.init(gpa, d, stream);
     errdefer if (dr.kit) |kit| kit.deinit(gpa);

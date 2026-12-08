@@ -107,6 +107,9 @@ test "DF-5 BlockGraphKey changes when FITQ kit_gen or head buffer changes (reser
     var c = a;
     c.fitq_head = 0x5000;
     try std.testing.expect(!std.meta.eql(a, c));
+    var d = a;
+    d.banded = true;
+    try std.testing.expect(!std.meta.eql(a, d));
 }
 
 test "W4-E dflash_select matches bit-for-bit between compacted 7-row and uncompacted 8-row layouts" {
@@ -222,14 +225,14 @@ test "B3 dflash_select: selectBatch matches scalar select bit-for-bit across 16 
         select.select(&dr, s, q_ref, df.BLOCK - 1);
         reqs_par[s] = .{ .slot = &slot, .pos = 100, .n = 0, .anchor = @intCast((s * 7 + 3) % vocab_sub), .out = &out_par[s], .probs = &prob_par[s] };
     }
-    select.selectBatch(&dr, cand, gh, &reqs_par, df.BLOCK - 1);
+    select.selectBatch(&dr, cand, gh, &reqs_par, df.BLOCK - 1, 0);
     for (0..S) |s| {
         try std.testing.expectEqualSlices(u32, &out_ref[s], &out_par[s]);
         for (prob_ref[s], prob_par[s]) |a, b| try std.testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
     }
     // Planted control: perturbing one candidate logit changes output and must fail bit-match.
     cand[TOPK] = @bitCast(@as(f32, 100.0));
-    select.selectBatch(&dr, cand, gh, reqs_par[0..1], df.BLOCK - 1);
+    select.selectBatch(&dr, cand, gh, reqs_par[0..1], df.BLOCK - 1, 0);
     var changed = false;
     for (prob_ref[0], prob_par[0]) |a, b| if (@as(u64, @bitCast(a)) != @as(u64, @bitCast(b))) {
         changed = true;
@@ -255,4 +258,221 @@ test "B3 coalesceRuns merges contiguous tap spans and separates gaps" {
 test {
     _ = @import("dflash_taps.zig");
     _ = @import("dflash_mm.zig");
+}
+
+test "dflash_select: banded=true remaps Band 1 EOS id and matches full-vocab scores" {
+    const alloc = std.testing.allocator;
+    const vocab_n = df.BAND1_OFF + df.BAND1_N;
+    const pred = try alloc.alloc(u16, vocab_n * RANK);
+    defer alloc.free(pred);
+    const succ = try alloc.alloc(u16, vocab_n * RANK);
+    defer alloc.free(succ);
+    @memset(pred, 0);
+    @memset(succ, 0);
+    // Give anchor=42 and EOS=248046 distinct non-zero codebook entries to verify lookup uses remapped global ID.
+    const eos: usize = 248046;
+    const eos_raw: usize = eos - df.BAND_SHIFT;
+    const one_bf16: u16 = 0x3f80;
+    pred[42 * RANK] = one_bf16;
+    succ[eos * RANK] = one_bf16;
+    pred[eos * RANK] = one_bf16;
+    succ[7 * RANK] = one_bf16;
+
+    var cand = std.mem.zeroes([2 * CW]i32);
+    // Row 0: winning candidate is Band 1 local id `eos_raw`, others are Band 0.
+    for (0..TOPK) |m| {
+        cand[m] = if (m == 0) @intCast(eos_raw) else @intCast(m + 20);
+        cand[TOPK + m] = @bitCast(@as(f32, if (m == 0) 5.0 else -2.0));
+    }
+    // Row 1: winning candidate is Band 0 id `7` (depends on prev == eos codebook row!).
+    for (0..TOPK) |m| {
+        cand[CW + m] = if (m == 0) 7 else @intCast(m + 10);
+        cand[CW + TOPK + m] = @bitCast(@as(f32, if (m == 0) 3.0 else -2.0));
+    }
+    var gh = std.mem.zeroes([2 * RANK]f32);
+    gh[0] = 1.0;
+    gh[RANK] = 1.0;
+
+    var dr: Drafter = undefined;
+    dr.pred = pred;
+    dr.succ = succ;
+    dr.cand = &cand;
+    dr.gh = &gh;
+    dr.temp = 1.0;
+    dr.head64 = true;
+
+    var slot: Slot = undefined;
+    var out: [BLOCK - 1]u32 = undefined;
+    var probs: [BLOCK - 1]f64 = undefined;
+    const reqs = [_]Req{.{ .slot = &slot, .pos = 10, .n = 0, .anchor = 42, .out = &out, .probs = &probs }};
+    select.selectBatch(&dr, &cand, &gh, &reqs, 2, 1);
+    try std.testing.expectEqual(@as(u32, @intCast(eos)), out[0]);
+    try std.testing.expectEqual(@as(u32, 7), out[1]);
+    // Verify codebook dot product (+1.0 on top of +5.0 vs -2.0 -> delta=8.0) actually used succ[eos] and pred[eos].
+    const expected_p0 = 1.0 / (1.0 + 15.0 * @exp(-8.0));
+    const expected_p1 = 1.0 / (1.0 + 15.0 * @exp(-6.0));
+    try std.testing.expectApproxEqAbs(expected_p0, probs[0], 1e-9);
+    try std.testing.expectApproxEqAbs(expected_p1, probs[1], 1e-9);
+}
+
+test "dflash_select: selectSliceLse with banded=true remaps Band 1 EOS and applies tail_lse" {
+    const alloc = std.testing.allocator;
+    const vocab_n = df.BAND1_OFF + df.BAND1_N;
+    const pred = try alloc.alloc(u16, vocab_n * RANK);
+    defer alloc.free(pred);
+    const succ = try alloc.alloc(u16, vocab_n * RANK);
+    defer alloc.free(succ);
+    @memset(pred, 0);
+    @memset(succ, 0);
+    const eos: usize = 248046;
+    const eos_raw: usize = eos - df.BAND_SHIFT;
+    const one_bf16: u16 = 0x3f80;
+    pred[42 * RANK] = one_bf16;
+    succ[eos * RANK] = one_bf16;
+
+    var cand = std.mem.zeroes([CW]i32);
+    for (0..TOPK) |m| {
+        cand[m] = if (m == 0) @intCast(eos_raw) else @intCast(m + 20);
+        cand[TOPK + m] = @bitCast(@as(f32, if (m == 0) 5.0 else -2.0));
+    }
+    var gh = std.mem.zeroes([RANK]f32);
+    gh[0] = 1.0;
+
+    var dr: Drafter = undefined;
+    dr.pred = pred;
+    dr.succ = succ;
+    dr.cand = &cand;
+    dr.gh = &gh;
+    dr.temp = 1.0;
+    dr.head64 = true;
+
+    var slot: Slot = undefined;
+    var out: [BLOCK - 1]u32 = undefined;
+    var probs: [BLOCK - 1]f64 = undefined;
+    const q: Req = .{ .slot = &slot, .pos = 10, .n = 0, .anchor = 42, .out = &out, .probs = &probs };
+    // tail_lse: m_t = 6.0, l_t = 4.0 -> calibrated denominator adds 4.0 at m_ref = 6.0.
+    const tl = [_]f32{ 6.0, 4.0 };
+    select.selectSliceLse(&dr, &cand, &gh, &tl, 0, q, 1, false, true);
+    try std.testing.expectEqual(@as(u32, @intCast(eos)), out[0]);
+    const expected_p = 1.0 / (1.0 + 15.0 * @exp(-8.0) + 4.0);
+    try std.testing.expectApproxEqAbs(expected_p, probs[0], 1e-6);
+}
+
+test "dflash: noteMidVocab triggers immediately on CJK, holds hysteresis, and recovers on in-band tokens" {
+    var slot: Slot = .{ .ring = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    // Round 0 mid-vocab anchor triggers fallback immediately (>= 2) with zero wasted round.
+    df.noteMidVocab(&slot.mid_vocab_hits, df.BAND0_N);
+    try std.testing.expectEqual(@as(u8, 2), slot.mid_vocab_hits);
+    // One stray mid-vocab token recovers to banded (< 2) on the next in-band anchor.
+    df.noteMidVocab(&slot.mid_vocab_hits, 42);
+    try std.testing.expectEqual(@as(u8, 1), slot.mid_vocab_hits);
+    df.noteMidVocab(&slot.mid_vocab_hits, df.BAND1_OFF);
+    try std.testing.expectEqual(@as(u8, 0), slot.mid_vocab_hits);
+    // Sustained mid-vocab stream saturates at 8 and resists single in-band punctuation.
+    for (0..5) |_| df.noteMidVocab(&slot.mid_vocab_hits, df.BAND0_N + 500);
+    try std.testing.expectEqual(@as(u8, 8), slot.mid_vocab_hits);
+    df.noteMidVocab(&slot.mid_vocab_hits, 10);
+    try std.testing.expectEqual(@as(u8, 7), slot.mid_vocab_hits);
+    var dr: Drafter = undefined;
+    dr.restart(&slot, 0);
+    try std.testing.expectEqual(@as(u8, 0), slot.mid_vocab_hits);
+}
+
+test "dflash_block: bandedMask enforces single-rank plain8 <=64-row toggle and per-stream mid-vocab" {
+    const cuda = @import("cuda");
+    const block = @import("dflash_block.zig");
+    const Mat = struct { m: cuda.fitq.Matrix };
+    const HeadFq = struct { count: usize = 1, tail: ?u8 = null, ms: [1]Mat };
+    const FakeKit = struct { head_rows: usize = 128, work: ?u8 = 1 };
+    const FakeModel = struct { head: struct { fitq: ?*const HeadFq } };
+    const FakeEngine = struct {
+        batch_k: struct { fitq: ?*const FakeKit },
+        m: FakeModel,
+        pub fn model(self: *const @This()) *const FakeModel {
+            return &self.m;
+        }
+    };
+    var dr: Drafter = undefined;
+    dr.world = 1;
+    dr.tip = false;
+    dr.banded = true;
+    var head_fq: HeadFq = .{ .ms = .{.{ .m = .{ .code = .plain8, .w = 0, .n = df.VOCAB, .k = 2048, .srow = 0, .rot_in = 1, .rot_out = 1, .osign = 0, .vsum = 0, .unit = 1 } }} };
+    var kit: FakeKit = .{};
+    var eng: FakeEngine = .{ .batch_k = .{ .fitq = &kit }, .m = .{ .head = .{ .fitq = &head_fq } } };
+    var slot_en: Slot = .{ .ring = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    var slot_cjk: Slot = .{ .ring = .{ .d = undefined, .ptr = 0, .len = 0 }, .mid_vocab_hits = 2 };
+    var out0: [BLOCK - 1]u32 = undefined;
+    var out1: [BLOCK - 1]u32 = undefined;
+    var probs0: [BLOCK - 1]f64 = undefined;
+    var probs1: [BLOCK - 1]f64 = undefined;
+    const solo_en = [_]Req{.{ .slot = &slot_en, .pos = 1, .n = 0, .anchor = 42, .out = &out0, .probs = &probs0 }};
+    const mixed = [_]Req{
+        .{ .slot = &slot_en, .pos = 1, .n = 0, .anchor = 42, .out = &out0, .probs = &probs0 },
+        .{ .slot = &slot_cjk, .pos = 1, .n = 0, .anchor = df.BAND0_N, .out = &out1, .probs = &probs1 },
+    };
+    try std.testing.expectEqual(@as(u64, 1), block.bandedMask(&dr, &eng, 56, &solo_en));
+    try std.testing.expectEqual(@as(u64, 1), block.bandedMask(&dr, &eng, 64, &solo_en));
+    // Mixed English + CJK keeps bit 0 (English) banded while bit 1 (CJK) runs full-vocab.
+    try std.testing.expectEqual(@as(u64, 0b01), block.bandedMask(&dr, &eng, 14, &mixed));
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 0, &solo_en));
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 65, &solo_en));
+    dr.banded = false;
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 56, &solo_en));
+    dr.banded = true;
+    dr.world = 2;
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 56, &solo_en));
+    dr.world = 1;
+    dr.tip = true;
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 56, &solo_en));
+    dr.tip = false;
+    head_fq.ms[0].m.code = .t5;
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 56, &solo_en));
+    head_fq.ms[0].m.code = .plain8;
+    head_fq.ms[0].m.rot_out = 2;
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 56, &solo_en));
+    head_fq.ms[0].m.rot_out = 1;
+    slot_en.mid_vocab_hits = 2;
+    try std.testing.expectEqual(@as(u64, 0), block.bandedMask(&dr, &eng, 56, &solo_en));
+}
+
+test "dflash_select: mixed banded_mask remaps only banded streams" {
+    const alloc = std.testing.allocator;
+    const vocab_n = df.BAND1_OFF + df.BAND1_N;
+    const pred = try alloc.alloc(u16, vocab_n * RANK);
+    defer alloc.free(pred);
+    const succ = try alloc.alloc(u16, vocab_n * RANK);
+    defer alloc.free(succ);
+    @memset(pred, 0);
+    @memset(succ, 0);
+    const eos: usize = 248046;
+    const eos_raw: usize = eos - df.BAND_SHIFT;
+    const mid: usize = df.BAND0_N + 123;
+    var cand = std.mem.zeroes([2 * CW]i32);
+    for (0..TOPK) |m| {
+        cand[m] = if (m == 0) @intCast(eos_raw) else @intCast(m + 20);
+        cand[TOPK + m] = @bitCast(@as(f32, if (m == 0) 5.0 else -2.0));
+        cand[CW + m] = if (m == 0) @intCast(mid) else @intCast(m + 20);
+        cand[CW + TOPK + m] = @bitCast(@as(f32, if (m == 0) 5.0 else -2.0));
+    }
+    var gh = std.mem.zeroes([2 * RANK]f32);
+    var dr: Drafter = undefined;
+    dr.pred = pred;
+    dr.succ = succ;
+    dr.cand = &cand;
+    dr.gh = &gh;
+    dr.temp = 1.0;
+    dr.head64 = true;
+    var slot0: Slot = undefined;
+    var slot1: Slot = undefined;
+    var out0: [BLOCK - 1]u32 = undefined;
+    var out1: [BLOCK - 1]u32 = undefined;
+    var probs0: [BLOCK - 1]f64 = undefined;
+    var probs1: [BLOCK - 1]f64 = undefined;
+    const reqs = [_]Req{
+        .{ .slot = &slot0, .pos = 10, .n = 0, .anchor = 42, .out = &out0, .probs = &probs0 },
+        .{ .slot = &slot1, .pos = 10, .n = 0, .anchor = @intCast(mid), .out = &out1, .probs = &probs1 },
+    };
+    select.selectBatch(&dr, &cand, &gh, &reqs, 1, 0b01);
+    try std.testing.expectEqual(@as(u32, @intCast(eos)), out0[0]);
+    try std.testing.expectEqual(@as(u32, @intCast(mid)), out1[0]);
 }

@@ -238,6 +238,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_DFLASH2_LOG", .scope = .flashnext, .kind = .size, .forms = "a whole count of DFlash2 block passes whose drafts are logged (default 0)" },
     .{ .name = "TF_FLASHNEXT_DFLASH2_PLAIN_CONTEXT", .scope = .flashnext, .kind = .size, .forms = "a whole token count from 0 to the native size maximum (default 2048; 0 never makes a DFlash2 round plain)" },
     .{ .name = "TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS", .scope = .flashnext, .kind = .size, .forms = "a whole stream count from 0 to the native size maximum (default 12; 0 never makes a DFlash2 round plain)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH2_BANDED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1: 2-band [0,98304) U [247936,248320) plain8 DFlash2 drafter LM head on single rank; 0 forces full vocab)" },
     .{ .name = "TF_FLASHNEXT_DFLASH2_ADAPTIVE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (Metal; 1 the adaptive depth, 0 CUDA's greedy chain: TF_FLASHNEXT_DRAFTS_GREEDY capped at 7, cut by TF_FLASHNEXT_CONFIDENCE; default 0 for Qwen4-35B-A3B, else 1)" },
     .{ .name = "TF_FLASHNEXT_FITQ_CHUNK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_GDN_CHUNK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: 32-row tensor-core chunked prompt DeltaNet; 0: sequential recurrence; default 1)" },

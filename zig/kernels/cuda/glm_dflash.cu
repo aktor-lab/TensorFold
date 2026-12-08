@@ -363,7 +363,7 @@ extern "C" __global__ void __launch_bounds__(256) df_top16_part(const __nv_bfloa
         if (k[i] != 0 && k[i] >= t) {
             const int at = atomicAdd(&count, 1);
             ck[at] = k[i];
-            cv[at] = vb[i];
+            cv[at] = __float_as_uint(bf(row[i * 256 + tid]));
         }
     __syncthreads();
     if (w != 0) return;
@@ -428,7 +428,7 @@ extern "C" __global__ void __launch_bounds__(256) df_top16_merge(const float* __
 
 // Same top-16 extraction as df_top16_part, plus exact chunk log-sum-exp (m_c, l_c) into plse[2 * chunk_idx].
 // Streams row[0..n] (8 KiB, L1-resident) for csum to keep live register pressure identical to df_top16_part (0 spills).
-extern "C" __global__ void __launch_bounds__(256) df_top16_lse_part(
+extern "C" __global__ void __launch_bounds__(256, 4) df_top16_lse_part(
         const __nv_bfloat16* __restrict__ logits, int cols, int offset,
         float* __restrict__ pv, int* __restrict__ pi, float* __restrict__ plse) {
     glm_pdl::enter();
@@ -450,21 +450,18 @@ extern "C" __global__ void __launch_bounds__(256) df_top16_lse_part(
     }
     const __nv_bfloat16* row = logits + (long long)r * cols + c0;
     unsigned long long k[PER];
-    unsigned vb[PER];
     int mn = 0x7fffffff;
     float cmax = -INFINITY;
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
         const int j = i * 256 + tid;
         k[i] = 0;
-        vb[i] = 0;
         if (j < n) {
             const float x = bf(row[j]);
             const int id = offset + c0 + j;
             if (x == x) mn = min(mn, id);
             if (x == x && x > -INFINITY) {
                 k[i] = topKey(x, id);
-                vb[i] = __float_as_uint(x);
                 if (x < INFINITY) cmax = fmaxf(cmax, x);
             }
         }
@@ -506,7 +503,7 @@ extern "C" __global__ void __launch_bounds__(256) df_top16_lse_part(
         if (k[i] != 0 && k[i] >= t) {
             const int at = atomicAdd(&count, 1);
             ck[at] = k[i];
-            cv[at] = vb[i];
+            cv[at] = __float_as_uint(bf(row[i * 256 + tid]));
         }
     // Compute exact chunk exp sum from L1-resident row[0..n] after k[]/vb[] are dead.
     float chunk_m = lse_m[0];
@@ -636,9 +633,12 @@ extern "C" __global__ void __launch_bounds__(512) df_select(
         int row_stride,
         int row_off,
         float inv_temp,
+        unsigned long long banded_mask,
         uint2* __restrict__ sel_out) {
     glm_pdl::enter();
     constexpr int RANK = 256;
+    constexpr int BAND0_N = 98304;
+    constexpr int BAND_SHIFT = 149632;
     __shared__ __align__(16) float pg[RANK];
     __shared__ float sc_sh[TOP];
     __shared__ int prev_s;
@@ -647,6 +647,7 @@ extern "C" __global__ void __launch_bounds__(512) df_select(
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const bool is_banded = ((banded_mask >> s) & 1ULL) != 0ULL;
 
     for (int d = 0; d < p_rows; ++d) {
         const int r = s * row_stride + row_off + d;
@@ -658,7 +659,8 @@ extern "C" __global__ void __launch_bounds__(512) df_select(
         }
         __syncthreads();
 
-        const int id = cand[(long long)r * 2 * TOP + warp];
+        const int raw_id = cand[(long long)r * 2 * TOP + warp];
+        const int id = (is_banded && raw_id >= BAND0_N && raw_id != 0x7fffffff) ? (raw_id + BAND_SHIFT) : raw_id;
         float dot = 0.f;
         if (id >= 0 && id != 0x7fffffff) {
             const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (long long)id * RANK) + lane);
@@ -680,7 +682,8 @@ extern "C" __global__ void __launch_bounds__(512) df_select(
         __syncthreads();
 
         if (warp == 0) {
-            const int my_id = (lane < TOP) ? cand[(long long)r * 2 * TOP + lane] : 0x7fffffff;
+            const int raw_my_id = (lane < TOP) ? cand[(long long)r * 2 * TOP + lane] : 0x7fffffff;
+            const int my_id = (is_banded && raw_my_id >= BAND0_N && raw_my_id != 0x7fffffff) ? (raw_my_id + BAND_SHIFT) : raw_my_id;
             const bool my_real = (lane < TOP) && (my_id >= 0 && my_id != 0x7fffffff);
             const float my_sc = my_real ? sc_sh[lane] : -INFINITY;
             float bv = my_sc;

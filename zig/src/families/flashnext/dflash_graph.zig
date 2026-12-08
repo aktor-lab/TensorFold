@@ -79,6 +79,7 @@ pub const BlockGraphKey = struct {
     attn_mode: u8,
     dp: bool,
     gather_mixed: bool,
+    banded: bool = false,
     sc_h: u64,
     sc_mixed: u64,
     sc_xsm: u64,

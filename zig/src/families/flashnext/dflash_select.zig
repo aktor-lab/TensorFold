@@ -11,17 +11,17 @@ fn bf(x: u16) f32 {
 
 /// Stream `i`'s `p_rows` drafts: each row's best of 16 by logit plus codebook score, and that pick's chance.
 pub fn select(dr: *const df.Drafter, i: usize, q: df.Req, p_rows: usize) void {
-    selectSlice(dr, dr.cand, dr.gh, i, q, p_rows, false);
+    selectSlice(dr, dr.cand, dr.gh, i, q, p_rows, false, false);
 }
 
 /// Bit-exact selector reading `cand` and `gh` slices directly (optional software prefetch of `dr.succ` rows).
-pub fn selectSlice(dr: *const df.Drafter, cand: []const i32, gh: []const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool) void {
-    selectSliceLse(dr, cand, gh, null, i, q, p_rows, prefetch);
+pub fn selectSlice(dr: *const df.Drafter, cand: []const i32, gh: []const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool, banded: bool) void {
+    selectSliceLse(dr, cand, gh, null, i, q, p_rows, prefetch, banded);
 }
 
 /// Host reference matching GPU `df_select`: when `tail_lse` is provided (`[M * 2]f32` of `(m_all, l_tail)`),
 /// calibrates top-16 softmax against the exact non-top-16 vocabulary tail mass.
-pub fn selectSliceLse(dr: *const df.Drafter, cand: []const i32, gh: []const f32, tail_lse: ?[]const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool) void {
+pub fn selectSliceLse(dr: *const df.Drafter, cand: []const i32, gh: []const f32, tail_lse: ?[]const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool, banded: bool) void {
     var prev: usize = q.anchor;
     const stride = if (dr.head64) p_rows else df.BLOCK;
     for (1..p_rows + 1) |t| {
@@ -32,7 +32,9 @@ pub fn selectSliceLse(dr: *const df.Drafter, cand: []const i32, gh: []const f32,
         if (prefetch) {
             // Issue parallel DRAM prefetches across all 16 candidate rows while computing pg = P * g.
             for (0..TOPK) |m| {
-                const row_ptr = dr.succ.ptr + @as(usize, @intCast(blk[m])) * RANK;
+                const raw_id: usize = @intCast(blk[m]);
+                const gid = if (banded and raw_id >= df.BAND0_N) raw_id + df.BAND_SHIFT else raw_id;
+                const row_ptr = dr.succ.ptr + gid * RANK;
                 @prefetch(row_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
                 @prefetch(row_ptr + 64, .{ .rw = .read, .locality = 1, .cache = .data });
                 @prefetch(row_ptr + 128, .{ .rw = .read, .locality = 1, .cache = .data });
@@ -44,7 +46,9 @@ pub fn selectSliceLse(dr: *const df.Drafter, cand: []const i32, gh: []const f32,
         var sc: [TOPK]f32 = undefined;
         var best: usize = 0;
         for (0..TOPK) |m| {
-            const Sc = dr.succ[@as(usize, @intCast(blk[m])) * RANK ..][0..RANK];
+            const raw_id: usize = @intCast(blk[m]);
+            const gid = if (banded and raw_id >= df.BAND0_N) raw_id + df.BAND_SHIFT else raw_id;
+            const Sc = dr.succ[gid * RANK ..][0..RANK];
             var dot: f32 = 0;
             for (pg, Sc) |a, b| dot += a * bf(b);
             sc[m] = @as(f32, @bitCast(blk[TOPK + m])) + dot;
@@ -63,10 +67,12 @@ pub fn selectSliceLse(dr: *const df.Drafter, cand: []const i32, gh: []const f32,
         };
         var z: f64 = 0;
         for (sc) |x| z += @exp(@as(f64, x) / dr.temp - m_ref);
-        q.out[t - 1] = @intCast(blk[best]);
+        const best_raw: usize = @intCast(blk[best]);
+        const best_id = if (banded and best_raw >= df.BAND0_N) best_raw + df.BAND_SHIFT else best_raw;
+        q.out[t - 1] = @intCast(best_id);
         const denom = z + tail_term;
         q.probs[t - 1] = if (denom > 0) @exp(top_s - m_ref) / denom else 0;
-        prev = @intCast(blk[best]);
+        prev = best_id;
     }
 }
 
@@ -81,6 +87,7 @@ const SelectPool = struct {
         p_rows: usize = 0,
         per: usize = 0,
         n_workers: usize = 1,
+        banded_mask: u64 = 0,
     };
 
     var init_once = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready, 3=failed
@@ -122,7 +129,7 @@ const SelectPool = struct {
                 const lo = wid * job.per;
                 const hi = @min(job.active.len, lo + job.per);
                 if (lo < hi) {
-                    for (lo..hi) |idx| selectSlice(job.dr, job.cand, job.gh, idx, job.active[idx], job.p_rows, true);
+                    for (lo..hi) |idx| selectSlice(job.dr, job.cand, job.gh, idx, job.active[idx], job.p_rows, true, (job.banded_mask & (@as(u64, 1) << @intCast(idx))) != 0);
                 }
             }
             _ = done.fetchAdd(1, .release);
@@ -148,32 +155,32 @@ const SelectPool = struct {
         return init_once.load(.acquire) == 2;
     }
 
-    fn run(dr: *const df.Drafter, cand: []const i32, gh: []const f32, active: []const df.Req, p_rows: usize, n_workers: usize) bool {
+    fn run(dr: *const df.Drafter, cand: []const i32, gh: []const f32, active: []const df.Req, p_rows: usize, n_workers: usize, banded_mask: u64) bool {
         if (!ensure()) return false;
         const per = (active.len + n_workers - 1) / n_workers;
-        job = .{ .dr = dr, .cand = cand, .gh = gh, .active = active, .p_rows = p_rows, .per = per, .n_workers = n_workers };
+        job = .{ .dr = dr, .cand = cand, .gh = gh, .active = active, .p_rows = p_rows, .per = per, .n_workers = n_workers, .banded_mask = banded_mask };
         done.store(0, .release);
         _ = epoch.fetchAdd(1, .acq_rel);
         futexWake(&epoch.raw, max_workers);
         const hi0 = @min(active.len, per);
-        for (0..hi0) |idx| selectSlice(dr, cand, gh, idx, active[idx], p_rows, true);
+        for (0..hi0) |idx| selectSlice(dr, cand, gh, idx, active[idx], p_rows, true, (banded_mask & (@as(u64, 1) << @intCast(idx))) != 0);
         while (done.load(.acquire) < max_workers) std.atomic.spinLoopHint();
         return true;
     }
 };
 
 /// Bit-exact prefetched + multi-threaded batch selection across `active` streams (up to 4 threads for S >= 4).
-pub fn selectBatch(dr: *const df.Drafter, cand: []const i32, gh: []const f32, active: []const df.Req, p_rows: usize) void {
+pub fn selectBatch(dr: *const df.Drafter, cand: []const i32, gh: []const f32, active: []const df.Req, p_rows: usize, banded_mask: u64) void {
     const n = active.len;
     if (n < 4) {
-        for (active, 0..) |q, i| selectSlice(dr, cand, gh, i, q, p_rows, true);
+        for (active, 0..) |q, i| selectSlice(dr, cand, gh, i, q, p_rows, true, (banded_mask & (@as(u64, 1) << @intCast(i))) != 0);
         return;
     }
     const n_workers: usize = @min(@as(usize, 4), n / 2);
-    if (SelectPool.run(dr, cand, gh, active, p_rows, n_workers)) return;
+    if (SelectPool.run(dr, cand, gh, active, p_rows, n_workers, banded_mask)) return;
     const Worker = struct {
-        fn run(dr_: *const df.Drafter, cand_: []const i32, gh_: []const f32, act: []const df.Req, pr: usize, lo: usize, hi: usize) void {
-            for (lo..hi) |idx| selectSlice(dr_, cand_, gh_, idx, act[idx], pr, true);
+        fn run(dr_: *const df.Drafter, cand_: []const i32, gh_: []const f32, act: []const df.Req, pr: usize, lo: usize, hi: usize, bm: u64) void {
+            for (lo..hi) |idx| selectSlice(dr_, cand_, gh_, idx, act[idx], pr, true, (bm & (@as(u64, 1) << @intCast(idx))) != 0);
         }
     };
     const per = (n + n_workers - 1) / n_workers;
@@ -182,10 +189,10 @@ pub fn selectBatch(dr: *const df.Drafter, cand: []const i32, gh: []const f32, ac
         const lo = w * per;
         const hi = @min(n, lo + per);
         if (lo >= hi) continue;
-        threads[w - 1] = std.Thread.spawn(.{}, Worker.run, .{ dr, cand, gh, active, p_rows, lo, hi }) catch null;
-        if (threads[w - 1] == null) Worker.run(dr, cand, gh, active, p_rows, lo, hi);
+        threads[w - 1] = std.Thread.spawn(.{}, Worker.run, .{ dr, cand, gh, active, p_rows, lo, hi, banded_mask }) catch null;
+        if (threads[w - 1] == null) Worker.run(dr, cand, gh, active, p_rows, lo, hi, banded_mask);
     }
-    Worker.run(dr, cand, gh, active, p_rows, 0, @min(n, per));
+    Worker.run(dr, cand, gh, active, p_rows, 0, @min(n, per), banded_mask);
     for (threads) |mt| if (mt) |t| t.join();
 }
 
@@ -219,10 +226,10 @@ test "selectSliceLse calibrates top-16 probability against full-vocab tail_lse w
     var prob_lse: [df.BLOCK - 1]f64 = undefined;
     const q0: df.Req = .{ .slot = &slot, .pos = 1, .n = 0, .anchor = 0, .out = &out_no_lse, .probs = &prob_no_lse };
     const q1: df.Req = .{ .slot = &slot, .pos = 1, .n = 0, .anchor = 0, .out = &out_lse, .probs = &prob_lse };
-    selectSliceLse(&dr, cand, gh, null, 0, q0, 1, false);
+    selectSliceLse(&dr, cand, gh, null, 0, q0, 1, false, false);
     // Large residual vocab mass (m_t = 2.0, l_t = 10.0) should substantially reduce calibrated confidence.
     const tl = [_]f32{ 2.0, 10.0 };
-    selectSliceLse(&dr, cand, gh, &tl, 0, q1, 1, false);
+    selectSliceLse(&dr, cand, gh, &tl, 0, q1, 1, false, false);
     try std.testing.expectEqual(out_no_lse[0], out_lse[0]);
     try std.testing.expect(prob_lse[0] < prob_no_lse[0] * 0.5);
     const expected_z = 1.0 + 15.0 * @exp(-2.0) + 10.0;
