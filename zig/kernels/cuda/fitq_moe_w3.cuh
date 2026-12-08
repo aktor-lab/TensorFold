@@ -308,7 +308,7 @@ FQ_DEV void gpre4_w3_seg(const Seg* __restrict__ segs, int per_u, int nth, float
 }
 
 // Direct-from-sW 4x2 Balanced MoE prefill (256 threads, 8 warps, nth <= 128, 0 sA SMEM, 0 spills, 0 stack frame).
-template <class Dec, bool SCATTER, int W_MAX = Pre8W3::W_MAX_T6>
+template <class Dec, bool SCATTER, int W_MAX = Pre8W3::W_MAX_T6, bool UNI = false>
 FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __restrict__ y_f32, int ldy,
                          const int* __restrict__ members, const uint16_t* __restrict__ hdn_base) {
     constexpr int TOK = 128, BROW = 64, STAGES = 3;
@@ -389,9 +389,14 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
         }
     };
 
-    if (nth == TOK) run_loop(std::integral_constant<int, 8>{}, std::true_type{});
-    else if (max_wn <= 5) run_loop(std::integral_constant<int, 5>{}, std::false_type{});
-    else run_loop(std::integral_constant<int, 8>{}, std::false_type{});
+    if constexpr (UNI) {
+        if (nth == TOK) run_loop(std::integral_constant<int, 8>{}, std::true_type{});
+        else if (max_wn <= 5) run_loop(std::integral_constant<int, 5>{}, std::false_type{});
+        else run_loop(std::integral_constant<int, 8>{}, std::false_type{});
+    } else {
+        if (max_wn <= 5) run_loop(std::integral_constant<int, 5>{}, std::false_type{});
+        else run_loop(std::integral_constant<int, 8>{}, std::false_type{});
+    }
 
     cp_async_wait0();
     __syncthreads();
@@ -478,16 +483,71 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
         return;
     }
 
-    // Zero-conflict STS.128 / LDS.128 XOR-swizzled sI4[64][32] = 32 KiB (<= TOK_OFF for all codes).
-    int4* sI4 = reinterpret_cast<int4*>(smem);
+    if constexpr (UNI) {
+        // Zero-conflict STS.128 / LDS.128 XOR-swizzled sI4[64][32] = 32 KiB (<= TOK_OFF for all codes).
+        int4* sI4 = reinterpret_cast<int4*>(smem);
+        const int row0 = blk * 128 + 4 * lane;
+        const uint2 sv = epi_scales(s, row0);
+        const uint32_t sb = epi_signs(s, row0);
+        const float sc0 = h2f_bits(uint16_t(sv.x));
+        const float sc1 = h2f_bits(uint16_t(sv.x >> 16));
+        const float sc2 = h2f_bits(uint16_t(sv.y));
+        const float sc3 = h2f_bits(uint16_t(sv.y >> 16));
+        const int scol = (4 * g + wr) ^ t;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int btok = half ? tok_split : 0;
+            const int hntok = half ? max(0, nth - tok_split) : min(nth, tok_split);
+            if (hntok > 0) {
+                if (wc == half && wn > 0) {
+#pragma unroll
+                    for (int n = 0; n < 8; ++n) {
+                        const int lt0 = 8 * n + 2 * t;
+                        if (lt0 < hntok) {
+                            sI4[lt0 * 32 + scol] = make_int4(acc[0][n][0], acc[0][n][2], acc[1][n][0], acc[1][n][2]);
+                            if (lt0 + 1 < hntok) {
+                                sI4[(lt0 + 1) * 32 + scol] = make_int4(acc[0][n][1], acc[0][n][3], acc[1][n][1], acc[1][n][3]);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+#pragma unroll 4
+                for (int tt = 0; tt < 8; ++tt) {
+                    const int lt = 8 * w + tt;
+                    if (lt >= hntok) break;
+                    const int4 v = sI4[lt * 32 + (lane ^ ((lt >> 1) & 3))];
+                    const float2 tk = sTok[btok + lt];
+                    float z[4] = {
+                        fmul(fsub(i2f(v.x), tk.x), fmul(tk.y, sc0)),
+                        fmul(fsub(i2f(v.y), tk.x), fmul(tk.y, sc1)),
+                        fmul(fsub(i2f(v.z), tk.x), fmul(tk.y, sc2)),
+                        fmul(fsub(i2f(v.w), tk.x), fmul(tk.y, sc3))
+                    };
+                    fwht_out(z, lane, s.bo);
+                    if constexpr (SCATTER) {
+                        if (row0 < s.N) {
+                            const int dst_p = members[first + btok + lt];
+                            const uint32_t b0 = uint32_t(f2bf_bits(fneg_if(z[0], sb & 1u))) << 16;
+                            const uint32_t b1 = uint32_t(f2bf_bits(fneg_if(z[1], (sb >> 1) & 1u))) << 16;
+                            const uint32_t b2 = uint32_t(f2bf_bits(fneg_if(z[2], (sb >> 2) & 1u))) << 16;
+                            const uint32_t b3 = uint32_t(f2bf_bits(fneg_if(z[3], (sb >> 3) & 1u))) << 16;
+                            st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0), make_uint4(b0, b1, b2, b3));
+                        }
+                    } else {
+                        epi_store_sb(s, btok + lt, row0, sb, z);
+                    }
+                }
+                if (half == 0 && nth > tok_split) __syncthreads();
+            }
+        }
+        return;
+    }
+
+    int* sI = reinterpret_cast<int*>(smem);
     const int row0 = blk * 128 + 4 * lane;
     const uint2 sv = epi_scales(s, row0);
     const uint32_t sb = epi_signs(s, row0);
-    const float sc0 = h2f_bits(uint16_t(sv.x));
-    const float sc1 = h2f_bits(uint16_t(sv.x >> 16));
-    const float sc2 = h2f_bits(uint16_t(sv.y));
-    const float sc3 = h2f_bits(uint16_t(sv.y >> 16));
-    const int scol = (4 * g + wr) ^ t;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int btok = half ? tok_split : 0;
@@ -495,44 +555,26 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
         if (hntok > 0) {
             if (wc == half && wn > 0) {
 #pragma unroll
-                for (int n = 0; n < 8; ++n) {
-                    const int lt0 = 8 * n + 2 * t;
-                    if (lt0 < hntok) {
-                        sI4[lt0 * 32 + scol] = make_int4(acc[0][n][0], acc[0][n][2], acc[1][n][0], acc[1][n][2]);
-                        if (lt0 + 1 < hntok) {
-                            sI4[(lt0 + 1) * 32 + scol] = make_int4(acc[0][n][1], acc[0][n][3], acc[1][n][1], acc[1][n][3]);
+                for (int dj = 0; dj < 2; ++dj)
+#pragma unroll
+                    for (int n = 0; n < 8; ++n)
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const int R = mrow(2 * wr + dj, g, r >> 1), lt = 8 * n + 2 * t + (r & 1);
+                            if (lt < hntok) sI[lt * 132 + R] = acc[dj][n][r];
                         }
-                    }
-                }
             }
             __syncthreads();
 #pragma unroll 4
             for (int tt = 0; tt < 8; ++tt) {
                 const int lt = 8 * w + tt;
                 if (lt >= hntok) break;
-                const int4 v = sI4[lt * 32 + (lane ^ ((lt >> 1) & 3))];
+                const int4 v = *reinterpret_cast<const int4*>(sI + lt * 132 + 4 * lane);
                 const float2 tk = sTok[btok + lt];
-                float z[4] = {
-                    fmul(fsub(i2f(v.x), tk.x), fmul(tk.y, sc0)),
-                    fmul(fsub(i2f(v.y), tk.x), fmul(tk.y, sc1)),
-                    fmul(fsub(i2f(v.z), tk.x), fmul(tk.y, sc2)),
-                    fmul(fsub(i2f(v.w), tk.x), fmul(tk.y, sc3))
-                };
-                fwht_out(z, lane, s.bo);
-                if constexpr (SCATTER) {
-                    if (row0 < s.N) {
-                        const int dst_p = members[first + btok + lt];
-                        const uint32_t b0 = uint32_t(f2bf_bits(fneg_if(z[0], sb & 1u))) << 16;
-                        const uint32_t b1 = uint32_t(f2bf_bits(fneg_if(z[1], (sb >> 1) & 1u))) << 16;
-                        const uint32_t b2 = uint32_t(f2bf_bits(fneg_if(z[2], (sb >> 2) & 1u))) << 16;
-                        const uint32_t b3 = uint32_t(f2bf_bits(fneg_if(z[3], (sb >> 3) & 1u))) << 16;
-                        st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0), make_uint4(b0, b1, b2, b3));
-                    }
-                } else {
-                    epi_store_sb(s, btok + lt, row0, sb, z);
-                }
+                epi_a8_rf_out<SCATTER>(s, btok + lt, row0, sv, sb, tk.x, tk.y, lane, v, false, y_f32, ldy,
+                                       SCATTER ? members[first + btok + lt] : 0);
             }
-            if (half == 0 && nth > tok_split) __syncthreads();
+            if (half == 0) __syncthreads();
         }
     }
 }
