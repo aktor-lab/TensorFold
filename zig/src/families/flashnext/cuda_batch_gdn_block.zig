@@ -41,6 +41,12 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     const lanes_fused = self.lanes.len > 0 and !self.prompt_lanes and try gdn_fused.lanes(self, lw, layer, li);
     // a shared round's steps in one launch each (with normShiftOn its gated norm too), else the lane loop below
     const ran: gdn_lanes.Ran = if (self.lanes.len > 0 and !lanes_fused and !self.prompt_lanes) try gdn_lanes.once(self, lw, layer, li) else .none;
+    const use_q4_bf16_gdn = self.lanes.len == 0 and keep.log == 0 and !fused and !carried and
+        n >= 64 and parts.chainTprKh48(h, self.k.sms) and
+        !(parts.chainChunk(h, n) or (self.hooks.prompt and self.pos0 >= 64 and (self.pos0 & 31) == 0 and (h.eql(.full) or h.eql(.half)) and parts.chunkOn())) and
+        s.proj % 16 == 0 and s.gv % 16 == 0 and s.ys % 16 == 0 and s.gout % 8 == 0 and
+        lw.cw.ptr % 8 == 0 and lw.norm.ptr % 8 == 0 and self.seq.conv[li].ptr % 8 == 0 and
+        self.k.gdn_q4_bf16 != null;
     if (fused) {
         // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
         const st = self.seq.state[li].ptr;
@@ -50,6 +56,17 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
         // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
         try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
         try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
+    } else if (use_q4_bf16_gdn) {
+        const q4 = self.k.gdn_q4_bf16.?;
+        var f: cuda.Args = .{};
+        inline for (.{ s.proj, self.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb }) |v| f.add(v);
+        f.add(cint(n));
+        try cuda.launch.launch(q4.front_bf16v, .{ .grid = .{ .x = @intCast(cdiv(n, 32)), .y = 2 * h.nk + h.nv }, .block = .{ .x = 128 } }, self.stream, &f);
+        var a: cuda.Args = .{};
+        inline for (.{ s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, if (keep.state_out != 0) keep.state_out else self.seq.state[li].ptr }) |v| a.add(v);
+        a.add(cint(n));
+        a.add(s.ys);
+        try cuda.launch.launch(q4.chain_kh48_bf16, parts.chainTprKh48Bf16Config(), self.stream, &a);
     } else if (self.lanes.len == 0) {
         try front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
         try chain(self, g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, self.pos0, n, s.ys);
@@ -79,7 +96,15 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     if (carried) {
         try gdn_fused.normShift(self.k.norm_shift, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, self.seq.conv[li].ptr, keep.proj, keep.hist);
     } else if (!fused and !lanes_fused and ran != .normed) {
-        if (h.eql(.half)) {
+        if (use_q4_bf16_gdn) {
+            const q4 = self.k.gdn_q4_bf16.?;
+            var nb: cuda.Args = .{};
+            inline for (.{ s.ys, s.proj, lw.norm.ptr }) |v| nb.add(v);
+            nb.add(wt.eps);
+            inline for (.{ s.gout, s.gxs }) |v| nb.add(v);
+            nb.add(cint(n));
+            try cuda.launch.launch(q4.norm_bf16, .{ .grid = .{ .x = @intCast(cdiv(n, 16)), .y = h.nv }, .block = .{ .x = 128 } }, self.stream, &nb);
+        } else if (h.eql(.half)) {
             var nb: cuda.Args = .{};
             inline for (.{ s.ys, s.proj, lw.norm.ptr }) |v| nb.add(v);
             nb.add(wt.eps);

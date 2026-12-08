@@ -86,11 +86,16 @@ pub fn chainTprShort(h: anytype, rows: usize) bool {
 /// 48-SM adapted key-head-aligned fn_gdn_chain_tpr_short_kh48 for Qwen4-35B-A3B (NK=16, NV=32):
 /// 48 CTAs (16 key heads x 3 splits = 88+80+88 rows/head), 352 threads, STEPS=32 double-buffered (89,088 B <= 99 KiB).
 pub const chain_tpr_kh48_smem: u32 = 2 * 32 * (2 * 128 * 4 + 88 * 4 + 16);
+/// 48-SM GB10 Qwen4-35B-A3B (NK=16, NV=32) BF16-intermediate GDN prefill chain config (89,088 B SMEM <= 99 KiB).
+pub const chain_tpr_kh48_bf16_smem: u32 = 2 * 32 * (2 * 128 * 4 + 88 * 2 + 16) + 2 * 32 * 88 * 2;
 pub fn chainTprKh48(h: anytype, sms: u32) bool {
-    return sms == 48 and h.eql(.qwen4_moe);
+    return h.eql(.qwen4_moe) and sms == 48;
 }
 pub fn chainTprKh48Config() cuda.launch.Config {
     return .{ .grid = .{ .x = 48 }, .block = .{ .x = 352 }, .shared = chain_tpr_kh48_smem };
+}
+pub fn chainTprKh48Bf16Config() cuda.launch.Config {
+    return .{ .grid = .{ .x = 48 }, .block = .{ .x = 352 }, .shared = chain_tpr_kh48_bf16_smem };
 }
 /// On by default (DECISIONS 26 Nov, 423-item quality gate + 164/164 MODE=self): a prompt pass of 64 rows or more
 pub fn chunkOn() bool {

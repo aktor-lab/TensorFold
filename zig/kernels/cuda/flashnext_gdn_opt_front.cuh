@@ -97,12 +97,12 @@ __device__ __forceinline__ void unpack_u2_bf16(uint2 u, float (&out)[4]) {
     out[3] = __uint_as_float(u.y & 0xFFFF0000u);
 }
 
-template <int NK, int NV>
+template <int NK, int NV, bool BF16_V = false>
 __device__ __forceinline__ void gdn_front_warp_balanced(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
         const float* __restrict__ dt_bias, float* __restrict__ qn, float* __restrict__ kn,
-        float* __restrict__ v, float* __restrict__ gb, int rows, int plant_fault) {
+        void* __restrict__ v_raw, float* __restrict__ gb, int rows, int plant_fault) {
     constexpr int C = Geom<NK, NV>::C, PW = Geom<NK, NV>::PW;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -173,12 +173,17 @@ __device__ __forceinline__ void gdn_front_warp_balanced(
                 acc = acc + w[e][1] * x1[e];
                 acc = acc + w[e][2] * x2[e];
                 acc = acc + w[e][3] * x3[e];
-                y[e] = bf(acc / (1.0f + expf(-acc)));
+                y[e] = BF16_V ? (acc / (1.0f + expf(-acc))) : bf(acc / (1.0f + expf(-acc)));
                 x0[e] = x1[e]; x1[e] = x2[e]; x2[e] = x3[e];
             }
             if (plant_fault && r == 0 && hv == 0 && lane == 0) y[0] += 1.0f;
-            *reinterpret_cast<float4*>(v + (static_cast<size_t>(r) * NV + hv) * DV + lane * 4) =
-                make_float4(y[0], y[1], y[2], y[3]);
+            if constexpr (BF16_V) {
+                const uint2 packed = make_uint2(pack2(y[0], y[1]), pack2(y[2], y[3]));
+                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(v_raw) + (static_cast<size_t>(r) * NV + hv) * DV + lane * 4) = packed;
+            } else {
+                *reinterpret_cast<float4*>(reinterpret_cast<float*>(v_raw) + (static_cast<size_t>(r) * NV + hv) * DV + lane * 4) =
+                    make_float4(y[0], y[1], y[2], y[3]);
+            }
         }
         if (lane < n_r) {
             const int r = r0 + lane;
@@ -196,13 +201,24 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_front_h8_opt(
         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
         const float* __restrict__ dt_bias, float* __restrict__ qn, float* __restrict__ kn,
         float* __restrict__ v, float* __restrict__ gb, int rows, int plant_fault = 0) {
-    gdn_front_warp_balanced<8, 24>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, rows, plant_fault);
+    gdn_front_warp_balanced<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, rows, plant_fault);
+}
+
+// Qwen4-35B-A3B (NK=16, NV=32) warp-balanced sliding-window front with BF16 v output (KL=0 bit-exact).
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_front_q4_bf16v(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+        const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
+        const float* __restrict__ dt_bias, float* __restrict__ qn, float* __restrict__ kn,
+        __nv_bfloat16* __restrict__ v, float* __restrict__ gb, int rows) {
+    if constexpr (FN_GDN_VALUE_HEADS == 32) {
+        gdn_front_warp_balanced<16, 32, true>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, rows, 0);
+    }
 }
 
 // 2. fn_gdn_norm_h8_opt: 1 warp per (row, head), 4 rows per CTA, 0 SMEM, 0 __syncthreads() (100% BIT-EXACT!)
-template <int NK, int NV>
+template <int NK, int NV, bool BF16_YS = false>
 __device__ __forceinline__ void gdn_norm_warp(
-        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P,
+        const void* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P,
         const __nv_bfloat16* __restrict__ norm_w, float eps,
         __nv_bfloat16* __restrict__ out, float* __restrict__ xs, int rows, int plant_fault) {
     constexpr int C = Geom<NK, NV>::C, PW = Geom<NK, NV>::PW;
@@ -213,18 +229,23 @@ __device__ __forceinline__ void gdn_norm_warp(
     if (r >= rows) return;
 
     const size_t head_off = (static_cast<size_t>(r) * NV + hv) * DV;
-    const float4 y4 = __ldg(reinterpret_cast<const float4*>(ys_in + head_off + lane * 4));
+    float yv[4];
+    if constexpr (BF16_YS) {
+        unpack_u2_bf16(__ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(ys_in) + head_off + lane * 4)), yv);
+    } else {
+        const float4 y4 = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(ys_in) + head_off + lane * 4));
+        yv[0] = y4.x; yv[1] = y4.y; yv[2] = y4.z; yv[3] = y4.w;
+    }
     float ss = 0.0f;
-    ss = ss + y4.x * y4.x;
-    ss = ss + y4.y * y4.y;
-    ss = ss + y4.z * y4.z;
-    ss = ss + y4.w * y4.w;
+    ss = ss + yv[0] * yv[0];
+    ss = ss + yv[1] * yv[1];
+    ss = ss + yv[2] * yv[2];
+    ss = ss + yv[3] * yv[3];
     ss = tf_common::warp_sum(ss);
     const float rinv = 1.0f / sqrtf(ss / static_cast<float>(DV) + eps);
 
     const uint2 w4 = __ldg(reinterpret_cast<const uint2*>(norm_w + lane * 4));
     const uint2 z4 = __ldg(reinterpret_cast<const uint2*>(P + static_cast<size_t>(r) * PW + C + hv * DV + lane * 4));
-    const float yv[4] = {y4.x, y4.y, y4.z, y4.w};
     const float wv[4] = {__uint_as_float(w4.x << 16), __uint_as_float(w4.x & 0xFFFF0000u),
                          __uint_as_float(w4.y << 16), __uint_as_float(w4.y & 0xFFFF0000u)};
     const float zv[4] = {__uint_as_float(z4.x << 16), __uint_as_float(z4.x & 0xFFFF0000u),
@@ -258,7 +279,63 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8_opt(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P,
         const __nv_bfloat16* __restrict__ norm_w, float eps,
         __nv_bfloat16* __restrict__ out, float* __restrict__ xs, int rows, int plant_fault = 0) {
-    gdn_norm_warp<8, 24>(ys_in, P, norm_w, eps, out, xs, rows, plant_fault);
+    gdn_norm_warp<8, 24, false>(ys_in, P, norm_w, eps, out, xs, rows, plant_fault);
+}
+
+// Qwen4-35B-A3B (NK=16, NV=32) 0-SMEM warp-balanced gated RMSNorm reading BF16 ys_in (4 rows/warp, 16 rows/CTA,
+// register-cached norm_w, streaming st.global.cs output, KL=0 bit-exact).
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_q4_bf16(
+        const __nv_bfloat16* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P,
+        const __nv_bfloat16* __restrict__ norm_w, float eps,
+        __nv_bfloat16* __restrict__ out, float* __restrict__ xs, int rows) {
+    if constexpr (FN_GDN_VALUE_HEADS == 32) {
+        constexpr int NK = 16, NV = 32;
+        constexpr int C = Geom<NK, NV>::C, PW = Geom<NK, NV>::PW;
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int r0 = (static_cast<int>(blockIdx.x) * 4 + warp) * 4;
+        const int hv = static_cast<int>(blockIdx.y);
+        if (r0 >= rows) return;
+
+        float wv[4];
+        unpack_u2_bf16(__ldg(reinterpret_cast<const uint2*>(norm_w + lane * 4)), wv);
+
+        const int n_r = min(4, rows - r0);
+        for (int dr = 0; dr < n_r; ++dr) {
+            const int r = r0 + dr;
+            const size_t head_off = (static_cast<size_t>(r) * NV + hv) * DV;
+            float yv[4], zv[4];
+            unpack_u2_bf16(__ldg(reinterpret_cast<const uint2*>(ys_in + head_off + lane * 4)), yv);
+            unpack_u2_bf16(__ldg(reinterpret_cast<const uint2*>(P + static_cast<size_t>(r) * PW + C + hv * DV + lane * 4)), zv);
+            float ss = 0.0f;
+            ss = ss + yv[0] * yv[0];
+            ss = ss + yv[1] * yv[1];
+            ss = ss + yv[2] * yv[2];
+            ss = ss + yv[3] * yv[3];
+            ss = tf_common::warp_sum(ss);
+            const float rinv = 1.0f / sqrtf(ss / static_cast<float>(DV) + eps);
+            float ov[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float yn = bf(bf(yv[i] * rinv) * wv[i]);
+                ov[i] = bf(yn * tf_common::sigmoidf_(zv[i]));
+            }
+            const uint2 packed = make_uint2(pack2(ov[0], ov[1]), pack2(ov[2], ov[3]));
+            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(reinterpret_cast<uint2*>(out + head_off + lane * 4)),
+                         "r"(packed.x), "r"(packed.y));
+            float b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float t16 = ov[i] + __shfl_xor_sync(0xffffffffu, ov[i], 4);
+                float t8  = t16   + __shfl_xor_sync(0xffffffffu, t16,   2);
+                b[i]      = t8    + __shfl_xor_sync(0xffffffffu, t8,    1);
+            }
+            const float gs = (b[0] + b[2]) + (b[1] + b[3]);
+            if ((lane & 7) == 0) {
+                xs[static_cast<size_t>(r) * (NV * DV / 32) + hv * (DV / 32) + (lane >> 3)] = gs;
+            }
+        }
+    }
 }
 
 // 3. 2-Stage Chunked Tensor Core WY/DeltaNet Scan (100% BIT-EXACT to fn_gdn_chain_chunk_h8!)

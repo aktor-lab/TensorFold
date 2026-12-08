@@ -330,6 +330,231 @@ __device__ __forceinline__ void chain_kh48(const float* __restrict__ qn, const f
         }
     }
 }
+
+__device__ __forceinline__ void stcs_u4(uint4* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+template <int MAX_ROWS>
+__device__ __forceinline__ __nv_bfloat16 step_tpr4_kh48_bf16_ret(float (&s)[8][4], const unsigned char* d, int lrow, int t, int j) {
+    constexpr int TPR = 4;
+    constexpr int L = 8;
+    const float4* kd4 = reinterpret_cast<const float4*>(d);
+    const float4* qd4 = reinterpret_cast<const float4*>(d + DK * 4);
+    const float vv = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(d + 2 * DK * 4)[lrow]);
+    const float2 gbv = *reinterpret_cast<const float2*>(d + 2 * DK * 4 + MAX_ROWS * 2 + j * 8);
+    const float g = gbv.x;
+    const float beta = gbv.y;
+
+    float4 k4[L];
+#pragma unroll
+    for (int l = 0; l < L; ++l) k4[l] = kd4[l * TPR + t];
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        s[l][0] = s[l][0] * g;
+        s[l][1] = s[l][1] * g;
+        s[l][2] = s[l][2] * g;
+        s[l][3] = s[l][3] * g;
+    }
+    float x[L], p1[L];
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        x[l] = s[l][0] * k4[l].x;
+        p1[l] = s[l][1] * k4[l].y;
+    }
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][2] * k4[l].z;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][3] * k4[l].w;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+
+    const float kv = tree<TPR>(x) + 0.0f;
+    const float delta = (vv - kv) * beta;
+
+    float4 q4[L];
+#pragma unroll
+    for (int l = 0; l < L; ++l) q4[l] = qd4[l * TPR + t];
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        s[l][0] = s[l][0] + k4[l].x * delta;
+        s[l][1] = s[l][1] + k4[l].y * delta;
+        s[l][2] = s[l][2] + k4[l].z * delta;
+        s[l][3] = s[l][3] + k4[l].w * delta;
+    }
+#pragma unroll
+    for (int l = 0; l < L; ++l) {
+        x[l] = s[l][0] * q4[l].x;
+        p1[l] = s[l][1] * q4[l].y;
+    }
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][2] * q4[l].z;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+#pragma unroll
+    for (int l = 0; l < L; ++l) p1[l] = s[l][3] * q4[l].w;
+#pragma unroll
+    for (int l = 0; l < L; ++l) x[l] = x[l] + p1[l];
+
+    return __float2bfloat16_rn(tree<TPR>(x) + 0.0f);
+}
+
+// 48-SM key-head-aligned exact-order (--fmad=false, KL=0) scan with BF16 v input and
+// double-buffered coalesced __stcs BF16 ys_out staging:
+// - 16 key heads x 3 CTAs/key-head = 48 CTAs (1 CTA/SM, 88+80+88 warp-aligned rows, 16B-aligned fr0/n_rows)
+// - ROW_KH_BF16 = 2*512 + 88*2 + 16 = 1,216 B -> 2*32*1,216 = 77,824 B input ring
+// - Double-buffered BF16 ys_out staging = 2*32*88*2 = 11,264 B -> 89,088 B total SMEM (<= 99 KiB)
+// - Overlapped coalesced st.global.cs.v4.u32 flush (1 store/thread/32-step batch) during next-batch cp.async
+template <int NK, int NV, int STEPS, int UNROLL>
+__device__ __forceinline__ void chain_kh48_bf16(const float* __restrict__ qn, const float* __restrict__ kn,
+                                                const __nv_bfloat16* __restrict__ v, const float* __restrict__ gb,
+                                                const float* state_in, float* state_out, int rows,
+                                                __nv_bfloat16* __restrict__ ys_out) {
+    constexpr int TPR = 4;
+    constexpr int L = 8;
+    constexpr int MAX_ROWS = 88;
+    constexpr int THREADS = MAX_ROWS * TPR;                 // 352 threads (11 warps)
+    constexpr int ROW_KH_BF16 = 2 * DK * 4 + MAX_ROWS * 2 + 16;  // 1,216 B (16B aligned)
+    extern __shared__ __align__(16) unsigned char smem[];
+    __nv_bfloat16* ys_smem = reinterpret_cast<__nv_bfloat16*>(smem + 2 * STEPS * ROW_KH_BF16);
+
+    const int hk = blockIdx.x / 3;
+    const int sub = blockIdx.x % 3;
+    const int hv0 = hk * 2;
+    const int hv1 = hv0 + 1;
+    const int fr0 = (sub == 0) ? (hv0 * DV) : (sub == 1 ? (hv0 * DV + 88) : (hv1 * DV + 40));
+    const int n_rows = (sub == 1) ? 80 : 88;
+    const int nq = n_rows >> 3;  // 11 (88 bf16 = 176B) or 10 (80 bf16 = 160B) 16B chunks per row
+
+    const int lrow = threadIdx.x >> 2;
+    const int t = threadIdx.x & 3;
+    const int warp = threadIdx.x >> 5;
+    const bool warp_live = (warp * 8) < n_rows;
+    const int j = (sub == 0) ? 0 : (sub == 2 ? 1 : (warp >= 5 ? 1 : 0));
+
+    const int flush_rr = threadIdx.x / nq;
+    const int flush_u = threadIdx.x - flush_rr * nq;
+
+    const bool a16_in = (reinterpret_cast<uintptr_t>(state_in) & 15) == 0;
+    const bool a16_out = (reinterpret_cast<uintptr_t>(state_out) & 15) == 0;
+
+    float s[L][4];
+    if (warp_live) {
+        const size_t sbase = (size_t)(fr0 + lrow) * DK;
+#pragma unroll
+        for (int l = 0; l < L; ++l) {
+            if (a16_in) {
+                const float4 a = ldcs_f4(state_in + sbase + (l * TPR + t) * 4);
+                s[l][0] = a.x; s[l][1] = a.y; s[l][2] = a.z; s[l][3] = a.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+            }
+        }
+    }
+
+    auto load = [&](int buf, int r0) {
+        unsigned char* base = smem + buf * STEPS * ROW_KH_BF16;
+        const int n = min(STEPS, rows - r0);
+        for (int c = threadIdx.x; c < (n << 6); c += THREADS) {
+            const int r = c >> 6;
+            const int u = c & 63;
+            const int rr = r0 + r;
+            cp16(base + r * ROW_KH_BF16 + u * 16, (u < 32 ? kn : qn) + ((size_t)rr * NK + hk) * DK + (u & 31) * 4);
+        }
+        for (int c = threadIdx.x; c < (n << 4); c += THREADS) {
+            const int r = c >> 4;
+            const int u = c & 15;
+            const int rr = r0 + r;
+            if (u < nq) {
+                cp16(base + r * ROW_KH_BF16 + 2 * DK * 4 + u * 16, v + (size_t)rr * NV * DV + fr0 + u * 8);
+            } else if (u < nq + 2) {
+                const int slot = u - nq;
+                cp8(base + r * ROW_KH_BF16 + 2 * DK * 4 + MAX_ROWS * 2 + slot * 8,
+                    gb + ((size_t)rr * NV + (slot ? hv1 : hv0)) * 2);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    auto flush_ys = [&](int buf, int prev_r0, int prev_n) {
+        if (flush_rr < prev_n) {
+            const __nv_bfloat16* prev_ys = ys_smem + buf * STEPS * MAX_ROWS;
+            const uint4 v4 = reinterpret_cast<const uint4*>(prev_ys + flush_rr * MAX_ROWS)[flush_u];
+            // Normal L2-cached coalesced 16B store: at live 1,536-row chunks, BF16 ys (12.6 MB) fits
+            // inside GB10's 24 MiB L2 for warm handoff directly into fn_gdn_norm_q4_bf16.
+            reinterpret_cast<uint4*>(ys_out + (size_t)(prev_r0 + flush_rr) * NV * DV + fr0)[flush_u] = v4;
+        }
+    };
+
+    const int batches = (rows + STEPS - 1) / STEPS;
+    if (batches > 0) load(0, 0);
+
+    for (int bi = 0; bi < batches; ++bi) {
+        if (bi + 1 < batches) {
+            load((bi + 1) & 1, (bi + 1) * STEPS);
+            if (bi > 0) flush_ys((bi - 1) & 1, (bi - 1) * STEPS, STEPS);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            if (bi > 0) flush_ys((bi - 1) & 1, (bi - 1) * STEPS, STEPS);
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+
+        const unsigned char* base = smem + (bi & 1) * STEPS * ROW_KH_BF16;
+        __nv_bfloat16* ys_cur = ys_smem + (bi & 1) * STEPS * MAX_ROWS;
+        const int r0 = bi * STEPS;
+        const int n = min(STEPS, rows - r0);
+
+        if (warp_live) {
+            int rr = 0;
+            for (; rr + UNROLL <= n; rr += UNROLL) {
+                // Register-buffer UNROLL outputs so zero STS instructions alias input SMEM inside the loop,
+                // preserving nvcc's cross-iteration LDS.128 pipelining (166 regs, 0 spills).
+                __nv_bfloat16 ob[UNROLL];
+#pragma unroll
+                for (int u = 0; u < UNROLL; ++u) {
+                    ob[u] = step_tpr4_kh48_bf16_ret<MAX_ROWS>(s, base + (rr + u) * ROW_KH_BF16, lrow, t, j);
+                }
+                if (t == 0) {
+#pragma unroll
+                    for (int u = 0; u < UNROLL; ++u) ys_cur[(rr + u) * MAX_ROWS + lrow] = ob[u];
+                }
+            }
+            for (; rr < n; ++rr) {
+                const __nv_bfloat16 o = step_tpr4_kh48_bf16_ret<MAX_ROWS>(s, base + rr * ROW_KH_BF16, lrow, t, j);
+                if (t == 0) ys_cur[rr * MAX_ROWS + lrow] = o;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (batches > 0) {
+        const int last_bi = batches - 1;
+        const int last_r0 = last_bi * STEPS;
+        flush_ys(last_bi & 1, last_r0, rows - last_r0);
+    }
+
+    if (warp_live) {
+        const size_t sbase = (size_t)(fr0 + lrow) * DK;
+#pragma unroll
+        for (int l = 0; l < L; ++l) {
+            if (a16_out) {
+                stcs_f4(state_out + sbase + (l * TPR + t) * 4,
+                        make_float4(s[l][0], s[l][1], s[l][2], s[l][3]));
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
+            }
+        }
+    }
+}
 }  // namespace gdn_tpr
 
 // The prompt chain on four threads a state row, a contiguous range of the layer's 48 x 128 state rows a block, the
@@ -364,6 +589,15 @@ extern "C" __global__ void __launch_bounds__(352, 1) fn_gdn_chain_tpr_short_kh48
                                                                                  float* ys_out) {
     if constexpr (FN_GDN_VALUE_HEADS == 32) {
         gdn_tpr::chain_kh48<16, 32, 32, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+    }
+}
+
+// fn_gdn_chain_tpr_short on one rank's 8 key and 24 value heads.
+extern "C" __global__ void __launch_bounds__(352, 1) fn_gdn_chain_tpr_short_kh48_bf16(
+        const float* qn, const float* kn, const __nv_bfloat16* v, const float* gb,
+        const float* state_in, float* state_out, int rows, __nv_bfloat16* ys_out) {
+    if constexpr (FN_GDN_VALUE_HEADS == 32) {
+        gdn_tpr::chain_kh48_bf16<16, 32, 32, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
     }
 }
 
