@@ -1422,6 +1422,7 @@ FQ_DEV void pdl_dn_body(const Args& a) {
         }
     }
     __syncthreads();
+    if (tid < rows) const_cast<int*>(xsum)[tid] = 0;
 
     int8_t* const uxq_g = const_cast<int8_t*>(a.dn.xq);
     float* const uamax_g = reinterpret_cast<float*>(uxq_g + CH * LOW);
