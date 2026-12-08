@@ -105,7 +105,7 @@ pub fn lanes(pass: anytype, lw: anytype, layer: usize, li: usize) !bool {
             try launch(g.fused, pass.stream, in, l.rows, out, xs);
         } else {
             try late.front(pass.k, pass.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
-            try late.chain(pass.k, pass.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
+            try late.chain(pass.k, pass.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v, li);
             try norm(g.norm, pass.stream, s.ys + v, proj, lw.norm.ptr, out, xs, l.rows, h);
         }
         // the lane's conv window moves on now: its block has read it

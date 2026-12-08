@@ -63,7 +63,7 @@ pub fn seqOn(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, 
     errdefer seq.deinit(gpa);
     seq.logits = try gpa.alloc(u8, vocab * 2);
     seq.conv = try prompt.zeros(gpa, driver, stream, h.linearLayers(), sizes.convBytes(h));
-    seq.state = try prompt.zeros(gpa, driver, stream, h.linearLayers(), sizes.stateBytes(h));
+    seq.state = try zeroStates(gpa, driver, stream, h);
     seq.kc = if (seq.paged) |*p| try p.views(gpa, driver, .key) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), kvBytes(cap, h));
     seq.vc = if (seq.paged) |*p| try p.views(gpa, driver, .value) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), kvBytes(cap, h));
     seq.ikc = if (seq.paged) |*p| try p.views(gpa, driver, .index) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), sizes.indexBytes(cap));
@@ -76,7 +76,29 @@ pub fn seqOn(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, 
 /// A sequence's fixed-size buffers in one block (newSeqIn) at heads `h`: its conv windows, states and n-gram tail.
 pub fn seqPartsBytes(h: Heads) usize {
     const a = std.mem.alignForward;
-    return h.linearLayers() * a(usize, sizes.convBytes(h), 256) + h.linearLayers() * a(usize, sizes.stateBytes(h), 256) + a(usize, ple_tail_n * h.wide() * 2, 256);
+    return h.linearLayers() * a(usize, sizes.convBytes(h), 256) + sizes.totalStateBytesAligned(h, 256) + a(usize, ple_tail_n * h.wide() * 2, 256);
+}
+
+/// Allocates and zeroes one GDN state buffer per linear layer with its per-layer byte size.
+fn zeroStates(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, h: Heads) ![]cuda.DeviceBuffer {
+    const n = h.linearLayers();
+    const bs = try gpa.alloc(cuda.DeviceBuffer, n);
+    errdefer gpa.free(bs);
+    var made: usize = 0;
+    errdefer for (bs[0..made]) |*b| b.free();
+    while (made < n) : (made += 1) {
+        bs[made] = try cuda.DeviceBuffer.alloc(driver, sizes.stateBytesLayer(h, made));
+        try bs[made].fill8(0, stream.handle);
+    }
+    return bs;
+}
+
+/// Borrowed views for each linear layer's GDN state, 256-byte aligned.
+fn stateViewsAt(gpa: std.mem.Allocator, d: *const cuda.Driver, p: *u64, h: Heads) ![]cuda.DeviceBuffer {
+    const n = h.linearLayers();
+    const bs = try gpa.alloc(cuda.DeviceBuffer, n);
+    for (bs, 0..) |*b, li| b.* = viewAt(d, p, sizes.stateBytesLayer(h, li));
+    return bs;
 }
 
 /// A sequence's attention caches in one block (newSeqBlocks) for `cap` tokens at heads `h`: kc, vc, ikc and pooled.
@@ -125,7 +147,7 @@ pub fn newSeqIn(e: *Engine, cap: usize, block: cuda.DeviceBuffer) !Seq {
     try e.stream.d.check(e.stream.d.api.cuMemsetD8Async(block.ptr, 0, seqPartsBytes(e.heads), e.stream.handle), "cuMemsetD8Async");
     var at = block.ptr;
     seq.conv = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.convBytes(e.heads));
-    seq.state = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.stateBytes(e.heads));
+    seq.state = try stateViewsAt(e.gpa, e.driver, &at, e.heads);
     seq.tail = viewAt(e.driver, &at, ple_tail_n * e.heads.wide() * 2);
     seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, e.heads.fullLayers(), kvBytes(cap, e.heads));
     seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, e.heads.fullLayers(), kvBytes(cap, e.heads));
@@ -164,7 +186,7 @@ pub fn newSeqBlocks(e: *Engine, cap: usize, block: cuda.DeviceBuffer, kv_block: 
     try e.stream.d.check(e.stream.d.api.cuMemsetD8Async(kv_block.ptr, 0, kv_len, e.stream.handle), "cuMemsetD8Async");
     var at = block.ptr;
     seq.conv = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.convBytes(e.heads));
-    seq.state = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.stateBytes(e.heads));
+    seq.state = try stateViewsAt(e.gpa, e.driver, &at, e.heads);
     seq.tail = viewAt(e.driver, &at, ple_tail_n * e.heads.wide() * 2);
     std.debug.assert(at - block.ptr == parts_len);
     var kat = kv_block.ptr;

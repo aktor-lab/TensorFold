@@ -34,7 +34,7 @@ fn attnBytes(at: usize, h: Heads) usize {
 
 /// Device bytes a state at the model's heads `h` after `at` tokens takes: fixed DeltaNet pieces, attention by token.
 pub fn bytes(at: usize, head: bool, h: Heads) usize {
-    const own = h.linearLayers() * (sizes.convBytes(h) + sizes.stateBytes(h)) + h.fullLayers() * attnBytes(at, h) + wt.ple_tail_n * h.wide() * 2;
+    const own = h.linearLayers() * sizes.convBytes(h) + sizes.totalStateBytes(h) + h.fullLayers() * attnBytes(at, h) + wt.ple_tail_n * h.wide() * 2;
     return own + if (head) attnBytes(at, head_heads) else 0;
 }
 
@@ -65,7 +65,6 @@ pub const Snap = struct {
 /// Where a kept state's pieces sit in its buffer (move's order) for a pass's marks (Hooks.marks): whole heads only.
 pub const layout = struct {
     const conv_bytes = sizes.convBytes(.full);
-    const state_bytes = sizes.stateBytes(.full);
     /// A linear layer's conv window and the n-gram tail, in bytes.
     pub const conv_size = conv_bytes;
     pub const tail_size = tail_bytes;
@@ -75,11 +74,11 @@ pub const layout = struct {
     }
     /// Linear layer li's DeltaNet state.
     pub fn state(li: usize) u64 {
-        return wt.linear_n * conv_bytes + li * state_bytes;
+        return wt.linear_n * conv_bytes + sizes.stateOffsetLayer(.full, li);
     }
     /// The n-gram tail of a state after `n` tokens (after every attention cache's rows).
     pub fn tail(n: usize) u64 {
-        return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(n, .full);
+        return wt.linear_n * conv_bytes + sizes.totalStateBytes(.full) + wt.attn_n * attnBytes(n, .full);
     }
 };
 
@@ -131,9 +130,10 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap, at
     for (o.p[0..o.len], bufs[0..o.len], 0..) |p, layers, pi| {
         if (layers.len != p.layers) return error.SnapShape;
         for (layers, 0..) |b, layer| {
-            if (p.n == 0) continue;
+            const piece_n = if (pi == 1) sizes.stateBytesLayer(seq.heads, layer) else p.n;
+            if (piece_n == 0) continue;
             if (way == .rows and (pi < 2 or pi == 6)) {
-                off += p.n;
+                off += piece_n;
                 continue;
             }
             // the model's caches on the stream's pages; the head's too in a pool lane (the layer after the model's)
@@ -156,8 +156,8 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap, at
                 }
                 continue;
             };
-            try copy(stream, snap, off, b.ptr, p.n, way);
-            off += p.n;
+            try copy(stream, snap, off, b.ptr, piece_n, way);
+            off += piece_n;
         }
     }
     std.debug.assert(off == bytes(at, d != null, seq.heads));

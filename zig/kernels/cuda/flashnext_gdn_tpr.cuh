@@ -23,7 +23,7 @@ __device__ __forceinline__ float tree(float (&x)[32 / TPR]) {
     return r;
 }
 // NK key and NV value heads (a layer's 16 and 48, or one rank's 8 and 24), TPR threads a state row, STEPS rows a
-template <int NK, int NV, int TPR, int STEPS, bool ST16, bool FP16S = false>
+template <int NK, int NV, int TPR, int STEPS, bool ST16, GdnStateFmt FMT = GdnStateFmt::Fp32>
 __device__ __forceinline__ void chain(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
                                       const float* __restrict__ gb, const float* state_in, float* state_out, int rows,
                                       float* __restrict__ ys_out, int range) {
@@ -37,8 +37,10 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
     const int frow = live ? fr0 + lrow : fr1 - 1, j = frow / DV - hv0;
     const size_t sbase = (size_t)frow * DK;
     float s[L][4];
-    if constexpr (FP16S) {
+    if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
         gdn_fp16s::load_row<NV, DV, DK, TPR, false>(state_in, frow, t, s);
+    } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+        gdn_fp8s::load_row<NV, DV, DK, TPR, false>(state_in, frow, t, s);
     } else {
 #pragma unroll
         for (int l = 0; l < L; ++l)
@@ -116,8 +118,10 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
         }
         __syncthreads();
     }
-    if constexpr (FP16S) {
+    if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
         gdn_fp16s::store_row<NV, DV, DK, TPR, ST16>(state_out, frow, t, live, s);
+    } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+        gdn_fp8s::store_row<NV, DV, DK, TPR, ST16>(state_out, frow, t, live, s);
     } else if (live) {
 #pragma unroll
         for (int l = 0; l < L; ++l) {
@@ -220,7 +224,7 @@ __device__ __forceinline__ void step_tpr4_kh48(float (&s)[8][4], const unsigned 
 // as 88 + 80 + 88 (exact warp multiples at TPR=4, 0 warps crossing value-head boundary, 1 k+q slot
 // in SMEM -> 2x lower L2 k+q traffic, STEPS=32 double-buffered = 89,088 B <= 99 KiB, UNROLL=16,
 // bit-identical FP32 --fmad=false order to fn_gdn_chain_tpr_short).
-template <int NK, int NV, int STEPS, int UNROLL>
+template <int NK, int NV, int STEPS, int UNROLL, GdnStateFmt FMT = GdnStateFmt::Fp32>
 __device__ __forceinline__ void chain_kh48(const float* __restrict__ qn, const float* __restrict__ kn,
                                            const float* __restrict__ v, const float* __restrict__ gb,
                                            const float* state_in, float* state_out, int rows,
@@ -251,18 +255,24 @@ __device__ __forceinline__ void chain_kh48(const float* __restrict__ qn, const f
 
     float s[L][4];
     if (warp_live) {
-        const size_t sbase = (size_t)(fr0 + lrow) * DK;
+        if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
+            gdn_fp16s::load_row<NV, DV, DK, TPR, true>(state_in, fr0 + lrow, t, s);
+        } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+            gdn_fp8s::load_row<NV, DV, DK, TPR, true>(state_in, fr0 + lrow, t, s);
+        } else {
+            const size_t sbase = (size_t)(fr0 + lrow) * DK;
 #pragma unroll
-        for (int l = 0; l < L; ++l) {
-            if (a16_in) {
-                const float4 a = ldcs_f4(state_in + sbase + (l * TPR + t) * 4);
-                s[l][0] = a.x;
-                s[l][1] = a.y;
-                s[l][2] = a.z;
-                s[l][3] = a.w;
-            } else {
+            for (int l = 0; l < L; ++l) {
+                if (a16_in) {
+                    const float4 a = ldcs_f4(state_in + sbase + (l * TPR + t) * 4);
+                    s[l][0] = a.x;
+                    s[l][1] = a.y;
+                    s[l][2] = a.z;
+                    s[l][3] = a.w;
+                } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+                    for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+                }
             }
         }
     }
@@ -323,15 +333,21 @@ __device__ __forceinline__ void chain_kh48(const float* __restrict__ qn, const f
     }
 
     if (warp_live) {
-        const size_t sbase = (size_t)(fr0 + lrow) * DK;
+        if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
+            gdn_fp16s::store_row<NV, DV, DK, TPR, true>(state_out, fr0 + lrow, t, true, s);
+        } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+            gdn_fp8s::store_row<NV, DV, DK, TPR, true>(state_out, fr0 + lrow, t, true, s);
+        } else {
+            const size_t sbase = (size_t)(fr0 + lrow) * DK;
 #pragma unroll
-        for (int l = 0; l < L; ++l) {
-            if (a16_out) {
-                stcs_f4(state_out + sbase + (l * TPR + t) * 4,
-                        make_float4(s[l][0], s[l][1], s[l][2], s[l][3]));
-            } else {
+            for (int l = 0; l < L; ++l) {
+                if (a16_out) {
+                    stcs_f4(state_out + sbase + (l * TPR + t) * 4,
+                            make_float4(s[l][0], s[l][1], s[l][2], s[l][3]));
+                } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
+                    for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
+                }
             }
         }
     }
@@ -760,31 +776,78 @@ extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_s
     gdn_tpr::chain<8, 24, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
-// Opt-in per-head-row E8M0-scaled FP16 state twins of fn_gdn_chain_tpr[_short][_h8].
+// Opt-in per-head-row E8M0-scaled FP16 state twins of fn_gdn_chain_tpr[_short][_h8] and kh48.
 extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_fp16s(const float* qn, const float* kn, const float* v,
                                                                                      const float* gb, const float* state_in,
                                                                                      float* state_out, int rows, float* ys_out,
                                                                                      int range) {
-    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, false, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, false, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
 extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_fp16s_h8(const float* qn, const float* kn, const float* v,
                                                                                         const float* gb, const float* state_in,
                                                                                         float* state_out, int rows, float* ys_out,
                                                                                         int range) {
-    gdn_tpr::chain<8, 24, 4, 16, false, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+    gdn_tpr::chain<8, 24, 4, 16, false, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
 extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_fp16s(const float* qn, const float* kn, const float* v,
                                                                                            const float* gb, const float* state_in,
                                                                                            float* state_out, int rows, float* ys_out,
                                                                                            int range) {
-    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, true, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, true, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
 extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_fp16s_h8(const float* qn, const float* kn, const float* v,
                                                                                               const float* gb, const float* state_in,
                                                                                               float* state_out, int rows, float* ys_out,
                                                                                               int range) {
-    gdn_tpr::chain<8, 24, 4, 16, true, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+    gdn_tpr::chain<8, 24, 4, 16, true, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(352, 1) fn_gdn_chain_tpr_short_kh48_fp16s(const float* qn, const float* kn,
+                                                                                       const float* v, const float* gb,
+                                                                                       const float* state_in, float* state_out,
+                                                                                       int rows, float* ys_out) {
+    if constexpr (FN_GDN_VALUE_HEADS == 32) {
+        gdn_tpr::chain_kh48<16, 32, 32, 16, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+    }
+}
+
+// Opt-in per-32-element FP32-scaled FP8-E4M3 state twins of fn_gdn_chain_tpr[_short][_h8] and kh48.
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_fp8s(const float* qn, const float* kn, const float* v,
+                                                                                    const float* gb, const float* state_in,
+                                                                                    float* state_out, int rows, float* ys_out,
+                                                                                    int range) {
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, false, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_fp8s_h8(const float* qn, const float* kn, const float* v,
+                                                                                       const float* gb, const float* state_in,
+                                                                                       float* state_out, int rows, float* ys_out,
+                                                                                       int range) {
+    gdn_tpr::chain<8, 24, 4, 16, false, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_fp8s(const float* qn, const float* kn, const float* v,
+                                                                                          const float* gb, const float* state_in,
+                                                                                          float* state_out, int rows, float* ys_out,
+                                                                                          int range) {
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, true, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_fp8s_h8(const float* qn, const float* kn, const float* v,
+                                                                                             const float* gb, const float* state_in,
+                                                                                             float* state_out, int rows, float* ys_out,
+                                                                                             int range) {
+    gdn_tpr::chain<8, 24, 4, 16, true, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+extern "C" __global__ void __launch_bounds__(352, 1) fn_gdn_chain_tpr_short_kh48_fp8s(const float* qn, const float* kn,
+                                                                                      const float* v, const float* gb,
+                                                                                      const float* state_in, float* state_out,
+                                                                                      int rows, float* ys_out) {
+    if constexpr (FN_GDN_VALUE_HEADS == 32) {
+        gdn_tpr::chain_kh48<16, 32, 32, 16, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+    }
 }

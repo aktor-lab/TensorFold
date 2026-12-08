@@ -18,7 +18,7 @@ __device__ __forceinline__ void stcs_f4(float* p, float4 v) {
 }
 
 // state_in to state_out through `rows` (LATE: after the log's pending ones; a null state_out stores no end state
-template <int NK, int NV, bool LATE, bool FP16S = false>
+template <int NK, int NV, bool LATE, GdnStateFmt FMT = GdnStateFmt::Fp32>
 __device__ __forceinline__ void chain(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
                                       const float* __restrict__ gb, const unsigned* __restrict__ ctl, int log_rows,
                                       int store_above, const float* state_in, float* stash, float* state_out, int rows,
@@ -28,8 +28,10 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
     float s[L][4];
     // 16 bytes a state access when both states allow it (the engine's are 256-byte aligned), else 4
     const bool a16 = ((reinterpret_cast<uintptr_t>(state_in) | reinterpret_cast<uintptr_t>(state_out)) & 15) == 0;
-    if constexpr (FP16S) {
+    if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
         gdn_fp16s::load_row<NV, DV, DK, T, true>(state_in, hv * DV + row, t, s);
+    } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+        gdn_fp8s::load_row<NV, DV, DK, T, true>(state_in, hv * DV + row, t, s);
     } else {
 #pragma unroll
         for (int l = 0; l < L; ++l) {
@@ -91,8 +93,10 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
             next(p);
         }
         if (np < total && (int)np > store_above) {
-            if constexpr (FP16S) {
+            if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
                 gdn_fp16s::store_row<NV, DV, DK, T, true>(stash, hv * DV + row, t, true, s);
+            } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+                gdn_fp8s::store_row<NV, DV, DK, T, true>(stash, hv * DV + row, t, true, s);
             } else {
 #pragma unroll
                 for (int l = 0; l < L; ++l)
@@ -177,8 +181,10 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
     if constexpr (LATE) {
         if (state_out == nullptr) return;
     }
-    if constexpr (FP16S) {
+    if constexpr (FMT == GdnStateFmt::Fp16Scaled) {
         gdn_fp16s::store_row<NV, DV, DK, T, true>(state_out, hv * DV + row, t, true, s);
+    } else if constexpr (FMT == GdnStateFmt::Fp8Scaled) {
+        gdn_fp8s::store_row<NV, DV, DK, T, true>(state_out, hv * DV + row, t, true, s);
     } else {
 #pragma unroll
         for (int l = 0; l < L; ++l) {

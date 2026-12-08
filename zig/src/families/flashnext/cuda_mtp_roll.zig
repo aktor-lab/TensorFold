@@ -56,7 +56,7 @@ const Replay = struct {
             // the sequence's state is still the window's start (the pass wrote its end state to the spare)
             const lk = r.d.keep.layers[layer];
             const h = lw.heads;
-            const g = try k.gdnSet(h);
+            const g = try k.gdnSetLayer(h, li);
             try copyAsync(r.st, r.seq.conv[li].ptr, lk.hist, r.d.layout.conv);
             var f: cuda.Args = .{};
             for ([_]u64{ lk.proj, r.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, rs.gq, rs.gk, rs.gv, rs.ggb }) |v| f.add(v);
@@ -86,12 +86,13 @@ const StagedReplay = struct {
 
     pub fn run(r: @This()) !void {
         const k = &r.e.batch_k;
-        const g = try k.gdnSet(r.heads);
+        const g_roll = try k.gdnSet(r.heads);
         const nl: u32 = r.nl;
         var li: usize = 0;
         for (r.e.layers[0..r.e.n_layers]) |*lw| {
             if (!lw.linear) continue;
             defer li += 1;
+            const g = try k.gdnSetLayer(r.heads, li);
             const tab_ptr: u64 = r.s.gdn_lanes_tab + li * @sizeOf(gdn_lanes.GdnLanesP);
             var f: cuda.Args = .{};
             f.add(lw.cw.ptr);
@@ -118,7 +119,7 @@ const StagedReplay = struct {
         w.add(r.s.gdn_lanes_tab + gdn_lanes.ple_off);
         w.add(cint(wt.ple_tail_n));
         w.add(cint(r.heads.wide()));
-        try cuda.launch.launch(g.lanes_roll_p, .{ .grid = .{ .x = @intCast((max_words + 255) / 256), .y = @intCast(r.n_linear + 1), .z = nl }, .block = .{ .x = 256 } }, r.st, &w);
+        try cuda.launch.launch(g_roll.lanes_roll_p, .{ .grid = .{ .x = @intCast((max_words + 255) / 256), .y = @intCast(r.n_linear + 1), .z = nl }, .block = .{ .x = 256 } }, r.st, &w);
     }
 };
 
@@ -241,7 +242,7 @@ pub fn replayMany(e: anytype, s: anytype, seqs: anytype, ds: anytype, keeps: []c
         if (!lw.linear) continue;
         defer li += 1;
         const h = lw.heads;
-        const g = try k.gdnSet(h);
+        const g = if (comptime @hasDecl(std.meta.Child(@TypeOf(k)), "gdnSetLayer")) try k.gdnSetLayer(h, li) else try k.gdnSet(h);
         var row0: usize = 0;
         for (seqs, ds, keeps, table.l[0..n], 0..) |q, d, c, *x, i| {
             const lk = d.keep.layers[layer];

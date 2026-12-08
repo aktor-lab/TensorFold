@@ -150,12 +150,24 @@ pub const Draft = struct {
         const l = Layout.of(h);
         const head = 2 * prompt.kvBytes(cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
         const log = if (late()) logBytes() else 0;
-        return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * spareBytes(l) + log;
+        return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + totalSpareBytes(l) + log;
     }
 
-    /// A spare state's bytes: none with the pending-row log (a window kept whole leaves its rows pending).
-    fn spareBytes(l: Layout) usize {
-        return if (late()) 0 else l.state;
+    /// A spare state's bytes for linear layer `li`: none with the pending-row log (a window kept whole leaves its rows pending).
+    fn spareBytesLayer(l: Layout, li: usize) usize {
+        return if (late()) 0 else sizes.stateBytesLayer(l.heads, li);
+    }
+
+    fn totalSpareBytes(l: Layout) usize {
+        var total: usize = 0;
+        for (0..linear_n) |li| total += spareBytesLayer(l, li);
+        return total;
+    }
+
+    fn totalSpareBytesAligned(l: Layout, alignment: usize) usize {
+        var total: usize = 0;
+        for (0..linear_n) |li| total += std.mem.alignForward(usize, spareBytesLayer(l, li), alignment);
+        return total;
     }
 
     /// Drafting streams keep a partly kept window's DeltaNet rows pending (set at load; TF_FLASHNEXT_KEEP_LATE=0: off).
@@ -244,7 +256,7 @@ pub const Draft = struct {
         errdefer if (d.log) |*b| b.free();
         var made: usize = 0;
         errdefer for (d.spare[0..made]) |*b| b.free();
-        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, spareBytes(d.layout));
+        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, spareBytesLayer(d.layout, made));
         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
         errdefer gpa.free(d.host);
         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
@@ -260,7 +272,7 @@ pub const Draft = struct {
         const rows_cap = @max(rows, l.rows);
         var n: usize = 0;
         for ([_]usize{ rows_cap * wide * 2, wide * 2, l.rows * vocab * 2, draft_n * 2, bestBytes(l.rows), l.saved, if (late()) logBytes() else 0 }) |x| n += a(usize, x, 256);
-        return n + linear_n * a(usize, spareBytes(l), 256);
+        return n + totalSpareBytesAligned(l, 256);
     }
 
     /// init's draft whose fixed-size buffers (partsBytes) are zeroed views of `block`; its caches allocated as init's
@@ -289,7 +301,7 @@ pub const Draft = struct {
         d.best = Carve.take(driver, &at, bestBytes(l.rows));
         d.saved = Carve.take(driver, &at, d.layout.saved);
         if (late()) d.log = Carve.take(driver, &at, logBytes());
-        for (&d.spare) |*b| b.* = Carve.take(driver, &at, spareBytes(d.layout));
+        for (&d.spare, 0..) |*b, li| b.* = Carve.take(driver, &at, spareBytesLayer(d.layout, li));
         std.debug.assert(at - block.ptr == bytes_in);
         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
         errdefer gpa.free(d.host);
@@ -350,7 +362,7 @@ pub const Draft = struct {
         d.best = Carve.take(driver, &at, bestBytes(l.rows));
         d.saved = Carve.take(driver, &at, d.layout.saved);
         if (late()) d.log = Carve.take(driver, &at, logBytes());
-        for (&d.spare) |*b| b.* = Carve.take(driver, &at, spareBytes(d.layout));
+        for (&d.spare, 0..) |*b, li| b.* = Carve.take(driver, &at, spareBytesLayer(d.layout, li));
         std.debug.assert(at - base <= len);
         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
         d.point();

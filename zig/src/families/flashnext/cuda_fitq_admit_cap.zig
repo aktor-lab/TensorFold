@@ -106,7 +106,7 @@ fn streamBytes(p: Placement, card: usize, s: Serving, chunk: usize) u64 {
     for (0..wt.layers_n) |l| {
         if (cardOf(p, l) != card and p != .tp2) continue;
         n += if (wt.linearLayer(l))
-            seq.convBytes(h) + seq.stateBytes(h)
+            seq.convBytes(h) + seq.stateBytesLayer(h, wt.linearIndex(l))
         else
             2 * seq.kvBytes(window, h) + seq.indexBytes(window) + seq.pooledBytes(window);
         if (l == wt.ple_layer) n += wt.ple_tail_n * wt.wide * 2;

@@ -482,7 +482,7 @@ pub fn Ops(comptime Tri: type) type {
                 a.add(seq.state[li].ptr);
                 a.add(cint(0));
                 a.add(@as(u64, 0));
-                try cuda.launch.launch(o.e.batch_k.chain_late, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, st, &a);
+                try cuda.launch.launch(o.e.batch_k.chainLateLayer(li), .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, st, &a);
             }
             d.log_first = 0;
             d.pending = 0;

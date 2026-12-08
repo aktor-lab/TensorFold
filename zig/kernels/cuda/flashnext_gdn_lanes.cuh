@@ -75,7 +75,7 @@ static __device__ __forceinline__ void gdn_lanes_front(
 }
 
 // Every lane's chain (with a log fn_gdn_rows_late, else fn_gdn_rows_to or in place): grid (NV, DV / 16, lanes).
-template <int NK, int NV, bool AllowLog = true, typename Table = fn_lanes::Lanes, bool FP16S = false>
+template <int NK, int NV, bool AllowLog = true, typename Table = fn_lanes::Lanes, GdnStateFmt FMT = GdnStateFmt::Fp32>
 static __device__ __forceinline__ void gdn_lanes_chain(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v, const float* __restrict__ gb,
         float* __restrict__ ys, int log_rows, int store_above, const Table& t) {
@@ -85,12 +85,12 @@ static __device__ __forceinline__ void gdn_lanes_chain(
     // the late call's row offsets in 32 bits (a pass's rows fit): the undrafted path's setup then compiles as in
     if constexpr (AllowLog) if (l.log) {
         const unsigned r0 = (unsigned)l.row0;
-        if constexpr (fn_lanes::whole<NK, NV>) gdn_rows_late<FP16S>(qn + r0 * (NK * DK), l.log, l.ctl, log_rows, store_above, l.state, l.state_out, l.rows,
+        if constexpr (fn_lanes::whole<NK, NV>) gdn_rows_late<FMT>(qn + r0 * (NK * DK), l.log, l.ctl, log_rows, store_above, l.state, l.state_out, l.rows,
                                                                     ys + r0 * (NV * DV));
         else __trap();  // a rank's half takes no pending rows
         return;
     }
-    gdn_rows<NK, NV, FP16S>(qn + (size_t)l.row0 * NK * DK, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV,
+    gdn_rows<NK, NV, FMT>(qn + (size_t)l.row0 * NK * DK, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV,
                             gb + (size_t)l.row0 * NV * 2, l.state, l.state_out ? l.state_out : l.state, l.rows,
                             ys + (size_t)l.row0 * NV * DV);
 }
@@ -179,12 +179,22 @@ static __device__ __forceinline__ void gdn_lanes_roll(
     extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_fp16s##SUFFIX(                                     \
             const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,                        \
             const float* __restrict__ gb, float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes t) { \
-        gdn_lanes_chain<NK_, NV_, fn_lanes::whole<NK_, NV_>, fn_lanes::Lanes, true>(qn, kn, v, gb, ys, log_rows, store_above, t); \
+        gdn_lanes_chain<NK_, NV_, fn_lanes::whole<NK_, NV_>, fn_lanes::Lanes, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, ys, log_rows, store_above, t); \
     }                                                                                                                       \
     extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_p_fp16s##SUFFIX(                                   \
             const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,                        \
             const float* __restrict__ gb, float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::LanesP* t) {\
-        gdn_lanes_chain<NK_, NV_, NV_ != 32, fn_lanes::LanesP, true>(qn, kn, v, gb, ys, log_rows, store_above, *t);         \
+        gdn_lanes_chain<NK_, NV_, NV_ != 32, fn_lanes::LanesP, GdnStateFmt::Fp16Scaled>(qn, kn, v, gb, ys, log_rows, store_above, *t); \
+    }                                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_fp8s##SUFFIX(                                      \
+            const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,                        \
+            const float* __restrict__ gb, float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes t) { \
+        gdn_lanes_chain<NK_, NV_, fn_lanes::whole<NK_, NV_>, fn_lanes::Lanes, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, ys, log_rows, store_above, t); \
+    }                                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_p_fp8s##SUFFIX(                                    \
+            const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,                        \
+            const float* __restrict__ gb, float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::LanesP* t) {\
+        gdn_lanes_chain<NK_, NV_, NV_ != 32, fn_lanes::LanesP, GdnStateFmt::Fp8Scaled>(qn, kn, v, gb, ys, log_rows, store_above, *t); \
     }                                                                                                                       \
     extern "C" __global__ void fn_gdn_lanes_shift##SUFFIX(const fn_lanes::Lanes t) { gdn_lanes_shift<NK_, NV_>(t); }        \
     extern "C" __global__ void fn_gdn_lanes_shift_p##SUFFIX(const fn_lanes::LanesP* t) { gdn_lanes_shift<NK_, NV_>(*t); }   \

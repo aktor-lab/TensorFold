@@ -21,7 +21,7 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     const s = self.s;
     const n = self.rows;
     const h = lw.heads;
-    const g = try self.k.gdnSet(h); // before any launch: the full kernels, or the _h8 twins for a rank's half
+    const g = try self.k.gdnSetLayer(h, li); // before any launch: the full kernels, or the _h8 twins for a rank's half
     const pw = h.projWidth();
     const cd = h.convDim();
     _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
@@ -41,7 +41,7 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     const lanes_fused = self.lanes.len > 0 and !self.prompt_lanes and try gdn_fused.lanes(self, lw, layer, li);
     // a shared round's steps in one launch each (with normShiftOn its gated norm too), else the lane loop below
     const ran: gdn_lanes.Ran = if (self.lanes.len > 0 and !lanes_fused and !self.prompt_lanes) try gdn_lanes.once(self, lw, layer, li) else .none;
-    const use_q4_bf16_gdn = self.lanes.len == 0 and keep.log == 0 and !fused and !carried and
+    const use_q4_bf16_gdn = self.k.gdnLayerDtype(li) == .fp32 and self.lanes.len == 0 and keep.log == 0 and !fused and !carried and
         n >= 64 and parts.chainTprKhBf16(h, self.k.sms) and
         !(parts.chainChunk(h, n) or (self.hooks.prompt and self.pos0 >= 64 and (self.pos0 & 31) == 0 and (h.eql(.full) or h.eql(.half)) and parts.chunkOn())) and
         s.proj % 16 == 0 and s.gv % 16 == 0 and s.ys % 16 == 0 and s.gout % 8 == 0 and
@@ -55,7 +55,7 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     } else if (self.lanes.len == 0 and keep.log != 0) {
         // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
         try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
-        try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
+        try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys, li);
     } else if (use_q4_bf16_gdn) {
         const q4 = self.k.gdn_q4_bf16.?;
         var f: cuda.Args = .{};
@@ -74,7 +74,7 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
         }
     } else if (self.lanes.len == 0) {
         try front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
-        try chain(self, g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, self.pos0, n, s.ys);
+        try chain(self, g, h, li, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, self.pos0, n, s.ys);
     } else if (!lanes_fused and ran == .none) {
         // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
         var row0: usize = 0;
@@ -88,10 +88,10 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
             try self.copy(lk.hist, l.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
             if (lk.log != 0) {
                 try late.front(self.k, self.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
-                try late.chain(self.k, self.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
+                try late.chain(self.k, self.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v, li);
             } else {
                 try front(self, g, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb);
-                try chain(self, g, h, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.pos, l.rows, s.ys + v);
+                try chain(self, g, h, li, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.pos, l.rows, s.ys + v);
             }
             // the lane's conv window moves on now: the gated norm below reads none of it
             try self.shiftWindow(l.seq.conv[li].ptr, proj, pw, l.rows, gdn.taps - 1, cd);
@@ -144,14 +144,14 @@ fn front(self: anytype, g: *const Gdn, lw: *const Layer, proj: u64, conv: u64, r
 }
 
 /// fn_gdn_rows over `rows` rows from `state`, in place or (state_out) to fn_gdn_rows_to's; readouts into ys.
-fn chain(self: anytype, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, pos0: usize, rows: usize, ys: u64) !void {
+fn chain(self: anytype, g: *const Gdn, h: Heads, li: usize, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, pos0: usize, rows: usize, ys: u64) !void {
     var a: cuda.Args = .{};
     a.add(gq);
     a.add(gk);
     a.add(gv);
     a.add(ggb);
     a.add(state);
-    const use_chunk = !self.k.forms.gdn_state_fp16s and (parts.chainChunk(h, rows) or
+    const use_chunk = self.k.gdnLayerDtype(li) == .fp32 and (parts.chainChunk(h, rows) or
         (self.hooks.prompt and pos0 >= 64 and (pos0 & 31) == 0 and (h.eql(.full) or h.eql(.half)) and parts.chunkOn()));
     if (use_chunk) {
         if (h.eql(.half) and !parts.chunkPlant() and self.s.gdn_ws != 0 and rows <= self.s.cap) {
@@ -192,7 +192,7 @@ fn chain(self: anytype, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb:
         a.add(cint(rows));
         a.add(ys);
         if (parts.chainTprKh48(h, self.k.sms)) {
-            if (self.k.chain_tpr_kh48) |f_kh48| {
+            if (self.k.chainTprKh48Layer(li)) |f_kh48| {
                 return cuda.launch.launch(f_kh48, parts.chainTprKh48Config(), self.stream, &a);
             }
         }

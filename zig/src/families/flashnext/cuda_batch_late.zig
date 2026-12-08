@@ -1,4 +1,5 @@
 //! Pending DeltaNet rows (TF_FLASHNEXT_KEEP_LATE): a window's rows into its stream's log, its chain after them.
+const std = @import("std");
 const cuda = @import("cuda");
 const gdn = @import("cuda_gdn.zig");
 const parts = @import("cuda_batch_state.zig");
@@ -24,7 +25,7 @@ pub fn front(k: anytype, stream: cuda.Stream, lw: *const Layer, proj: u64, conv:
 }
 
 /// fn_gdn_rows_late: the pending rows on `state`, then the window's rows into ys; no end state (the rows stay pending).
-pub fn chain(k: anytype, stream: cuda.Stream, gq: u64, keep: parts.LayerKeep, state: u64, rows: usize, ys: u64) !void {
+pub fn chain(k: anytype, stream: cuda.Stream, gq: u64, keep: parts.LayerKeep, state: u64, rows: usize, ys: u64, li: usize) !void {
     if (keep.state_out != 0) return error.UnexpectedTensor;
     var a: cuda.Args = .{};
     a.add(gq);
@@ -36,5 +37,6 @@ pub fn chain(k: anytype, stream: cuda.Stream, gq: u64, keep: parts.LayerKeep, st
     a.add(keep.state_out);
     a.add(cint(rows));
     a.add(ys);
-    try cuda.launch.launch(k.chain_late, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, stream, &a);
+    const f = if (@hasDecl(std.meta.Child(@TypeOf(k)), "chainLateLayer")) k.chainLateLayer(li) else k.chain_late;
+    try cuda.launch.launch(f, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, stream, &a);
 }

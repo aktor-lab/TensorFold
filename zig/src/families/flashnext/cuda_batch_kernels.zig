@@ -9,6 +9,7 @@ const chain_tpr_smem = state.chain_tpr_smem;
 const chain_chunk_smem = state.chain_chunk_smem;
 const gdn_fused_smem = state.gdn_fused_smem;
 const Heads = @import("cuda_heads.zig").Heads;
+const GdnStateDtype = @import("cuda_seq_bytes.zig").GdnStateDtype;
 
 /// The DeltaNet kernels of one head geometry: the full heads', or their `_h8` twins' (8 key and 24 value heads).
 pub const Gdn = struct {
@@ -49,10 +50,19 @@ pub const Gdn = struct {
         return @field(names, field) ++ suffix;
     }
 
-    fn load(m: cuda.Module, comptime suffix: [:0]const u8, fp16s: bool) !Gdn {
+    pub fn symbolFp8s(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
+        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows_fp8s", .chain_to = "fn_gdn_rows_to_fp8s", .chain_tpr = "fn_gdn_chain_tpr_fp8s", .chain_tpr_short = "fn_gdn_chain_tpr_short_fp8s", .chain_chunk = "fn_gdn_chain_chunk", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm", .lanes_keep = "fn_gdn_lanes_keep", .lanes_front = "fn_gdn_lanes_front", .lanes_chain = "fn_gdn_lanes_chain_fp8s", .lanes_shift = "fn_gdn_lanes_shift", .lanes_keep_p = "fn_gdn_lanes_keep_p", .lanes_front_p = "fn_gdn_lanes_front_p", .lanes_chain_p = "fn_gdn_lanes_chain_p_fp8s", .lanes_shift_p = "fn_gdn_lanes_shift_p", .lanes_roll_p = "fn_gdn_lanes_roll_p", .lanes_norm = "fn_gdn_lanes_norm", .lanes_norm_p = "fn_gdn_lanes_norm_p" };
+        return @field(names, field) ++ suffix;
+    }
+
+    fn load(m: cuda.Module, comptime suffix: [:0]const u8, dtype: GdnStateDtype) !Gdn {
         var g: Gdn = undefined;
         inline for (@typeInfo(Gdn).@"struct".field_names) |name| {
-            const sym = if (fp16s) symbolFp16s(name, suffix) else symbol(name, suffix);
+            const sym = switch (dtype) {
+                .fp32 => symbol(name, suffix),
+                .fp16_scaled => symbolFp16s(name, suffix),
+                .fp8_scaled => symbolFp8s(name, suffix),
+            };
             @field(g, name) = try m.function(sym);
         }
         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
@@ -120,19 +130,22 @@ pub const Forms = struct {
     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
-    gdn_state_fp16s: bool = false, // TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled
+    gdn_state_dtype: GdnStateDtype = .fp32, // TF_FLASHNEXT_GDN_STATE_DTYPE
+    gdn_state_fp32_mask: u64 = 0, // TF_FLASHNEXT_GDN_STATE_FP32_MASK
 
     pub fn resolve() Forms {
-        const fp16s = @import("cuda_seq_bytes.zig").gdnStateFp16Scaled();
+        const seq_bytes = @import("cuda_seq_bytes.zig");
+        const dtype = seq_bytes.gdnStateDtype();
         return .{
-            .gdn_fused = !fp16s and @import("cuda_gdn_fused.zig").on(),
+            .gdn_fused = dtype == .fp32 and @import("cuda_gdn_fused.zig").on(),
             .gdn_chain_tpr = @import("cuda_gdn.zig").chainTpr(),
             .hc_fuse = @import("cuda_batch_hc.zig").on(),
             .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
             .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
             .readout_fused = @import("readout_fused.zig").on(),
-            .gdn_state_fp16s = fp16s,
+            .gdn_state_dtype = dtype,
+            .gdn_state_fp32_mask = seq_bytes.gdnStateFp32Mask(),
         };
     }
 };
@@ -169,6 +182,9 @@ pub const Kernels = struct {
     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
     gdn: Gdn,
     gdn_h8: Gdn,
+    /// Optional exact-fp32 fallback kernels when TF_FLASHNEXT_GDN_STATE_FP32_MASK is non-zero.
+    gdn_fp32: ?Gdn = null,
+    gdn_fp32_h8: ?Gdn = null,
     /// Optimized TP2 (`_h8`) GDN front, norm, and 2-stage chunked scan kernels.
     gdn_b3: GdnB3 = undefined,
     /// Qwen4-35B-A3B BF16-intermediate exact GDN prefill pipeline (loaded when full_heads == .qwen4_moe).
@@ -177,9 +193,11 @@ pub const Kernels = struct {
     sms: u32,
     /// 48-SM adapted key-head-aligned fn_gdn_chain_tpr_short_kh48 (Qwen4-35B-A3B on GB10 sm_121a).
     chain_tpr_kh48: ?cuda.Function = null,
+    chain_tpr_kh48_fp32: ?cuda.Function = null,
     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
     front_log: cuda.Function,
     chain_late: cuda.Function,
+    chain_late_fp32: ?cuda.Function = null,
     /// A shared pass's gated norm carrying every lane's window step and keep (TF_FLASHNEXT_GDN_NORM_SHIFT, whole heads;
     lanes_norm: cuda.Function,
     /// A lone pass's gated norm carrying its window step and keep copies (TF_FLASHNEXT_GDN_NORM_SHIFT, whole heads).
@@ -260,23 +278,31 @@ pub const Kernels = struct {
         k.ngram_rows = try k.batch.function("fn_ngram_rows");
         k.ple_conv_lanes = try k.batch.function("fn_ple_conv_lanes");
         k.ple_shift_lanes = try k.batch.function("fn_ple_shift_lanes");
-        const fp16s = k.forms.gdn_state_fp16s;
-        if (fp16s) {
-            std.log.info("flash next: GDN recurrent state stored as per-head-row E8M0-scaled FP16 (TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled)", .{});
+        const gdn_dtype = k.forms.gdn_state_dtype;
+        const fp32_mask = k.forms.gdn_state_fp32_mask;
+        switch (gdn_dtype) {
+            .fp32 => {},
+            .fp16_scaled => std.log.info("flash next: GDN recurrent state stored as per-head-row E8M0-scaled FP16 (TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled, fp32_mask={d})", .{fp32_mask}),
+            .fp8_scaled => std.log.info("flash next: GDN recurrent state stored as per-32-element FP32-scaled FP8-E4M3 (TF_FLASHNEXT_GDN_STATE_DTYPE=fp8_scaled, fp32_mask={d})", .{fp32_mask}),
         }
-        k.gdn = try Gdn.load(k.batch, "", fp16s);
-        k.gdn_h8 = try Gdn.load(k.batch, "_h8", fp16s);
+        k.gdn = try Gdn.load(k.batch, "", gdn_dtype);
+        k.gdn_h8 = try Gdn.load(k.batch, "_h8", gdn_dtype);
+        k.gdn_fp32 = null;
+        k.gdn_fp32_h8 = null;
         k.gdn_b3 = try GdnB3.load(k.batch);
         k.gdn_q4_bf16 = if (qwen) try GdnQ4Bf16.load(k.batch) else null;
         k.sms = @intCast(sms);
-        k.chain_tpr_kh48 = null;
-        if (qwen) {
-            const f_kh48 = try k.batch.function("fn_gdn_chain_tpr_short_kh48");
-            try f_kh48.allowDynamicShared(state.chain_tpr_kh48_smem);
-            k.chain_tpr_kh48 = f_kh48;
-        }
+        k.chain_tpr_kh48 = if (qwen) try loadKh48(k.batch, gdn_dtype) else null;
+        k.chain_tpr_kh48_fp32 = null;
         k.front_log = try k.batch.function("fn_gdn_front_log");
-        k.chain_late = try k.batch.function(if (fp16s) "fn_gdn_rows_late_fp16s" else "fn_gdn_rows_late");
+        k.chain_late = try loadChainLate(k.batch, gdn_dtype);
+        k.chain_late_fp32 = null;
+        if (fp32_mask != 0 and gdn_dtype != .fp32) {
+            k.gdn_fp32 = try Gdn.load(k.batch, "", .fp32);
+            k.gdn_fp32_h8 = try Gdn.load(k.batch, "_h8", .fp32);
+            if (qwen) k.chain_tpr_kh48_fp32 = try loadKh48(k.batch, .fp32);
+            k.chain_late_fp32 = try loadChainLate(k.batch, .fp32);
+        }
         k.lanes_norm = try k.batch.function("fn_gdn_lanes_norm");
         k.norm_shift = try k.batch.function("fn_gdn_norm_shift");
         k.late_roll = try k.batch.function("fn_late_roll");
@@ -294,11 +320,58 @@ pub const Kernels = struct {
         return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROFILE", false) catch false;
     }
 
+    fn loadKh48(m: cuda.Module, dtype: GdnStateDtype) !cuda.Function {
+        const kh48_sym: [:0]const u8 = switch (dtype) {
+            .fp32 => "fn_gdn_chain_tpr_short_kh48",
+            .fp16_scaled => "fn_gdn_chain_tpr_short_kh48_fp16s",
+            .fp8_scaled => "fn_gdn_chain_tpr_short_kh48_fp8s",
+        };
+        const f_kh48 = try m.function(kh48_sym);
+        try f_kh48.allowDynamicShared(state.chain_tpr_kh48_smem);
+        return f_kh48;
+    }
+
+    fn loadChainLate(m: cuda.Module, dtype: GdnStateDtype) !cuda.Function {
+        return try m.function(switch (dtype) {
+            .fp32 => "fn_gdn_rows_late",
+            .fp16_scaled => "fn_gdn_rows_late_fp16s",
+            .fp8_scaled => "fn_gdn_rows_late_fp8s",
+        });
+    }
+
+    /// Effective GDN recurrent state storage format for linear layer `li`.
+    pub fn gdnLayerDtype(k: *const Kernels, li: usize) GdnStateDtype {
+        const base = k.forms.gdn_state_dtype;
+        if (base == .fp32) return .fp32;
+        if (li < 64 and ((k.forms.gdn_state_fp32_mask >> @intCast(li)) & 1) != 0) return .fp32;
+        return base;
+    }
+
     /// The DeltaNet kernels for a layer's heads `h`: the full set, or the `_h8` twins for half; any other is refused.
     pub fn gdnSet(k: *const Kernels, h: Heads) error{RowShape}!*const Gdn {
         if (h.eql(k.full_heads)) return &k.gdn;
         if (k.full_heads.eql(.full) and h.eql(.half)) return &k.gdn_h8;
         return error.RowShape;
+    }
+
+    /// The DeltaNet kernels for linear layer `li` at heads `h` (honoring TF_FLASHNEXT_GDN_STATE_FP32_MASK).
+    pub fn gdnSetLayer(k: *const Kernels, h: Heads, li: usize) error{RowShape}!*const Gdn {
+        if (k.gdnLayerDtype(li) == k.forms.gdn_state_dtype) return k.gdnSet(h);
+        if (h.eql(k.full_heads)) return if (k.gdn_fp32) |*g| g else &k.gdn;
+        if (k.full_heads.eql(.full) and h.eql(.half)) return if (k.gdn_fp32_h8) |*g| g else &k.gdn_h8;
+        return error.RowShape;
+    }
+
+    /// Key-head-aligned 48-SM prefill scan kernel for linear layer `li`.
+    pub fn chainTprKh48Layer(k: *const Kernels, li: usize) ?cuda.Function {
+        if (k.gdnLayerDtype(li) == k.forms.gdn_state_dtype) return k.chain_tpr_kh48;
+        return k.chain_tpr_kh48_fp32 orelse k.chain_tpr_kh48;
+    }
+
+    /// Pending-row late chain kernel for linear layer `li`.
+    pub fn chainLateLayer(k: *const Kernels, li: usize) cuda.Function {
+        if (k.gdnLayerDtype(li) == k.forms.gdn_state_dtype) return k.chain_late;
+        return k.chain_late_fp32 orelse k.chain_late;
     }
 
     pub fn loadTfq3(k: *Kernels, d: *const cuda.Driver) !void {

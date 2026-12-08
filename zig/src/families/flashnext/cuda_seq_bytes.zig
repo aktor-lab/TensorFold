@@ -15,21 +15,90 @@ pub fn convBytes(h: Heads) usize {
     return (gdn.taps - 1) * h.convDim() * 2;
 }
 
-/// TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled: opt-in per-head-row E8M0-scaled FP16 GDN recurrent state (default: fp32).
-pub fn gdnStateFp16Scaled() bool {
+/// Opt-in GDN recurrent state storage format (TF_FLASHNEXT_GDN_STATE_DTYPE; default fp32, bit-exact).
+pub const GdnStateDtype = enum(u8) {
+    fp32 = 0,
+    fp16_scaled = 1,
+    fp8_scaled = 2,
+};
+
+/// Active base GDN recurrent state storage format from TF_FLASHNEXT_GDN_STATE_DTYPE.
+pub fn gdnStateDtype() GdnStateDtype {
     const word = @import("sys").environment.read(u8, "TF_FLASHNEXT_GDN_STATE_DTYPE", 0) catch 0;
-    return word == 1;
+    return switch (word) {
+        1 => .fp16_scaled,
+        2 => .fp8_scaled,
+        else => .fp32,
+    };
 }
 
-/// One DeltaNet layer's scaled FP16 recurrent state: [nv, dv, dk] fp16 + [nv, dv] u8 E8M0 scales.
+/// Bitmask of GDN linear layer indices kept in exact fp32 when base dtype != fp32.
+pub fn gdnStateFp32Mask() u64 {
+    if (gdnStateDtype() == .fp32) return 0;
+    return @import("sys").environment.read(u64, "TF_FLASHNEXT_GDN_STATE_FP32_MASK", 0) catch 0;
+}
+
+/// Effective GDN recurrent state storage format for linear layer `li`.
+pub fn gdnStateDtypeLayer(li: usize) GdnStateDtype {
+    const base = gdnStateDtype();
+    if (base == .fp32) return .fp32;
+    if (li < 64 and ((gdnStateFp32Mask() >> @intCast(li)) & 1) != 0) return .fp32;
+    return base;
+}
+
+/// TF_FLASHNEXT_GDN_STATE_DTYPE=fp16_scaled: opt-in per-head-row E8M0-scaled FP16 GDN recurrent state (default: fp32).
+pub fn gdnStateFp16Scaled() bool {
+    return gdnStateDtype() == .fp16_scaled;
+}
+
+/// One DeltaNet layer's per-head-row E8M0-scaled FP16 recurrent state: [nv, dv, dk] fp16 + [nv, dv] u8 scales.
 pub fn stateBytesFp16s(h: Heads) usize {
     return h.nv * gdn.dv * (gdn.dk * 2 + 1);
 }
 
-/// One DeltaNet layer's recurrent state: a dk x dv fp32 matrix by default, or scaled fp16 when opted in.
+/// One DeltaNet layer's per-32 FP32-scaled FP8-E4M3 recurrent state: [nv, dv, dk] u8 + [nv, dv, dk/32] f32 scales.
+pub fn stateBytesFp8s(h: Heads) usize {
+    return h.nv * gdn.dv * (gdn.dk + (gdn.dk / 32) * 4);
+}
+
+/// One DeltaNet layer's recurrent state bytes for a given storage format.
+pub fn stateBytesFor(h: Heads, dtype: GdnStateDtype) usize {
+    return switch (dtype) {
+        .fp32 => h.nv * gdn.dk * gdn.dv * 4,
+        .fp16_scaled => stateBytesFp16s(h),
+        .fp8_scaled => stateBytesFp8s(h),
+    };
+}
+
+/// One DeltaNet layer's recurrent state bytes for linear layer `li` (honoring TF_FLASHNEXT_GDN_STATE_FP32_MASK).
+pub fn stateBytesLayer(h: Heads, li: usize) usize {
+    return stateBytesFor(h, gdnStateDtypeLayer(li));
+}
+
+/// Total DeltaNet recurrent state bytes across all linear layers for heads `h`.
+pub fn totalStateBytes(h: Heads) usize {
+    var total: usize = 0;
+    for (0..h.linearLayers()) |li| total += stateBytesLayer(h, li);
+    return total;
+}
+
+/// Total DeltaNet recurrent state bytes with each layer aligned up to `alignment`.
+pub fn totalStateBytesAligned(h: Heads, alignment: usize) usize {
+    var total: usize = 0;
+    for (0..h.linearLayers()) |li| total += std.mem.alignForward(usize, stateBytesLayer(h, li), alignment);
+    return total;
+}
+
+/// Byte offset of linear layer `li`'s state within the packed state section of a snapshot.
+pub fn stateOffsetLayer(h: Heads, li: usize) usize {
+    var off: usize = 0;
+    for (0..li) |i| off += stateBytesLayer(h, i);
+    return off;
+}
+
+/// One DeltaNet layer's recurrent state: a dk x dv fp32 matrix by default, or scaled fp16/fp8 when opted in.
 pub fn stateBytes(h: Heads) usize {
-    if (gdnStateFp16Scaled()) return stateBytesFp16s(h);
-    return h.nv * gdn.dk * gdn.dv * 4;
+    return stateBytesFor(h, gdnStateDtype());
 }
 
 /// One attention layer's keys (or values) for `cap` positions of the heads' KV heads.
@@ -54,7 +123,7 @@ fn attnBytes(cap: usize, h: Heads) usize {
 
 /// Device bytes `Engine.newSeq(cap)` allocates: conv tails, recurrent states, KV with indexer keys, the n-gram tail.
 pub fn seqBytes(cap: usize, h: Heads) usize {
-    const linear = h.linearLayers() * (convBytes(h) + stateBytes(h));
+    const linear = h.linearLayers() * convBytes(h) + totalStateBytes(h);
     return linear + attnBytes(cap, h) + wt.ple_tail_n * h.wide() * 2;
 }
 
@@ -92,6 +161,8 @@ test "a stream at 65,536 tokens: 1.84 GiB with the whole layer, 1.04 GiB with a 
     try std.testing.expectEqual(@as(usize, 1_114_877_952), seqBytes(cap, .half));
     try std.testing.expectEqual(@as(usize, 30720), convBytes(.half));
     try std.testing.expectEqual(@as(usize, 1_572_864), stateBytes(.half));
+    try std.testing.expectEqual(@as(usize, 1_052_672), stateBytesFp16s(.qwen4_moe));
+    try std.testing.expectEqual(@as(usize, 589_824), stateBytesFp8s(.qwen4_moe));
     try std.testing.expectEqual(@as(usize, cap * 512), kvBytes(cap, .half));
 }
 

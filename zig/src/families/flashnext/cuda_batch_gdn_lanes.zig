@@ -228,7 +228,7 @@ pub fn once(self: anytype, lw: *const Layer, layer: usize, li: usize) !Ran {
     const wide = if (comptime @hasField(std.meta.Child(@TypeOf(self)), "lanes_gdn_wide")) self.lanes_gdn_wide else false;
     const max_l: usize = if (wide) gdn_lanes_max_p else gdn_lanes_max;
     if (!on() or self.lanes.len < min_lanes or self.lanes.len > max_l or self.m.collective != null) return .none;
-    const g = try self.k.gdnSet(h);
+    const g = if (comptime @hasDecl(std.meta.Child(@TypeOf(self.k)), "gdnSetLayer")) try self.k.gdnSetLayer(h, li) else try self.k.gdnSet(h);
     const s = self.s;
     const n: u32 = @intCast(self.lanes.len);
     if (comptime @hasField(std.meta.Child(@TypeOf(self)), "lanes_gdn_staged")) {
