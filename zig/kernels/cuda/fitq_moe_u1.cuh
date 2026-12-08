@@ -14,14 +14,21 @@ __device__ __forceinline__ void u1_init_pairs(const tf_fitq::MoePlan& p, int top
 }
 
 // Single-row unit kernel: NW warps over k-tiles, compact NW*128*4 B reduction SMEM, exact gx_epi bit-for-bit.
-template <class Dec, bool DOWN, int NW, bool PIPE_T56, bool XS>
-__device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int blk, const tf_fitq::MoeW& mw,
+// On Blackwell (__CUDA_ARCH__ >= 1200), native hardware mma_u8 replaces software-emulated mma_u4 (KL=0.0).
+// MoeW metadata load is deferred to warp 0 epilogue to cut live registers across the k-loop.
+template <class Dec, bool DOWN, int NW, bool PIPE_T56, bool XS, bool SPLIT = false>
+__device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int blk, int e,
                                         const int8_t* xrow, const float* xamax_p, const int* xsum_p,
-                                        float* __restrict__ y, int ldy, int* sm) {
+                                        float* __restrict__ y, int ldy, int* sm,
+                                        int unit_idx = 0, int split_id = 0, int nsplits = 1) {
     using namespace tf_fitq;
     constexpr int W = Dec::WORDS, WCH = W / 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    constexpr bool USE_U4 = false;
+#else
     constexpr bool USE_U4 = dec_fq10_u4<Dec>();
-    constexpr bool TWO_ACC = dec_fq10_u4_twoacc<Dec>();
+#endif
+    constexpr bool TWO_ACC = USE_U4 && dec_fq10_u4_twoacc<Dec>();
     constexpr bool PIPE = (W <= 32) || (PIPE_T56 && W <= 48);
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -36,14 +43,13 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
             if constexpr (TWO_ACC) accs[j][r] = 0;
         }
 
-    Seg s0{};
-    s0.xq = xrow;
-    const U4Lane u4l(s0, 1, lane);
     const bool x_act = USE_U4 ? (g < 2) : (g == 0);
+    const int kt0 = SPLIT ? (m.kt * split_id) / nsplits : 0;
+    const int kt1 = SPLIT ? (m.kt * (split_id + 1)) / nsplits : m.kt;
 
     uint32_t wd[PIPE ? 2 : 1][W];
     uint4 bq[PIPE ? 2 : 1];
-    const uint4* base = reinterpret_cast<const uint4*>(mw.w) + size_t(blk) * m.kt * WCH * 32 + lane;
+    const uint4* base = reinterpret_cast<const uint4*>(m.w[e].w) + size_t(blk) * m.kt * WCH * 32 + lane;
     auto load = [&](int kt, uint32_t (&wv)[W], uint4& b) {
         const uint4* wp = base + size_t(kt) * WCH * 32;
 #pragma unroll
@@ -63,6 +69,9 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
     };
     auto comp = [&](const uint32_t (&wv)[W], const uint4& b) {
         if constexpr (USE_U4) {
+            Seg s0{};
+            s0.xq = xrow;
+            const U4Lane u4l(s0, 1, lane);
             u4_fq10_tile_x<Dec>(acc, accs, wv, u4l, b);
         } else {
 #pragma unroll
@@ -77,20 +86,20 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
     };
 
     if constexpr (PIPE) {
-        if (w < m.kt) load(w, wd[0], bq[0]);
+        if (kt0 + w < kt1) load(kt0 + w, wd[0], bq[0]);
 #pragma unroll 1
-        for (int kt = w; kt < m.kt; kt += 2 * NW) {
+        for (int kt = kt0 + w; kt < kt1; kt += 2 * NW) {
             const int k2 = kt + NW;
-            if (k2 < m.kt) load(k2, wd[1], bq[1]);
+            if (k2 < kt1) load(k2, wd[1], bq[1]);
             comp(wd[0], bq[0]);
-            if (k2 < m.kt) {
-                if (k2 + NW < m.kt) load(k2 + NW, wd[0], bq[0]);
+            if (k2 < kt1) {
+                if (k2 + NW < kt1) load(k2 + NW, wd[0], bq[0]);
                 comp(wd[1], bq[1]);
             }
         }
     } else {
 #pragma unroll 1
-        for (int kt = w; kt < m.kt; kt += NW) {
+        for (int kt = kt0 + w; kt < kt1; kt += NW) {
             load(kt, wd[0], bq[0]);
             comp(wd[0], bq[0]);
         }
@@ -122,8 +131,9 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
         }
     }
     __syncthreads();
+    int4 v = make_int4(0, 0, 0, 0);
     if (w == 0) {
-        int4 v = *reinterpret_cast<const int4*>(sm + 4 * lane);
+        v = *reinterpret_cast<const int4*>(sm + 4 * lane);
 #pragma unroll
         for (int k = 1; k < NW; ++k) {
             const int4 q = *reinterpret_cast<const int4*>(sm + k * 128 + 4 * lane);
@@ -132,38 +142,76 @@ __device__ __forceinline__ void u1_body(const tf_fitq::MoeSide& m, int pair, int
             v.z += q.z;
             v.w += q.w;
         }
-        const int row0 = blk * 128 + 4 * lane;
-        const uint2 sv = row0 < m.n ? *reinterpret_cast<const uint2*>(mw.srow + row0) : make_uint2(0u, 0u);
-        const float cx = fmul(mw.c, i2f(*xsum_p)), mg = fmul(*xamax_p, mw.g);
-        float z[4] = {epi_z(v.x, cx, mg, uint16_t(sv.x)), epi_z(v.y, cx, mg, uint16_t(sv.x >> 16)),
-                      epi_z(v.z, cx, mg, uint16_t(sv.y)), epi_z(v.w, cx, mg, uint16_t(sv.y >> 16))};
-        fwht_out(z, lane, mw.bo);
-        if (row0 < m.n) {
-            if (mw.osign) {
-                const uint32_t sb = (mw.osign[row0 >> 5] >> (row0 & 31)) & 15u;
+    }
+    if constexpr (SPLIT) {
+        const int u_epi = blockIdx.x / nsplits;
+        const int s_epi = blockIdx.x - u_epi * nsplits;
+        if (w == 0) {
+            st_cg4(m.acc + size_t(u_epi * nsplits + s_epi) * 128 + 4 * lane, v);
+        }
+        __syncthreads();
+        __shared__ unsigned sk_last;
+        if (tid == 0) {
+            const unsigned old = arrive_acq_rel(m.cnt + u_epi, 1u);
+            sk_last = (old + 1u == unsigned(nsplits)) ? 1u : 0u;
+            if (sk_last) m.cnt[u_epi] = 0u;
+        }
+        __syncthreads();
+        if (!sk_last || w != 0) return;
+        for (int sp = 0; sp < nsplits; ++sp) {
+            if (sp == s_epi) continue;
+            const int4 q = ld_cg4(m.acc + size_t(u_epi * nsplits + sp) * 128 + 4 * lane);
+            v.x += q.x;
+            v.y += q.y;
+            v.z += q.z;
+            v.w += q.w;
+        }
+    } else if (w != 0) {
+        return;
+    }
+    const tf_fitq::MoeW mw = m.w[e];
+    const int row0 = blk * 128 + 4 * lane;
+    const uint2 sv = row0 < m.n ? *reinterpret_cast<const uint2*>(mw.srow + row0) : make_uint2(0u, 0u);
+    float xamax_v;
+    int xsum_v;
+    if constexpr (XS) {
+        xamax_v = *xamax_p;
+        xsum_v = *xsum_p;
+    } else {
+        const int xr_epi = DOWN ? pair : 0;
+        xamax_v = m.xamax[xr_epi];
+        xsum_v = m.xsum[xr_epi];
+    }
+    const float cx = fmul(mw.c, i2f(xsum_v)), mg = fmul(xamax_v, mw.g);
+    float z[4] = {epi_z(v.x, cx, mg, uint16_t(sv.x)), epi_z(v.y, cx, mg, uint16_t(sv.x >> 16)),
+                  epi_z(v.z, cx, mg, uint16_t(sv.y)), epi_z(v.w, cx, mg, uint16_t(sv.y >> 16))};
+    fwht_out(z, lane, mw.bo);
+    if (row0 < m.n) {
+        if (mw.osign) {
+            const uint32_t sb = (mw.osign[row0 >> 5] >> (row0 & 31)) & 15u;
 #pragma unroll
-                for (int q = 0; q < 4; ++q) z[q] = fneg_if(z[q], (sb >> q) & 1u);
-            }
-            if constexpr (DOWN) {
-                *reinterpret_cast<float4*>(y + size_t(pair) * ldy + row0) =
-                    make_float4(bf2f_bits(f2bf_bits(z[0])), bf2f_bits(f2bf_bits(z[1])),
-                                bf2f_bits(f2bf_bits(z[2])), bf2f_bits(f2bf_bits(z[3])));
-            } else {
-                *reinterpret_cast<uint2*>(m.out + size_t(pair) * m.ldo + row0) =
-                    make_uint2(uint32_t(f2bf_bits(z[0])) | (uint32_t(f2bf_bits(z[1])) << 16),
-                               uint32_t(f2bf_bits(z[2])) | (uint32_t(f2bf_bits(z[3])) << 16));
-            }
+            for (int q = 0; q < 4; ++q) z[q] = fneg_if(z[q], (sb >> q) & 1u);
+        }
+        if constexpr (DOWN) {
+            *reinterpret_cast<float4*>(y + size_t(pair) * ldy + row0) =
+                make_float4(bf2f_bits(f2bf_bits(z[0])), bf2f_bits(f2bf_bits(z[1])),
+                            bf2f_bits(f2bf_bits(z[2])), bf2f_bits(f2bf_bits(z[3])));
+        } else {
+            *reinterpret_cast<uint2*>(m.out + size_t(pair) * m.ldo + row0) =
+                make_uint2(uint32_t(f2bf_bits(z[0])) | (uint32_t(f2bf_bits(z[1])) << 16),
+                           uint32_t(f2bf_bits(z[2])) | (uint32_t(f2bf_bits(z[3])) << 16));
         }
     }
 }
 
-template <bool DOWN, int NW, bool PIPE_T56, bool XS>
-__device__ __forceinline__ void u1_switch(int code, const tf_fitq::MoeSide& m, int pair, int blk,
-                                          const tf_fitq::MoeW& mw, const int8_t* xrow, const float* xamax_p,
-                                          const int* xsum_p, float* y, int ldy, int* sm) {
+template <bool DOWN, int NW, bool PIPE_T56, bool XS, bool SPLIT = false>
+__device__ __forceinline__ void u1_switch(int code, const tf_fitq::MoeSide& m, int pair, int blk, int e,
+                                          const int8_t* xrow, const float* xamax_p,
+                                          const int* xsum_p, float* y, int ldy, int* sm,
+                                          int unit_idx = 0, int split_id = 0, int nsplits = 1) {
     using namespace tf_fitq;
 #define TF_FITQ_U1_CASE(ID, DEC) \
-    case ID: u1_body<DEC, DOWN, NW, PIPE_T56, XS>(m, pair, blk, mw, xrow, xamax_p, xsum_p, y, ldy, sm); break;
+    case ID: u1_body<DEC, DOWN, NW, PIPE_T56, XS, SPLIT>(m, pair, blk, e, xrow, xamax_p, xsum_p, y, ldy, sm, unit_idx, split_id, nsplits); break;
     switch (code) {
         TF_FITQ_U1_CASE(0, SyAv4f4)
         TF_FITQ_U1_CASE(1, SyAvT2p5)
@@ -192,10 +240,30 @@ __device__ __forceinline__ void run_u1_direct(const tf_fitq::MoePlan& p, const t
     const int e = p.picks[pair];
     if (e < 0 || e >= p.experts) return;
     const int xr = DOWN ? pair : 0;
-    const int code = single_code >= 0 ? single_code : int(mx.code[mx.of[e]]);
-    const tf_fitq::MoeW mw = m.w[e];
-    u1_switch<DOWN, NW, PIPE_T56, false>(code, m, pair, blk, mw, m.xq + size_t(xr) * m.ldx, m.xamax + xr,
-                                         m.xsum + xr, y, ldy, sm);
+    const int code = single_code >= 0 ? single_code : mx.code_at(mx.of[e]);
+    u1_switch<DOWN, NW, PIPE_T56, false, false>(code, m, pair, blk, e, m.xq + size_t(xr) * m.ldx, nullptr,
+                                                nullptr, y, ldy, sm);
+}
+
+// Exact non-atomic split-K direct 1-row dispatch (grid = topk * units * nsplits).
+template <bool DOWN, int NW, bool PIPE_T56>
+__device__ __forceinline__ void run_u1_direct_sk(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& m, float* y, int ldy,
+                                                 const MoeMix& mx, int topk, int single_code, int nsplits) {
+    __shared__ int sm[NW * 128];
+    if constexpr (!DOWN) {
+        if (blockIdx.x == 0) u1_init_pairs(p, topk);
+    }
+    const int unit_idx = blockIdx.x / nsplits;
+    const int split_id = blockIdx.x - unit_idx * nsplits;
+    const int units = m.n128 / 128;
+    const int pair = unit_idx / units;
+    const int blk = unit_idx - pair * units;
+    const int e = p.picks[pair];
+    if (e < 0 || e >= p.experts) return;
+    const int xr = DOWN ? pair : 0;
+    const int code = single_code >= 0 ? single_code : mx.code_at(mx.of[e]);
+    u1_switch<DOWN, NW, PIPE_T56, false, true>(code, m, pair, blk, e, m.xq + size_t(xr) * m.ldx, nullptr,
+                                               nullptr, y, ldy, sm, unit_idx, split_id, nsplits);
 }
 
 // Hardware tanh.approx.f32 softcapped SwiGLU matching ink2fq5::actEvalFast bit-for-bit.
@@ -314,25 +382,37 @@ __device__ __forceinline__ void u1_gf_row_sc(const uint16_t* src, int D, const u
     }
 }
 
-// Inline FWHT + int8 quant for D=2048, BS=2048 on NW=8 warps (256 threads, E=8), exact bit-parity with rot_2048_16.
+// Inline FWHT + int8 quant for D=2048, BS=2048 on NW=4 (128 thr, E=16) or NW=8 (256 thr, E=8).
+// Identical butterfly stride order 1..1024 -> exact bit-parity with rot_2048_16.
 // Caller supplies exch[2048] floats (8 KiB) disjoint from dst[2048].
 template <int NW>
 __device__ __forceinline__ void u1_gf_row_2048(const uint16_t* src, const uint32_t* sg, float* exch, int8_t* dst,
                                                float* amax_out, int* sum_out) {
     using namespace tf_fitq;
-    static_assert(NW == 8, "rot_2048 requires 256 threads (8 warps, E=8)");
-    constexpr int NT = NW * 32, E = 8;
+    static_assert(NW == 4 || NW == 8, "rot_2048 supports NW=4 (128 thr) or NW=8 (256 thr)");
+    constexpr int NT = NW * 32, E = 2048 / NT;
     __shared__ float r_mx[NW];
     __shared__ int r_sum[NW];
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, base = tid * E;
-    const uint4 u = *reinterpret_cast<const uint4*>(src + base);
-    const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
     const uint32_t sbits = sg ? (sg[base >> 5] >> (base & 31)) : 0u;
     float x[E];
+    if constexpr (NW == 8) {
+        const uint4 u = *reinterpret_cast<const uint4*>(src + base);
+        const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        x[2 * i] = fneg_if(bf2f_bits(uint16_t(ww[i])), (sbits >> (2 * i)) & 1u);
-        x[2 * i + 1] = fneg_if(bf2f_bits(uint16_t(ww[i] >> 16)), (sbits >> (2 * i + 1)) & 1u);
+        for (int i = 0; i < 4; ++i) {
+            x[2 * i] = fneg_if(bf2f_bits(uint16_t(ww[i])), (sbits >> (2 * i)) & 1u);
+            x[2 * i + 1] = fneg_if(bf2f_bits(uint16_t(ww[i] >> 16)), (sbits >> (2 * i + 1)) & 1u);
+        }
+    } else {
+        const uint4 u0 = *reinterpret_cast<const uint4*>(src + base);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(src + base + 8);
+        const uint32_t ww[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x[2 * i] = fneg_if(bf2f_bits(uint16_t(ww[i])), (sbits >> (2 * i)) & 1u);
+            x[2 * i + 1] = fneg_if(bf2f_bits(uint16_t(ww[i] >> 16)), (sbits >> (2 * i + 1)) & 1u);
+        }
     }
 #pragma unroll
     for (int h = 1; h < E; h <<= 1)
@@ -352,25 +432,46 @@ __device__ __forceinline__ void u1_gf_row_2048(const uint16_t* src, const uint32
             x[j] = fadd(y, fneg_if(x[j], up));
         }
     }
-    *reinterpret_cast<float4*>(exch + base) = make_float4(x[0], x[1], x[2], x[3]);
-    *reinterpret_cast<float4*>(exch + base + 4) = make_float4(x[4], x[5], x[6], x[7]);
+#pragma unroll
+    for (int c = 0; c < E; c += 4)
+        *reinterpret_cast<float4*>(exch + base + c) = make_float4(x[c], x[c + 1], x[c + 2], x[c + 3]);
     __syncthreads();
-#pragma unroll
-    for (int k = 0; k < E; ++k) x[k] = exch[k * NT + tid];
-#pragma unroll
-    for (int h = 1; h < E; h <<= 1)
-#pragma unroll
-        for (int k = 0; k < E; ++k)
-            if (!(k & h)) {
-                const float a = x[k], b = x[k + h];
-                x[k] = fadd(a, b);
-                x[k + h] = fsub(a, b);
-            }
     float m = 0.f;
+    if constexpr (NW == 8) {
 #pragma unroll
-    for (int k = 0; k < E; ++k) {
-        const float a = fabsf(x[k]);
-        m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000));
+        for (int k = 0; k < 8; ++k) x[k] = exch[k * 256 + tid];
+#pragma unroll
+        for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                if (!(k & h)) {
+                    const float a = x[k], b = x[k + h];
+                    x[k] = fadd(a, b);
+                    x[k + h] = fsub(a, b);
+                }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float a = fabsf(x[k]);
+            m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000));
+        }
+    } else {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int pos = s * 128 + tid;
+            const float y0 = exch[0 * 512 + pos], y1 = exch[1 * 512 + pos];
+            const float y2 = exch[2 * 512 + pos], y3 = exch[3 * 512 + pos];
+            const float a0 = fadd(y0, y1), a1 = fsub(y0, y1);
+            const float a2 = fadd(y2, y3), a3 = fsub(y2, y3);
+            x[4 * s + 0] = fadd(a0, a2);
+            x[4 * s + 1] = fadd(a1, a3);
+            x[4 * s + 2] = fsub(a0, a2);
+            x[4 * s + 3] = fsub(a1, a3);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float a = fabsf(x[4 * s + k]);
+                m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000));
+            }
+        }
     }
     m = warp_max(m);
     if (lane == 0) r_mx[w] = m;
@@ -379,13 +480,26 @@ __device__ __forceinline__ void u1_gf_row_2048(const uint16_t* src, const uint32
 #pragma unroll
     for (int i = 1; i < NW; ++i) amax = fmaxf(amax, r_mx[i]);
     const bool bad = amax == __int_as_float(0x7F800000);
-    const float s = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
+    const float sc = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
     int sum = 0;
+    if constexpr (NW == 8) {
 #pragma unroll
-    for (int k = 0; k < E; ++k) {
-        const uint32_t r = f2u(fadd(fmul(bad ? 0.f : x[k], s), 12582912.f));
-        dst[k * NT + tid] = int8_t(r & 255u);
-        sum += int(int8_t(r & 255u));
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t r = f2u(fadd(fmul(bad ? 0.f : x[k], sc), 12582912.f));
+            dst[k * 256 + tid] = int8_t(r & 255u);
+            sum += int(int8_t(r & 255u));
+        }
+    } else {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int pos = s * 128 + tid;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t r = f2u(fadd(fmul(bad ? 0.f : x[4 * s + k], sc), 12582912.f));
+                dst[k * 512 + pos] = int8_t(r & 255u);
+                sum += int(int8_t(r & 255u));
+            }
+        }
     }
     sum = warp_isum(sum);
     if (lane == 0) r_sum[w] = sum;
@@ -497,9 +611,45 @@ __device__ __forceinline__ void run_u1_fed(const tf_fitq::MoePlan& p, const tf_f
         tf_fitq::gf_row_impl<BS, ACT_KIND, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
     }
     __syncthreads();
-    const int code = single_code >= 0 ? single_code : int(mx.code[mx.of[e]]);
-    const tf_fitq::MoeW mw = m.w[e];
-    u1_switch<DOWN, NW, PIPE_T56, true>(code, m, pair, blk, mw, fx, famax, fsum, y, ldy, sm);
+    const int code = single_code >= 0 ? single_code : mx.code_at(mx.of[e]);
+    u1_switch<DOWN, NW, PIPE_T56, true, false>(code, m, pair, blk, e, fx, famax, fsum, y, ldy, sm);
+}
+
+// Exact non-atomic split-K inline-fed 1-row dispatch (grid = topk * units * nsplits).
+template <bool DOWN, int NW, bool PIPE_T56, int BS, int ACT_KIND>
+__device__ __forceinline__ void run_u1_fed_sk(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& m, float* y, int ldy,
+                                              const MoeMix& mx, const tf_fitq::GxFeed& f, float gc, float uc, int topk,
+                                              int single_code, int nsplits) {
+    extern __shared__ int4 sm_raw[];
+    int* sm = reinterpret_cast<int*>(sm_raw);
+    constexpr int SM_PRE = (BS == 2048) ? (2048 * 4) : (NW * 128 * 4);
+    int8_t* fx = reinterpret_cast<int8_t*>(sm_raw) + SM_PRE;
+    float* famax = reinterpret_cast<float*>(fx + f.D);
+    int* fsum = reinterpret_cast<int*>(famax + 1);
+    if constexpr (!DOWN) {
+        if (blockIdx.x == 0) u1_init_pairs(p, topk);
+    }
+    const int unit_idx = blockIdx.x / nsplits;
+    const int split_id = blockIdx.x - unit_idx * nsplits;
+    const int units = m.n128 / 128;
+    const int pair = unit_idx / units;
+    const int blk = unit_idx - pair * units;
+    const int e = p.picks[pair];
+    if (e < 0 || e >= p.experts) return;
+    const uint32_t* sg = (DOWN && f.isign) ? (f.isign + size_t(e) * f.sstride) : f.isign;
+    const uint16_t* src = DOWN ? (f.x + size_t(pair) * f.ldx) : f.x;
+    if constexpr (ACT_KIND == 2) {
+        u1_gf_row_sc<BS, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
+    } else if constexpr (!DOWN && BS == 2048) {
+        u1_gf_row_2048<NW>(src, sg, reinterpret_cast<float*>(sm_raw), fx, famax, fsum);
+    } else if constexpr (DOWN && BS == 512 && ACT_KIND == 1) {
+        u1_gf_row_act512(src, sg, fx, famax, fsum);
+    } else {
+        tf_fitq::gf_row_impl<BS, ACT_KIND, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
+    }
+    __syncthreads();
+    const int code = single_code >= 0 ? single_code : mx.code_at(mx.of[e]);
+    u1_switch<DOWN, NW, PIPE_T56, true, true>(code, m, pair, blk, e, fx, famax, fsum, y, ldy, sm, unit_idx, split_id, nsplits);
 }
 
 }  // namespace mix10

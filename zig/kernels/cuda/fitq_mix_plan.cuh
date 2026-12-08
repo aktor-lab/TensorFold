@@ -4,12 +4,19 @@
 
 constexpr int MIX_MAX = 8;
 
-// mx.code[g]: group g's code id (fitq_plan.zig Code: 0..7), mx.of[e]: expert e's group.
+// mx.code_at(g): group g's code id (fitq_plan.zig Code: 0..7), mx.of[e]: expert e's group.
+// Packed as two uint32_t scalars (ABI-identical to Zig MixArgs { of: u64, n: i32, code: [8]u8 })
+// so dynamic indexing never materializes a 24 B local-memory stack frame in ptxas.
 struct MoeMix {
     const uint8_t* of;
     int n;
-    uint8_t code[MIX_MAX];
+    uint32_t c0, c1;
+    __device__ __forceinline__ int code_at(int g) const {
+        const uint32_t w = (g & 4) ? c1 : c0;
+        return int((w >> ((g & 3) * 8)) & 0xFFu);
+    }
 };
+static_assert(sizeof(MoeMix) == 24, "MoeMix ABI must match Zig MixArgs");
 
 namespace mix10 {
 
@@ -105,7 +112,7 @@ __device__ __forceinline__ void run_lean_u1(const tf_fitq::MoePlan& p, const tf_
     if (!DOWN && tid < cnt) sh_tok[tid] = p.members[first + tid] / p.slots;
     __syncthreads();
 #define TF_FITQ_LEAN_CASE(ID, DEC) case ID: lean_u1_body<DEC, DOWN>(p, sh_seg, blk, first, cnt, red, y, ldy); break;
-    switch (mx.code[g]) {
+    switch (mx.code_at(g)) {
         TF_FITQ_LEAN_CASE(0, SyAv4f4)
         TF_FITQ_LEAN_CASE(1, SyAvT2p5)
         TF_FITQ_LEAN_CASE(2, SyAvT3)
@@ -252,7 +259,7 @@ __device__ __forceinline__ void run_pre_tables(const tf_fitq::MoePlan& p, const 
         base += tot;
         if (take) {
             moe_seg(sd.segs[before], sd, sd.w + e, cnt, is_dn ? nullptr : (p.tok + first), is_dn ? first : 0, first, before * per_u);
-            out_codes[before] = mx.code[mx.of[e]];
+            out_codes[before] = uint8_t(mx.code_at(mx.of[e]));
         }
     }
     if (threadIdx.x == 0) live_out[is_dn ? 1 : 0] = base;
@@ -310,7 +317,7 @@ __device__ __forceinline__ void run_pre_tables_split(const tf_fitq::MoePlan& p, 
         if (take) {
             const int dst = is_lo ? pos_lo : pos_hi;
             moe_seg(sd.segs[dst], sd, sd.w + e, cnt, is_dn ? nullptr : (p.tok + first), is_dn ? first : 0, first, dst * per_u);
-            out_codes[dst] = mx.code[mx.of[e]];
+            out_codes[dst] = uint8_t(mx.code_at(mx.of[e]));
         }
     }
     if (threadIdx.x == 0) {
