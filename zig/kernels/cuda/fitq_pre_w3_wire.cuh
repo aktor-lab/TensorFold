@@ -137,3 +137,33 @@ TF_W3_PRE4_KERN(tf_fitq_pre4_mix_w3,    4, TF_W3_PRE4_SW_ALL)
 
 TF_W3_PRE8_KERN(tf_fitq_pre8_mix_t6_w3, TF_W3_PRE8_SW_T6)
 TF_W3_PRE8_KERN(tf_fitq_pre8_mix_w3,    TF_W3_PRE8_SW_ALL)
+
+// ===== Uniform MoE Prefill: specialized per-code 8-warp 4x2 direct-from-sW (34.5-40.5 KiB, occ=2, 0 spills) =====
+#define TF_W3_PRE8_UNI_KERN(NAME, DEC, WBYTES) \
+    extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre8_w3_##NAME##_rf( \
+        const tf_fitq::Seg* segs, const int* counts, int nseg, int per_u) { \
+        if (per_u <= 0 || nseg <= 0) return; \
+        const int live = counts ? min(*counts, nseg) : nseg; \
+        const int si = int(blockIdx.x) / per_u; \
+        if (si >= live) return; \
+        const tf_fitq::Seg* sp = segs + si; \
+        const int blk = int(blockIdx.x) - si * per_u, nth = min(tf_fitq::Pre8W3::TOK, sp->ntok); \
+        if (nth <= 0) return; \
+        tf_fitq::gpre8_w3_seg<tf_fitq::DEC, false, WBYTES>(sp, blk, nth, nullptr, 0, nullptr, nullptr); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre8_w3_##NAME##_out( \
+        const tf_fitq::Seg* segs, const int* counts, int nseg, int per_u, \
+        float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) { \
+        if (per_u <= 0 || nseg <= 0) return; \
+        const int live = counts ? min(*counts, nseg) : nseg; \
+        const int si = int(blockIdx.x) / per_u; \
+        if (si >= live) return; \
+        const tf_fitq::Seg* sp = segs + si; \
+        const int blk = int(blockIdx.x) - si * per_u, nth = min(tf_fitq::Pre8W3::TOK, sp->ntok); \
+        if (nth <= 0) return; \
+        tf_fitq::gpre8_w3_seg<tf_fitq::DEC, true, WBYTES>(sp, blk, nth, y_f32, ldy, members, hdn_base); \
+    }
+
+TF_W3_PRE8_UNI_KERN(t3p5, Fq10T3p5, tf_fitq::Pre8W3::W_T3P5)
+TF_W3_PRE8_UNI_KERN(t4,   Fq10T4,   tf_fitq::Pre8W3::W_T4)
+TF_W3_PRE8_UNI_KERN(t5,   Fq10T5,   tf_fitq::Pre8W3::W_T5)

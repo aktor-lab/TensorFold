@@ -90,6 +90,20 @@ fn fq10Index(c: Code) ?usize {
     };
 }
 
+fn pre8UniIndex(c: Code) ?usize {
+    return switch (c) {
+        .t3p5 => 0,
+        .t4 => 1,
+        .t5 => 2,
+        else => null,
+    };
+}
+
+pub fn pre8UniShared(idx: usize) u32 {
+    const sh = [3]u32{ 35328, 36864, 41472 };
+    return sh[idx];
+}
+
 pub const Kernels = struct {
     predec1w_fns: [codes.len]Function,
     t3p5_4v_mb3_fns: [2]Function,
@@ -112,6 +126,7 @@ pub const Kernels = struct {
     pre_plain8_sk_w3_fn: Function,
     pre4_w3_fns: [3][2]Function,
     pre8_w3_fns: [2][2]Function,
+    pre8_uni_w3_fns: [3][2]Function,
     sk: ?DeviceBuffer,
     sms: u32,
     smem_optin: u32,
@@ -162,6 +177,14 @@ pub const Kernels = struct {
             const fw = try pre_mod.function(p8_w3_names[p8][sc]);
             if (p8 == 1 and smem_optin >= 50688) try fw.allowDynamicShared(50688);
             r.pre8_w3_fns[p8][sc] = fw;
+        };
+        const p8_uni_names = [3][2][:0]const u8{
+            .{ "tf_fitq_pre8_w3_t3p5_rf", "tf_fitq_pre8_w3_t3p5_out" },
+            .{ "tf_fitq_pre8_w3_t4_rf", "tf_fitq_pre8_w3_t4_out" },
+            .{ "tf_fitq_pre8_w3_t5_rf", "tf_fitq_pre8_w3_t5_out" },
+        };
+        for (0..3) |ui| for (0..2) |sc| {
+            r.pre8_uni_w3_fns[ui][sc] = try pre_mod.function(p8_uni_names[ui][sc]);
         };
         inline for (.{ "", "_sums" }, 0..) |suffix, v| {
             const f = try dec_mod.function("tf_fitq_dec_t3p5_4v_mb3" ++ suffix);
@@ -253,6 +276,39 @@ pub const Kernels = struct {
         const f = r.pre8_w3_fns[@intFromBool(has_p8)][@intFromBool(scatter)];
         const sh: u32 = if (has_p8) 50688 else 44544;
         try launch.launch(f, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = sh }, s, a);
+    }
+
+    pub fn tryLaunchPre8Uni(
+        r: *const Kernels,
+        s: Stream,
+        code: Code,
+        segs: u64,
+        counts: u64,
+        nseg: u32,
+        per_u: u32,
+        y_f32: u64,
+        ldy: u32,
+        members: u64,
+        hdn_base: u64,
+    ) !bool {
+        const idx = pre8UniIndex(code) orelse return false;
+        if (nseg == 0) return true;
+        if (per_u == 0 or segs % 8 != 0) return error.FitqShape;
+        const scatter = y_f32 != 0;
+        const grid = nseg * per_u;
+        var a: launch.Args = .{};
+        a.add(segs);
+        a.add(counts);
+        a.add(@as(i32, @intCast(nseg)));
+        a.add(@as(i32, @intCast(per_u)));
+        if (scatter) {
+            a.add(y_f32);
+            a.add(@as(i32, @intCast(ldy)));
+            a.add(members);
+            a.add(hdn_base);
+        }
+        try launch.launch(r.pre8_uni_w3_fns[idx][@intFromBool(scatter)], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = pre8UniShared(idx) }, s, &a);
+        return true;
     }
 
     pub fn launchPlain8Direct(r: *const Kernels, s: Stream, v: usize, grid: u32, a: *launch.Args) !void {
@@ -370,4 +426,21 @@ test "fitq_rf: preSkOk and preSkSplits select narrow-N large-K shapes and bounde
     try t.expectEqual(@as(u32, 8), preSkSplits(6, 74));
     try t.expectEqual(@as(u32, 2), preSkSplits(64, 74));
     try t.expectEqual(@as(u32, 1), preSkSplits(65, 74));
+}
+
+test "fitq_rf: pre8UniIndex and pre8UniShared fit 2 CTAs/SM within 99 KiB Blackwell SMEM" {
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 0), pre8UniIndex(.t3p5));
+    try t.expectEqual(@as(?usize, 1), pre8UniIndex(.t4));
+    try t.expectEqual(@as(?usize, 2), pre8UniIndex(.t5));
+    try t.expectEqual(@as(?usize, null), pre8UniIndex(.t3));
+    try t.expectEqual(@as(?usize, null), pre8UniIndex(.t6));
+    try t.expectEqual(@as(?usize, null), pre8UniIndex(.plain8));
+    try t.expectEqual(@as(u32, 35328), pre8UniShared(0));
+    try t.expectEqual(@as(u32, 36864), pre8UniShared(1));
+    try t.expectEqual(@as(u32, 41472), pre8UniShared(2));
+    for (0..3) |i| {
+        try t.expect(pre8UniShared(i) <= 49152);
+        try t.expect(2 * pre8UniShared(i) <= 101376);
+    }
 }

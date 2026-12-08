@@ -78,28 +78,38 @@ struct W3Slice<FQ10Code<L_BITS, KS_C, F_BITS, N_NIBBLES, SC, DELTA, P1, U4V_NT4,
             const uint32_t A = x * fq10_k0(tl & 3);
             uint32_t c = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
             if constexpr (N_NIBBLES == 3) c += (x * fq10_k1(tl & 3)) & 0x0F0F0F0Fu;
-            uint32_t fv;
-            if constexpr (F_BITS == 2) {
+            if constexpr (SC == 1 && F_BITS == 2 && DELTA == 4) {
                 const uint32_t wfv = wf[tl >> 2];
                 const int sh = tl & 3;
-                fv = (sh == 0) ? (wfv & 0x03030303u) : ((wfv >> (2 * sh)) & 0x03030303u);
-            } else if constexpr (F_BITS == 3) {
-                const int gg = tl >> 3, sh = tl & 7;
-                const uint32_t u0 = wf[3 * gg], u1 = wf[3 * gg + 1], u2 = wf[3 * gg + 2];
-                if (sh == 0) fv = u0 & 0x07070707u;
-                else if (sh == 1) fv = (u0 >> 3) & 0x07070707u;
-                else if (sh == 2) fv = u1 & 0x07070707u;
-                else if (sh == 3) fv = (u1 >> 3) & 0x07070707u;
-                else if (sh == 4) fv = u2 & 0x07070707u;
-                else if (sh == 5) fv = (u2 >> 3) & 0x07070707u;
-                else if (sh == 6) fv = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
-                else fv = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+                const uint32_t dfv = (sh == 0) ? ((wfv << 2) & 0x0C0C0C0Cu)
+                                   : (sh == 1) ? (wfv & 0x0C0C0C0Cu)
+                                   : (sh == 2) ? ((wfv >> 2) & 0x0C0C0C0Cu)
+                                               : ((wfv >> 4) & 0x0C0C0C0Cu);
+                a[i] = c + dfv;
             } else {
-                const uint32_t wfv = wf[tl >> 1];
-                fv = (tl & 1) ? ((wfv >> 4) & 0x0F0F0F0Fu) : (wfv & 0x0F0F0F0Fu);
+                uint32_t fv;
+                if constexpr (F_BITS == 2) {
+                    const uint32_t wfv = wf[tl >> 2];
+                    const int sh = tl & 3;
+                    fv = (sh == 0) ? (wfv & 0x03030303u) : ((wfv >> (2 * sh)) & 0x03030303u);
+                } else if constexpr (F_BITS == 3) {
+                    const int gg = tl >> 3, sh = tl & 7;
+                    const uint32_t u0 = wf[3 * gg], u1 = wf[3 * gg + 1], u2 = wf[3 * gg + 2];
+                    if (sh == 0) fv = u0 & 0x07070707u;
+                    else if (sh == 1) fv = (u0 >> 3) & 0x07070707u;
+                    else if (sh == 2) fv = u1 & 0x07070707u;
+                    else if (sh == 3) fv = (u1 >> 3) & 0x07070707u;
+                    else if (sh == 4) fv = u2 & 0x07070707u;
+                    else if (sh == 5) fv = (u2 >> 3) & 0x07070707u;
+                    else if (sh == 6) fv = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                    else fv = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+                } else {
+                    const uint32_t wfv = wf[tl >> 1];
+                    fv = (tl & 1) ? ((wfv >> 4) & 0x0F0F0F0Fu) : (wfv & 0x0F0F0F0Fu);
+                }
+                if constexpr (SC == 1) a[i] = c + DELTA * fv;
+                else a[i] = SC * c + DELTA * fv;
             }
-            if constexpr (SC == 1) a[i] = c + DELTA * fv;
-            else a[i] = SC * c + DELTA * fv;
         }
     }
 };

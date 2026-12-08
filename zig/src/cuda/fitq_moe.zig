@@ -499,14 +499,19 @@ pub const Experts = struct {
                 try e.verify(k, s, l.gu.code, pipe_gu, p, gu, false, 0, 0);
             } else {
                 try e.table(s, p, gu, dn);
-                try l.gu.exec(k, s, w.at(.segs_gu), nseg, t);
+                const use_uni_w3 = t == prompt_tile and rules.preOptOn() and k.promptCompactFits();
+                const gu_done = use_uni_w3 and try k.p5k.rfk.tryLaunchPre8Uni(s, l.gu.code, w.at(.segs_gu), c.plan.counts, nseg, @divExact(@as(u32, @intCast(gu.n128)), 128), 0, 0, 0, 0);
+                if (!gu_done) try l.gu.exec(k, s, w.at(.segs_gu), nseg, t);
             }
         }
         try e.runAct(k, s, l, w, c, xdn);
         if (small) return e.down(k, s, l.dn.code, p, dn, c.y, c.ldy);
         if (ver) return e.verify(k, s, l.dn.code, pipe_dn, p, dn, true, c.y, c.ldy);
-        try l.dn.exec(k, s, w.at(.segs_dn), nseg, t);
-        try e.scatter(s, w.at(.hdn), l.dims, l.dims, c.plan.members, c.picks, l.experts, c.y, c.ldy, routed);
+        const use_uni_w3 = t == prompt_tile and rules.preOptOn() and k.promptCompactFits();
+        const fuse_out = use_uni_w3 and c.y % 16 == 0 and c.ldy % 4 == 0 and c.ldy >= l.dims;
+        const dn_done = use_uni_w3 and try k.p5k.rfk.tryLaunchPre8Uni(s, l.dn.code, w.at(.segs_dn), c.plan.counts, nseg, @divExact(@as(u32, @intCast(dn.n128)), 128), if (fuse_out) c.y else 0, c.ldy, c.plan.members, w.at(.hdn));
+        if (!dn_done) try l.dn.exec(k, s, w.at(.segs_dn), nseg, t);
+        if (!(dn_done and fuse_out)) try e.scatter(s, w.at(.hdn), l.dims, l.dims, c.plan.members, c.picks, l.experts, c.y, c.ldy, routed);
     }
 
     pub fn runAct(e: *const Experts, k: *const Kernels, s: Stream, l: Layer, w: *const Work, c: Call, xdn: host.Rows) !void {

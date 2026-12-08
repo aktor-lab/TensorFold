@@ -22,6 +22,9 @@ struct Pre4W3 {
 
 struct Pre8W3 {
     static constexpr int TOK = 128, CK = 64, BROW = 64, STAGES = 3;
+    static constexpr int W_T3P5 = 6 * 512;      // 3072 B
+    static constexpr int W_T4 = 7 * 512;        // 3584 B
+    static constexpr int W_T5 = 10 * 512;       // 5120 B
     static constexpr int W_MAX_T6 = 12 * 512;   // 6144 B
     static constexpr int W_MAX_ALL = 16 * 512;  // 8192 B
     static constexpr int B_BYTES = TOK * BROW;  // 8192 B
@@ -29,6 +32,9 @@ struct Pre8W3 {
     static constexpr int STAGE_ALL = W_MAX_ALL + B_BYTES;  // 16384 B
     static constexpr int TOK_OFF_T6 = STAGES * STAGE_T6;   // 43008 B
     static constexpr int TOK_OFF_ALL = STAGES * STAGE_ALL; // 49152 B
+    static constexpr int SMEM_T3P5 = STAGES * (W_T3P5 + B_BYTES) + TOK * 12; // 35328 B (34.5 KiB -> occ=2 sm_120)
+    static constexpr int SMEM_T4 = STAGES * (W_T4 + B_BYTES) + TOK * 12;     // 36864 B (36.0 KiB -> occ=2 sm_120)
+    static constexpr int SMEM_T5 = STAGES * (W_T5 + B_BYTES) + TOK * 12;     // 41472 B (40.5 KiB -> occ=2 sm_120)
     static constexpr int SMEM_T6 = TOK_OFF_T6 + TOK * 12;  // 44544 B (43.5 KiB -> occ=2 sm_86, occ=3 sm_80)
     static constexpr int SMEM_ALL = TOK_OFF_ALL + TOK * 12;// 50688 B (49.5 KiB -> occ=2 sm_86/sm_80)
 };
@@ -38,7 +44,7 @@ FQ_DEV int w3_bf_ucol(int ucol) {
 }
 
 // Low-register 2-half B-load + dead-ws decode MMA step for 2x(MN) tile (0 spills on sm_80 & sm_86).
-template <class Dec, int MN, int BROW>
+template <class Dec, int MN, int BROW, bool FULL_N = false>
 FQ_DEV void w3_mma_step_2x(const uint4* __restrict__ sw, int wr, int lane,
                            const uint8_t* __restrict__ sb_c, int wn, int (&acc)[2][8][4]) {
     uint32_t a00[4], a10[4], a01[4], a11[4];
@@ -59,25 +65,38 @@ FQ_DEV void w3_mma_step_2x(const uint4* __restrict__ sw, int wr, int lane,
         ws.decode(0, 1, a01);
         ws.decode(1, 1, a11);
     }
-    // 2-wide B chunks (uint4 bb[2] = 8 regs instead of 16): saves 8 GPRs -> strict 0 spills on sm_80 & sm_86 at occ=4!
+    // 2-wide B chunks (uint4 bb[2] = 8 regs instead of 16): saves 8 GPRs -> strict 0 spills on sm_80/86/120!
     constexpr int NCH = (MN + 1) / 2;
 #pragma unroll
     for (int ch = 0; ch < NCH; ++ch) {
         const int k0 = 2 * ch;
         const int k1 = (k0 + 1 < MN) ? (k0 + 1) : -1;
-        uint4 b0 = (k0 < wn) ? *reinterpret_cast<const uint4*>(sb_c + 8 * k0 * BROW) : make_uint4(0u, 0u, 0u, 0u);
-        uint4 b1 = (k1 >= 0 && k1 < wn) ? *reinterpret_cast<const uint4*>(sb_c + 8 * k1 * BROW) : make_uint4(0u, 0u, 0u, 0u);
-        if (k0 < wn) {
+        if constexpr (FULL_N && (MN % 2 == 0)) {
+            const uint4 b0 = *reinterpret_cast<const uint4*>(sb_c + 8 * k0 * BROW);
+            const uint4 b1 = *reinterpret_cast<const uint4*>(sb_c + 8 * (k0 + 1) * BROW);
             mma_u8(acc[0][k0], a00, b0.x, b0.y);
             mma_u8(acc[1][k0], a10, b0.x, b0.y);
             mma_u8(acc[0][k0], a01, b0.z, b0.w);
             mma_u8(acc[1][k0], a11, b0.z, b0.w);
-        }
-        if (k1 >= 0 && k1 < wn) {
-            mma_u8(acc[0][k1], a00, b1.x, b1.y);
-            mma_u8(acc[1][k1], a10, b1.x, b1.y);
-            mma_u8(acc[0][k1], a01, b1.z, b1.w);
-            mma_u8(acc[1][k1], a11, b1.z, b1.w);
+            mma_u8(acc[0][k0 + 1], a00, b1.x, b1.y);
+            mma_u8(acc[1][k0 + 1], a10, b1.x, b1.y);
+            mma_u8(acc[0][k0 + 1], a01, b1.z, b1.w);
+            mma_u8(acc[1][k0 + 1], a11, b1.z, b1.w);
+        } else {
+            uint4 b0 = (k0 < wn) ? *reinterpret_cast<const uint4*>(sb_c + 8 * k0 * BROW) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 b1 = (k1 >= 0 && k1 < wn) ? *reinterpret_cast<const uint4*>(sb_c + 8 * k1 * BROW) : make_uint4(0u, 0u, 0u, 0u);
+            if (k0 < wn) {
+                mma_u8(acc[0][k0], a00, b0.x, b0.y);
+                mma_u8(acc[1][k0], a10, b0.x, b0.y);
+                mma_u8(acc[0][k0], a01, b0.z, b0.w);
+                mma_u8(acc[1][k0], a11, b0.z, b0.w);
+            }
+            if (k1 >= 0 && k1 < wn) {
+                mma_u8(acc[0][k1], a00, b1.x, b1.y);
+                mma_u8(acc[1][k1], a10, b1.x, b1.y);
+                mma_u8(acc[0][k1], a01, b1.z, b1.w);
+                mma_u8(acc[1][k1], a11, b1.z, b1.w);
+            }
         }
     }
 }
@@ -353,8 +372,9 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
     }
 
     const int max_wn = (tok_split + 7) >> 3;
-    auto run_loop = [&](auto max_n_tag) {
+    auto run_loop = [&](auto max_n_tag, auto full_tag) {
         constexpr int MN = decltype(max_n_tag)::value;
+        constexpr bool FULL_N = decltype(full_tag)::value;
         int st = 0;
 #pragma unroll 1
         for (int h = 0; h < nh; ++h) {
@@ -364,13 +384,14 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
             const int nxt = (st == 0) ? 2 : (st - 1);
             if (nf < nh) stage(nf, nxt);
             cp_async_commit();
-            if (wn > 0) w3_mma_step_2x<Dec, MN, BROW>(sW(st), wr, lane, sB(st) + (wc_tok0 + g) * BROW + 16 * t, wn, acc);
+            if (FULL_N || wn > 0) w3_mma_step_2x<Dec, MN, BROW, FULL_N>(sW(st), wr, lane, sB(st) + (wc_tok0 + g) * BROW + 16 * t, wn, acc);
             st = (st == 2) ? 0 : (st + 1);
         }
     };
 
-    if (max_wn <= 5) run_loop(std::integral_constant<int, 5>{});
-    else run_loop(std::integral_constant<int, 8>{});
+    if (nth == TOK) run_loop(std::integral_constant<int, 8>{}, std::true_type{});
+    else if (max_wn <= 5) run_loop(std::integral_constant<int, 5>{}, std::false_type{});
+    else run_loop(std::integral_constant<int, 8>{}, std::false_type{});
 
     cp_async_wait0();
     __syncthreads();
@@ -457,10 +478,16 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
         return;
     }
 
-    int* sI = reinterpret_cast<int*>(smem);
+    // Zero-conflict STS.128 / LDS.128 XOR-swizzled sI4[64][32] = 32 KiB (<= TOK_OFF for all codes).
+    int4* sI4 = reinterpret_cast<int4*>(smem);
     const int row0 = blk * 128 + 4 * lane;
     const uint2 sv = epi_scales(s, row0);
     const uint32_t sb = epi_signs(s, row0);
+    const float sc0 = h2f_bits(uint16_t(sv.x));
+    const float sc1 = h2f_bits(uint16_t(sv.x >> 16));
+    const float sc2 = h2f_bits(uint16_t(sv.y));
+    const float sc3 = h2f_bits(uint16_t(sv.y >> 16));
+    const int scol = (4 * g + wr) ^ t;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int btok = half ? tok_split : 0;
@@ -468,26 +495,44 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
         if (hntok > 0) {
             if (wc == half && wn > 0) {
 #pragma unroll
-                for (int dj = 0; dj < 2; ++dj)
-#pragma unroll
-                    for (int n = 0; n < 8; ++n)
-#pragma unroll
-                        for (int r = 0; r < 4; ++r) {
-                            const int R = mrow(2 * wr + dj, g, r >> 1), lt = 8 * n + 2 * t + (r & 1);
-                            if (lt < hntok) sI[lt * 132 + R] = acc[dj][n][r];
+                for (int n = 0; n < 8; ++n) {
+                    const int lt0 = 8 * n + 2 * t;
+                    if (lt0 < hntok) {
+                        sI4[lt0 * 32 + scol] = make_int4(acc[0][n][0], acc[0][n][2], acc[1][n][0], acc[1][n][2]);
+                        if (lt0 + 1 < hntok) {
+                            sI4[(lt0 + 1) * 32 + scol] = make_int4(acc[0][n][1], acc[0][n][3], acc[1][n][1], acc[1][n][3]);
                         }
+                    }
+                }
             }
             __syncthreads();
 #pragma unroll 4
             for (int tt = 0; tt < 8; ++tt) {
                 const int lt = 8 * w + tt;
                 if (lt >= hntok) break;
-                const int4 v = *reinterpret_cast<const int4*>(sI + lt * 132 + 4 * lane);
+                const int4 v = sI4[lt * 32 + (lane ^ ((lt >> 1) & 3))];
                 const float2 tk = sTok[btok + lt];
-                epi_a8_rf_out<SCATTER>(s, btok + lt, row0, sv, sb, tk.x, tk.y, lane, v, false, y_f32, ldy,
-                                       SCATTER ? members[first + btok + lt] : 0);
+                float z[4] = {
+                    fmul(fsub(i2f(v.x), tk.x), fmul(tk.y, sc0)),
+                    fmul(fsub(i2f(v.y), tk.x), fmul(tk.y, sc1)),
+                    fmul(fsub(i2f(v.z), tk.x), fmul(tk.y, sc2)),
+                    fmul(fsub(i2f(v.w), tk.x), fmul(tk.y, sc3))
+                };
+                fwht_out(z, lane, s.bo);
+                if constexpr (SCATTER) {
+                    if (row0 < s.N) {
+                        const int dst_p = members[first + btok + lt];
+                        const uint32_t b0 = uint32_t(f2bf_bits(fneg_if(z[0], sb & 1u))) << 16;
+                        const uint32_t b1 = uint32_t(f2bf_bits(fneg_if(z[1], (sb >> 1) & 1u))) << 16;
+                        const uint32_t b2 = uint32_t(f2bf_bits(fneg_if(z[2], (sb >> 2) & 1u))) << 16;
+                        const uint32_t b3 = uint32_t(f2bf_bits(fneg_if(z[3], (sb >> 3) & 1u))) << 16;
+                        st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0), make_uint4(b0, b1, b2, b3));
+                    }
+                } else {
+                    epi_store_sb(s, btok + lt, row0, sb, z);
+                }
             }
-            if (half == 0) __syncthreads();
+            if (half == 0 && nth > tok_split) __syncthreads();
         }
     }
 }
