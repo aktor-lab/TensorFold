@@ -161,7 +161,7 @@ __device__ __forceinline__ void topk_warp_fused_v2(const float* row, int NE, int
 }  // namespace tf_route
 
 // All-K-in-flight KC=512 (zero div/mod staging) decode router logits + vectorized warp top-k + optional EP remap.
-extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode_v2(
+extern "C" __global__ void __launch_bounds__(256, 4) tf_route_fused_decode_v2(
     const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
     int M, int D, int E, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
     int* __restrict__ PICK_EP, int ep_first, int ep_stride, int ep_local, unsigned* __restrict__ ARRIVE) {
@@ -198,23 +198,11 @@ extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode_v2(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("" : "+l"(Xp) :: "memory");
 #endif
-    {
-        const int kn = D >> 3;
-        if (xr == 1) {
-            for (int v = threadIdx.x; v < kn; v += NT) {
-                const int k = v << 3;
-                qmm_frag::cp16z(xs + k, Xp + static_cast<long long>(m0) * x_ld + k, true);
-            }
-        } else if (D == 2048) {
-            for (int v = threadIdx.x; v < xr * 256; v += NT) {
-                const int i = v >> 8, k = (v & 255) << 3;
-                qmm_frag::cp16z(xs + i * LD + k, Xp + static_cast<long long>(m0 + i) * x_ld + k, true);
-            }
-        } else {
-            for (int v = threadIdx.x; v < xr * kn; v += NT) {
-                const int i = v / kn, k = (v % kn) << 3;
-                qmm_frag::cp16z(xs + i * LD + k, Xp + static_cast<long long>(m0 + i) * x_ld + k, true);
-            }
+    for (int i = 0; i < xr; ++i) {
+        const __nv_bfloat16* row_x = Xp + static_cast<long long>(m0 + i) * x_ld;
+        __nv_bfloat16* dst_x = xs + i * LD;
+        for (int k = threadIdx.x * 8; k < D; k += NT * 8) {
+            qmm_frag::cp16z(dst_x + k, row_x + k, true);
         }
     }
     qmm_frag::commit();

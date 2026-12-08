@@ -156,9 +156,9 @@ FQ_DEV void row_warp_fq10_u4v(const Seg& s, int nt, int blk, int kt0, int kt1, i
             w[4 * c] = v.x; w[4 * c + 1] = v.y; w[4 * c + 2] = v.z; w[4 * c + 3] = v.w;
         }
     };
-    uint32_t wd_init[W];
+    uint32_t wd[RING2 ? 2 : 1][W];
     if constexpr (RING2) {
-        if (kt0 < kt1) ld_w(kt0, wd_init);
+        if (kt0 < kt1) ld_w(kt0, wd[0]);
     }
     if (pdl_wait_first) fitq_pdl_wait();
     const int* tok_in_p = s.tok_in ? fitq_pdl_dep(s.tok_in) : nullptr;
@@ -238,12 +238,8 @@ FQ_DEV void row_warp_fq10_u4v(const Seg& s, int nt, int blk, int kt0, int kt1, i
     };
 
     if constexpr (RING2) {
-        uint32_t wd[2][W]; uint4 xd[2][NT4];
-        if (kt0 < kt1) {
-#pragma unroll
-            for (int i = 0; i < W; ++i) wd[0][i] = wd_init[i];
-            ld_x(kt0, xd[0]);
-        }
+        uint4 xd[2][NT4];
+        if (kt0 < kt1) ld_x(kt0, xd[0]);
 #pragma unroll 1
         for (int kt = kt0; kt < kt1; kt += 2 * kstep) {
             const int k2 = kt + kstep;
