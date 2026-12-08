@@ -40,6 +40,7 @@ pub const rows_threads: u32 = 2560 / 8;
 pub const rows_shared: u32 = 10240 * 4;
 pub const rows_threads_d2048: u32 = 2048 / 8;
 pub const rows_shared_d2048: u32 = 8192 * 4;
+pub const rows_shared_d2048_half: u32 = 4096 * 4;
 
 /// On by default: prompt rows' writeback and normalize (and the down's producer) as fn_hc_wbn_rows_* (same bits);
 pub fn rowsOn() bool {
@@ -127,6 +128,15 @@ pub fn wbnRowsDims(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, 
             a.add(eps);
             a.add(feed orelse HcFeed{});
             try go(if (d2048) g.f.wbn_rows_bf16_d2048 else g.f.wbn_rows_bf16, s, grid, threads, shared, &a);
+        },
+        6, 7 => {
+            if (!d2048) return error.RowShape;
+            ptrs(&a, &.{ h, hout, pss, branch, inj, y, wts, scale, norm });
+            a.add(eps);
+            ints(&a, &.{ topk, slots });
+            a.add(feed orelse HcFeed{});
+            const sh6: u32 = if (feed != null) rows_shared_d2048_half else 0;
+            try go(if (mode == 7) g.f.wbn_rows_moe_bf16_shf32_d2048 else g.f.wbn_rows_moe_bf16_d2048, s, grid, threads, sh6, &a);
         },
         else => return error.RowShape,
     }

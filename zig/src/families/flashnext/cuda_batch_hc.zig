@@ -44,6 +44,15 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
         pass.pending_f32 = false;
         return wbn(pass, hc_w, r0, n, s.moe_f32 + r0 * d * 4, inj, dummy, dummy, rs, 4, 1);
     }
+    if (pass.pending_y_bf16) {
+        pass.pending_y_bf16 = false;
+        const sh = pass.pending_shared_bf16;
+        const sh_f32 = pass.pending_shared_f32;
+        pass.pending_shared_bf16 = 0;
+        pass.pending_shared_f32 = false;
+        const sh_ptr: u64 = if (sh != 0) sh + r0 * d * (if (sh_f32) @as(usize, 4) else @as(usize, 2)) else 0;
+        return wbn(pass, hc_w, r0, n, sh_ptr, inj, s.y + r0 * s.slots * d * 2, s.wts + r0 * s.slots * 4, rs, if (sh_f32) @as(usize, 7) else @as(usize, 6), 1);
+    }
     try wbn(pass, hc_w, r0, n, dummy, inj, s.y + r0 * s.slots * d * 4, s.wts + r0 * s.slots * 4, rs, 2, 1);
 }
 

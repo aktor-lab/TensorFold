@@ -60,6 +60,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_out(const uint16_t
     }
 }
 
+// Sorted pair bf16 row scattered directly into its pair's bf16 row: y_bf16[members[r]] = h[r]; skipped experts untouched.
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_out_bf16(const uint16_t* H, int ldh, int D, const int* members, const int* picks,
+                                                                       int experts, uint16_t* Y, int ldy) {
+    const int p = members[blockIdx.x];
+    const int e = picks[p];
+    if (e < 0 || e >= experts) return;
+    const uint16_t* h = H + size_t(blockIdx.x) * ldh;
+    uint16_t* y = Y + size_t(p) * ldy;
+    for (int c = threadIdx.x * 4; c < D; c += blockDim.x * 4) {
+        *reinterpret_cast<uint2*>(y + c) = *reinterpret_cast<const uint2*>(h + c);
+    }
+}
+
 // Mixed-code layer plan split by per-side expert code group (up to MIX_MAX groups per side).
 constexpr int MIX_MAX = 8;
 extern "C" __global__ void __launch_bounds__(1024) tf_fitq_moe_split(MoePlan p, const uint8_t* gu_of, int ngu, const uint8_t* dn_of,

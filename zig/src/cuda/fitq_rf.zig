@@ -126,7 +126,7 @@ pub const Kernels = struct {
     pre_plain8_sk_w3_fn: Function,
     pre4_w3_fns: [3][2]Function,
     pre8_w3_fns: [2][2]Function,
-    pre8_uni_w3_fns: [3][2]Function,
+    pre8_uni_w3_fns: [3][3]Function,
     sk: ?DeviceBuffer,
     sms: u32,
     smem_optin: u32,
@@ -178,12 +178,12 @@ pub const Kernels = struct {
             if (p8 == 1 and smem_optin >= 50688) try fw.allowDynamicShared(50688);
             r.pre8_w3_fns[p8][sc] = fw;
         };
-        const p8_uni_names = [3][2][:0]const u8{
-            .{ "tf_fitq_pre8_w3_t3p5_rf", "tf_fitq_pre8_w3_t3p5_out" },
-            .{ "tf_fitq_pre8_w3_t4_rf", "tf_fitq_pre8_w3_t4_out" },
-            .{ "tf_fitq_pre8_w3_t5_rf", "tf_fitq_pre8_w3_t5_out" },
+        const p8_uni_names = [3][3][:0]const u8{
+            .{ "tf_fitq_pre8_w3_t3p5_rf", "tf_fitq_pre8_w3_t3p5_out", "tf_fitq_pre8_w3_t3p5_out_bf16" },
+            .{ "tf_fitq_pre8_w3_t4_rf", "tf_fitq_pre8_w3_t4_out", "tf_fitq_pre8_w3_t4_out_bf16" },
+            .{ "tf_fitq_pre8_w3_t5_rf", "tf_fitq_pre8_w3_t5_out", "tf_fitq_pre8_w3_t5_out_bf16" },
         };
-        for (0..3) |ui| for (0..2) |sc| {
+        for (0..3) |ui| for (0..3) |sc| {
             r.pre8_uni_w3_fns[ui][sc] = try pre_mod.function(p8_uni_names[ui][sc]);
         };
         inline for (.{ "", "_sums" }, 0..) |suffix, v| {
@@ -291,10 +291,28 @@ pub const Kernels = struct {
         members: u64,
         hdn_base: u64,
     ) !bool {
+        return r.tryLaunchPre8UniMode(s, code, segs, counts, nseg, per_u, y_f32, ldy, members, hdn_base, false);
+    }
+
+    pub fn tryLaunchPre8UniMode(
+        r: *const Kernels,
+        s: Stream,
+        code: Code,
+        segs: u64,
+        counts: u64,
+        nseg: u32,
+        per_u: u32,
+        y_out: u64,
+        ldy: u32,
+        members: u64,
+        hdn_base: u64,
+        y_bf16: bool,
+    ) !bool {
         const idx = pre8UniIndex(code) orelse return false;
         if (nseg == 0) return true;
         if (per_u == 0 or segs % 8 != 0) return error.FitqShape;
-        const scatter = y_f32 != 0;
+        const scatter = y_out != 0;
+        const sc_idx: usize = if (!scatter) 0 else if (y_bf16) 2 else 1;
         const grid = nseg * per_u;
         var a: launch.Args = .{};
         a.add(segs);
@@ -302,12 +320,12 @@ pub const Kernels = struct {
         a.add(@as(i32, @intCast(nseg)));
         a.add(@as(i32, @intCast(per_u)));
         if (scatter) {
-            a.add(y_f32);
+            a.add(y_out);
             a.add(@as(i32, @intCast(ldy)));
             a.add(members);
             a.add(hdn_base);
         }
-        try launch.launch(r.pre8_uni_w3_fns[idx][@intFromBool(scatter)], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = pre8UniShared(idx) }, s, &a);
+        try launch.launch(r.pre8_uni_w3_fns[idx][sc_idx], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = pre8UniShared(idx) }, s, &a);
         return true;
     }
 

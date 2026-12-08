@@ -161,7 +161,19 @@ TF_W3_PRE8_KERN(tf_fitq_pre8_mix_w3,    TF_W3_PRE8_SW_ALL)
         const tf_fitq::Seg* sp = segs + si; \
         const int blk = int(blockIdx.x) - si * per_u, nth = min(tf_fitq::Pre8W3::TOK, sp->ntok); \
         if (nth <= 0) return; \
-        tf_fitq::gpre8_w3_seg<tf_fitq::DEC, true, WBYTES, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); \
+        tf_fitq::gpre8_w3_seg<tf_fitq::DEC, true, WBYTES, true, false>(sp, blk, nth, y_f32, ldy, members, hdn_base); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre8_w3_##NAME##_out_bf16( \
+        const tf_fitq::Seg* segs, const int* counts, int nseg, int per_u, \
+        float* y_bf16, int ldy, const int* members, const uint16_t* hdn_base) { \
+        if (per_u <= 0 || nseg <= 0) return; \
+        const int live = counts ? min(*counts, nseg) : nseg; \
+        const int si = int(blockIdx.x) / per_u; \
+        if (si >= live) return; \
+        const tf_fitq::Seg* sp = segs + si; \
+        const int blk = int(blockIdx.x) - si * per_u, nth = min(tf_fitq::Pre8W3::TOK, sp->ntok); \
+        if (nth <= 0) return; \
+        tf_fitq::gpre8_w3_seg<tf_fitq::DEC, true, WBYTES, true, true>(sp, blk, nth, y_bf16, ldy, members, hdn_base); \
     }
 
 TF_W3_PRE8_UNI_KERN(t3p5, Fq10T3p5, tf_fitq::Pre8W3::W_T3P5)

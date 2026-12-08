@@ -24,6 +24,8 @@ pub const Fns = struct {
     wbn_rows_moe_d2048: cuda.Function,
     wbn_rows_slices_d2048: cuda.Function,
     wbn_rows_bf16_d2048: cuda.Function,
+    wbn_rows_moe_bf16_d2048: cuda.Function,
+    wbn_rows_moe_bf16_shf32_d2048: cuda.Function,
     reduce_act_fitq: cuda.Function,
     reduce_act_fitq_r256: cuda.Function,
     rot_down: cuda.Function, // the down's producer alone at feed_down's geometry
@@ -172,6 +174,8 @@ pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
             .wbn_rows_moe_d2048 = try hc.function("fn_hc_wbn_rows_moe_d2048"),
             .wbn_rows_slices_d2048 = try hc.function("fn_hc_wbn_rows_slices_d2048"),
             .wbn_rows_bf16_d2048 = try hc.function("fn_hc_wbn_rows_bf16_d2048"),
+            .wbn_rows_moe_bf16_d2048 = try hc.function("fn_hc_wbn_rows_moe_bf16_d2048"),
+            .wbn_rows_moe_bf16_shf32_d2048 = try hc.function("fn_hc_wbn_rows_moe_bf16_shf32_d2048"),
             .reduce_act_fitq = try hc.function("fn_hc_reduce_act_fitq"),
             .reduce_act_fitq_r256 = try hc.function("fn_hc_reduce_act_fitq_r256"),
             .rot_down = try hc.function("fn_hc_rot_down"),

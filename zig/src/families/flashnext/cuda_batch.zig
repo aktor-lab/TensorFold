@@ -104,6 +104,12 @@ pub fn Pass(comptime Tri: type) type {
         prepared: bool = false,
         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
         pending_f32: bool = false,
+        /// This layer's FITQ MoE prompt scatter writes BF16 routed slots into s.y and keeps shared down BF16 in kit.ys.
+        moe_y_bf16: bool = false,
+        /// The pending MoE write-back sits in BF16 routed slots of s.y + optional direct shared BF16 buffer.
+        pending_y_bf16: bool = false,
+        pending_shared_bf16: u64 = 0,
+        pending_shared_f32: bool = false,
         /// `tp_mailbox_moe_wb` already wrote the last MoE branch into s.h and updated s.pss for all rows (skip next wri
         pss_ready: bool = false,
         /// Tell `cuda_tp2.expertSum` to fuse HC writeback into `tp_mailbox_moe_wb` for this layer.
@@ -356,6 +362,10 @@ pub fn Pass(comptime Tri: type) type {
             self.pos0 = pos0;
             self.pending = null;
             self.pending_f32 = false;
+            self.moe_y_bf16 = false;
+            self.pending_y_bf16 = false;
+            self.pending_shared_bf16 = 0;
+            self.pending_shared_f32 = false;
             self.pss_ready = false;
             self.moe_fuse_wb = false;
             // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
@@ -519,9 +529,35 @@ pub fn Pass(comptime Tri: type) type {
             self.moe_fuse_wb = self.m.tp2 != null and self.ov == null and n <= 4 and
                 keep.moe_branch == 0 and self.addAt(layer) == null and self.tri.writebackOwned() and
                 (layer + 1 < self.m.layers.len or self.hooks.logits == .all or self.hooks.logits == .none);
+            const glue_feed_m = @import("cuda_glue_feed.zig");
+            const can_y_bf16: bool = blk: {
+                if (layer + 1 >= self.m.layers.len or layer + 1 == ple_layer) break :blk false;
+                if (self.m.collective != null or self.m.tp2 != null or self.hooks.keep != null) break :blk false;
+                if (self.addAt(layer) != null or keep.moe_branch != 0 or self.m.hidden != 2048) break :blk false;
+                if (self.tri.own == null or !glue_feed_m.rowsOn() or self.k.fitq == null) break :blk false;
+                const native = if (lw.native_experts) |*ne| ne else break :blk false;
+                if (native.world != 1 or native.experts.format != .fitq) break :blk false;
+                const fq = if (native.fitq) |*f| f else break :blk false;
+                if (!cuda.fitq.moe.supportsYBf16(fq.owned.layer, n, s.slots, fq.kit.fq.smem_optin)) break :blk false;
+                const sh_ok = native.shared[2].n == 2048 and (native.shared[2].fitq != null or native.shared[2].native != null);
+                if (!sh_ok) break :blk false;
+                const next_hc = self.m.layers[layer + 1].attn_hc;
+                if (!hc.fuses(self, next_hc, n, parts.HcKeep{})) break :blk false;
+                if (next_hc.down.k != glue_feed_m.feed_down_w8192.d) break :blk false;
+                break :blk n >= glue_feed_m.rows_from or (next_hc.down.native != null and n >= 64);
+            };
+            self.moe_y_bf16 = can_y_bf16;
             try self.moeBlockKeep(lw, keep);
+            self.moe_y_bf16 = false;
             self.moe_fuse_wb = false;
             try self.moeAdds(layer, keep);
+            if (!self.pss_ready and can_y_bf16) {
+                const kit = self.k.fitq.?;
+                const sh_is_fitq = lw.native_experts.?.shared[2].fitq != null;
+                self.pending_y_bf16 = true;
+                self.pending_shared_f32 = !sh_is_fitq;
+                self.pending_shared_bf16 = if (sh_is_fitq) (if (kit.ys != 0) kit.ys else kit.ybf) else s.shared_out;
+            }
             self.pending = if (self.pss_ready) null else layer;
         }
 
@@ -583,6 +619,10 @@ pub fn Pass(comptime Tri: type) type {
             const s = self.s;
             self.pending = null;
             self.pending_f32 = false;
+            self.moe_y_bf16 = false;
+            self.pending_y_bf16 = false;
+            self.pending_shared_bf16 = 0;
+            self.pending_shared_f32 = false;
             self.pss_ready = false;
             self.moe_fuse_wb = false;
             self.deferred = null;

@@ -47,7 +47,9 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     if (self.m.tp2 != null) {
         if (!masked_sum) try @import("cuda_tp2.zig").clearY(self, y_rows);
     } else if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_rows * s.slots * dims * 4, self.stream.handle), "cuMemsetD8Async");
-    const side = try shared.forkWith(self, native, n, shared_bf16 != 0);
+    const y_bf16 = self.moe_y_bf16 and native.world == 1 and owned.format == .fitq;
+    const keep_sh_bf16 = shared_bf16 != 0 or y_bf16;
+    const side = try shared.forkWith(self, native, n, keep_sh_bf16);
     switch (owned.format) {
         .nvfp4 => {
             const pt = nvfp4_tile.size(self.k, n);
@@ -59,12 +61,12 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
         .fitq => {
             const f = if (native.fitq) |*f| f else return error.UnsupportedQuantization;
-            try fitq_experts.run(self.stream, self.k.router, f, s.mixed, n, picks, plan, s.y, xin_ready);
+            try fitq_experts.runWith(self.stream, self.k.router, f, s.mixed, n, picks, plan, s.y, xin_ready, y_bf16);
         },
         else => return error.UnsupportedQuantization,
     }
     // a FITQ shared expert runs on the kit (cuda_batch_side.run), never the native lanes cuda_shared_split launches;
-    if (side != null or shared.hasFitqShared(native) or self.m.tp2 != null) try shared.joinWith(self, side, native, n, shared_bf16 != 0) else try @import("cuda_shared_split.zig").run(self, native, n);
+    if (side != null or shared.hasFitqShared(native) or self.m.tp2 != null or keep_sh_bf16) try shared.joinWith(self, side, native, n, keep_sh_bf16) else try @import("cuda_shared_split.zig").run(self, native, n);
     if (native.world != 1) {
         if (self.m.tp2) |t| return @import("cuda_tp2.zig").expertSum(self, t, n, if (masked_sum) .{
             .picks_ep = picks,

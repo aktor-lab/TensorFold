@@ -116,6 +116,11 @@ pub fn downWith(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: 
     const s = pass.s;
     const w = native.shared[2].native orelse return error.UnexpectedTensor;
     const col: usize = if (w.n == pass.s.hidden) 0 else if (pass.m.tp2 != null and 2 * w.n == pass.s.hidden) native.rank * w.n else return error.UnexpectedTensor;
+    if (keep_bf16 and col == 0 and w.n == pass.s.hidden) {
+        if (cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, w.k, pass.s.hidden))
+            return pass.k.native_lane.matmulF32Strided(st, input, w.k, n, w, s.shared_out, pass.s.hidden);
+        return pass.k.nativeMatmul(st, input, w.k, n, w, s.shared_out, s.native_part, .f32);
+    }
     const slot = s.y + (s.slots - 1) * pass.s.hidden * 4 + col * 4;
     // the input rows are w.k wide (wt.moe_w; half of it under .width)
     if (cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, w.k, s.slots * pass.s.hidden))

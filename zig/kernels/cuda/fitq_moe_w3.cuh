@@ -308,7 +308,7 @@ FQ_DEV void gpre4_w3_seg(const Seg* __restrict__ segs, int per_u, int nth, float
 }
 
 // Direct-from-sW 4x2 Balanced MoE prefill (256 threads, 8 warps, nth <= 128, 0 sA SMEM, 0 spills, 0 stack frame).
-template <class Dec, bool SCATTER, int W_MAX = Pre8W3::W_MAX_T6, bool UNI = false>
+template <class Dec, bool SCATTER, int W_MAX = Pre8W3::W_MAX_T6, bool UNI = false, bool SCATTER_BF16 = false>
 FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __restrict__ y_f32, int ldy,
                          const int* __restrict__ members, const uint16_t* __restrict__ hdn_base) {
     constexpr int TOK = 128, BROW = 64, STAGES = 3;
@@ -475,9 +475,13 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
                     if (tok >= nth) break;
                     const uint2 v = *reinterpret_cast<const uint2*>(sBF + tok * 64 + u2s);
                     const int dst_p = members[first + tok];
-                    st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0),
-                           make_uint4(uint32_t(v.x & 0xFFFFu) << 16, v.x & 0xFFFF0000u,
-                                      uint32_t(v.y & 0xFFFFu) << 16, v.y & 0xFFFF0000u));
+                    if constexpr (SCATTER_BF16) {
+                        w3_st_cs2(reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(y_f32) + size_t(dst_p) * ldy + row0), v);
+                    } else {
+                        st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0),
+                               make_uint4(uint32_t(v.x & 0xFFFFu) << 16, v.x & 0xFFFF0000u,
+                                          uint32_t(v.y & 0xFFFFu) << 16, v.y & 0xFFFF0000u));
+                    }
                 }
             }
         }
@@ -529,11 +533,20 @@ FQ_DEV void gpre8_w3_seg(const Seg* __restrict__ sp, int blk, int nth, float* __
                     if constexpr (SCATTER) {
                         if (row0 < s.N) {
                             const int dst_p = members[first + btok + lt];
-                            const uint32_t b0 = uint32_t(f2bf_bits(fneg_if(z[0], sb & 1u))) << 16;
-                            const uint32_t b1 = uint32_t(f2bf_bits(fneg_if(z[1], (sb >> 1) & 1u))) << 16;
-                            const uint32_t b2 = uint32_t(f2bf_bits(fneg_if(z[2], (sb >> 2) & 1u))) << 16;
-                            const uint32_t b3 = uint32_t(f2bf_bits(fneg_if(z[3], (sb >> 3) & 1u))) << 16;
-                            st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0), make_uint4(b0, b1, b2, b3));
+                            if constexpr (SCATTER_BF16) {
+                                const uint32_t p0 = uint32_t(f2bf_bits(fneg_if(z[0], sb & 1u))) |
+                                                    (uint32_t(f2bf_bits(fneg_if(z[1], (sb >> 1) & 1u))) << 16);
+                                const uint32_t p1 = uint32_t(f2bf_bits(fneg_if(z[2], (sb >> 2) & 1u))) |
+                                                    (uint32_t(f2bf_bits(fneg_if(z[3], (sb >> 3) & 1u))) << 16);
+                                w3_st_cs2(reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(y_f32) + size_t(dst_p) * ldy + row0),
+                                          make_uint2(p0, p1));
+                            } else {
+                                const uint32_t b0 = uint32_t(f2bf_bits(fneg_if(z[0], sb & 1u))) << 16;
+                                const uint32_t b1 = uint32_t(f2bf_bits(fneg_if(z[1], (sb >> 1) & 1u))) << 16;
+                                const uint32_t b2 = uint32_t(f2bf_bits(fneg_if(z[2], (sb >> 2) & 1u))) << 16;
+                                const uint32_t b3 = uint32_t(f2bf_bits(fneg_if(z[3], (sb >> 3) & 1u))) << 16;
+                                st_cs4(reinterpret_cast<uint4*>(y_f32 + size_t(dst_p) * ldy + row0), make_uint4(b0, b1, b2, b3));
+                            }
                         }
                     } else {
                         epi_store_sb(s, btok + lt, row0, sb, z);

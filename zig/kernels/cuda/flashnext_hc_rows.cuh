@@ -39,7 +39,7 @@ __device__ __forceinline__ float hcr_subwarp_sum(const float (&q)[8]) {
     return __fadd_rn(__fadd_rn(c0, c2), __fadd_rn(c1, c3));  // offsets 4, 2, 1
 }
 
-template <int MODE, bool FEED, int D = HCR_D, int BS = HCR_BS>
+template <int MODE, bool FEED, int D = HCR_D, int BS = HCR_BS, bool HALF_SMEM = false>
 __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
                                             const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
                                             const float* __restrict__ Y, const float* __restrict__ WTS,
@@ -84,6 +84,39 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
         for (int j = 0; j < 8; ++j) br[j] = rbf(acc[j]);
     } else if constexpr (MODE == 5) {
         hcr_load8(reinterpret_cast<const __nv_bfloat16*>(BR) + static_cast<long long>(r) * D + d0, br);
+    } else if constexpr (MODE == 6 || MODE == 7) {
+        const __nv_bfloat16* y_bf = reinterpret_cast<const __nv_bfloat16*>(Y);
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const long long r_slot0 = static_cast<long long>(r) * SLOTS;
+        for (int k = 0; k < TOPK; ++k) {
+            const long long at = r_slot0 + k;
+            const float w = WTS[at];
+            float y[8];
+            hcr_load8(y_bf + at * D + d0, y);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = __fmaf_rn(y[j], w, acc[j]);
+        }
+        {
+            const long long at = r_slot0 + TOPK;
+            const float w = WTS[at];
+            if constexpr (MODE == 7) {
+                const float* sh_f = BR + static_cast<long long>(r) * D + d0;
+                const float4 y0 = *reinterpret_cast<const float4*>(sh_f);
+                const float4 y1 = *reinterpret_cast<const float4*>(sh_f + 4);
+                const float y[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = __fmaf_rn(y[j], w, acc[j]);
+            } else {
+                const __nv_bfloat16* sh_bf = reinterpret_cast<const __nv_bfloat16*>(BR);
+                float y[8];
+                const __nv_bfloat16* sp = sh_bf ? (sh_bf + static_cast<long long>(r) * D + d0) : (y_bf + at * D + d0);
+                hcr_load8(sp, y);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = __fmaf_rn(y[j], w, acc[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) br[j] = rbf(acc[j]);
     }
     float hv[S][8];
 #pragma unroll
@@ -124,6 +157,51 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
     if constexpr (!FEED) return;
     else {
     // the down's producer over the normed row: signs, stages 1-4 in-thread, 8-128 across the warp
+    float v[ITEMS][SLICES];
+    float m = 0.f;
+    if constexpr (HALF_SMEM) {
+        static_assert(D == HCR_D2048 && S == 4 && BS == HCR_BS4096 && ITEMS == 2 && SLICES == 16, "HALF_SMEM geometry");
+#pragma unroll
+        for (int it = 0; it < ITEMS; ++it) {
+#pragma unroll
+            for (int ds = 0; ds < 2; ++ds) {
+                const int s = 2 * it + ds;
+                float* x = hv[s];
+                const int p0 = s * D + d0;
+                if (f.isign) {
+                    const uint32_t bits = f.isign[p0 >> 5] >> (p0 & 31);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) x[j] = fneg_if(x[j], (bits >> j) & 1u);
+                }
+#pragma unroll
+                for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        if (!(j & h)) { const float a = x[j], b = x[j + h]; x[j] = fadd(a, b); x[j + h] = fsub(a, b); }
+#pragma unroll
+                for (int dl = 1; dl < 32; dl <<= 1) {
+                    const uint32_t up = (lane & dl) ? 1u : 0u;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) { const float y = __shfl_xor_sync(0xffffffffu, x[j], dl); x[j] = fadd(y, fneg_if(x[j], up)); }
+                }
+                const int sp0 = ds * D + d0;
+#pragma unroll
+                for (int j = 0; j < 8; j += 4) *reinterpret_cast<float4*>(xs + sp0 + j) = make_float4(x[j], x[j + 1], x[j + 2], x[j + 3]);
+            }
+            __syncthreads();
+            float* xv = v[it];
+#pragma unroll
+            for (int k = 0; k < SLICES; ++k) xv[k] = xs[t + 256 * k];
+#pragma unroll
+            for (int h = 1; h < SLICES; h <<= 1)
+#pragma unroll
+                for (int k = 0; k < SLICES; ++k)
+                    if (!(k & h)) { const float a = xv[k], b = xv[k + h]; xv[k] = fadd(a, b); xv[k + h] = fsub(a, b); }
+#pragma unroll
+            for (int k = 0; k < SLICES; ++k) { const float a = fabsf(xv[k]); m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000)); }
+            if (it == 0) __syncthreads();
+        }
+    } else {
 #pragma unroll
     for (int s = 0; s < S; ++s) {
         float* x = hv[s];
@@ -149,8 +227,6 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
     }
     __syncthreads();
     // stages 256 .. BS/2: item (block b, offset i) holds values BS*b + 256*k + i, k < SLICES
-    float v[ITEMS][SLICES];
-    float m = 0.f;
 #pragma unroll
     for (int it = 0; it < ITEMS; ++it) {
         const int item = t + it * NT, base = (item >> 8) * BS + (item & 255);
@@ -164,6 +240,7 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
                 if (!(k & h)) { const float a = x[k], b = x[k + h]; x[k] = fadd(a, b); x[k + h] = fsub(a, b); }
 #pragma unroll
         for (int k = 0; k < SLICES; ++k) { const float a = fabsf(x[k]); m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000)); }
+    }
     }
     m = warp_max(m);
     if (lane == 0) r_mx[warp] = m;
@@ -242,4 +319,16 @@ extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_bf16_d20
     const __nv_bfloat16* INJ, const float* SCALE, __nv_bfloat16* NORM, float eps, HcFeed f) {
     if (f.xq) hc_wbn_rows<5, true, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
     else hc_wbn_rows<5, false, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_moe_bf16_d2048(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* SHARED,
+    const __nv_bfloat16* INJ, const __nv_bfloat16* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS, HcFeed f) {
+    if (f.xq) hc_wbn_rows<6, true, HCR_D2048, HCR_BS4096, true>(H, HOUT, PSS, reinterpret_cast<const float*>(SHARED), INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
+    else hc_wbn_rows<6, false, HCR_D2048, HCR_BS4096, false>(H, HOUT, PSS, reinterpret_cast<const float*>(SHARED), INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_moe_bf16_shf32_d2048(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* SHARED,
+    const __nv_bfloat16* INJ, const __nv_bfloat16* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS, HcFeed f) {
+    if (f.xq) hc_wbn_rows<7, true, HCR_D2048, HCR_BS4096, true>(H, HOUT, PSS, SHARED, INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
+    else hc_wbn_rows<7, false, HCR_D2048, HCR_BS4096, false>(H, HOUT, PSS, SHARED, INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
 }

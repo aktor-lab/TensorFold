@@ -137,11 +137,16 @@ pub fn native(gpa: std.mem.Allocator, d: *const cuda.Driver, u: *fm.Uploads, kit
 
 /// moeBlockKeep's FITQ layer: `n` rows of x routed at smem-capped tileFor (16 decode, 64/128/256 prompt).
 pub fn run(s: cuda.Stream, router: cuda.grouped.Router, l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64, xin_ready: bool) !void {
+    return runWith(s, router, l, x, n, picks, plan, y, xin_ready, false);
+}
+
+pub fn runWith(s: cuda.Stream, router: cuda.grouped.Router, l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64, xin_ready: bool, y_bf16: bool) !void {
     const lay = l.owned.layer;
     const t = moe.capTileForSmem(moe.tileFor(lay, n, l.kit.slots), l.kit.fq.smem_optin);
     if (!moe.plansItself(lay, n, l.kit.slots)) try router.route(s, picks, n * l.kit.slots, lay.experts + 1, t, plan);
     var c = call(l, x, n, picks, plan, y);
     c.xin_ready = xin_ready;
+    c.y_bf16 = y_bf16;
     try l.kit.experts.run(l.kit.fq, s, lay, try work(l), c);
 }
 

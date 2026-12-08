@@ -167,6 +167,12 @@ pub fn tileFor(l: Layer, rows: usize, slots: usize) usize {
     return if (pairs >= @as(usize, l.prompt_pairs) * l.experts) (if (w3_q) quarter_tile else prompt_tile) else tile;
 }
 
+/// True when `run()` takes the prompt scatter path that honors `Call.y_bf16` (uniform layer, non-decode/verify tile).
+pub fn supportsYBf16(l: Layer, rows: usize, slots: usize, smem_optin: u32) bool {
+    if (l.mix != null or rows == 0) return false;
+    return capTileForSmem(tileFor(l, rows, slots), smem_optin) != tile;
+}
+
 /// Owned device tables for a routed FITQ layer.
 pub const Owned = @import("fitq_moe_work.zig").Owned;
 
@@ -185,7 +191,7 @@ pub const ActRot = struct {
 };
 
 /// One routed-expert layer invocation.
-pub const Call = struct { x: u64, ldx: u32, rows: u32, topk: u32, picks: u64, plan: grouped.Plan, y: u64, ldy: u32, tile: u32 = 0, act: ?Act = null, act_rot: ?ActRot = null, verify: ?bool = null, xin_ready: bool = false, softcap: ?[2]f32 = null };
+pub const Call = struct { x: u64, ldx: u32, rows: u32, topk: u32, picks: u64, plan: grouped.Plan, y: u64, ldy: u32, tile: u32 = 0, act: ?Act = null, act_rot: ?ActRot = null, verify: ?bool = null, xin_ready: bool = false, softcap: ?[2]f32 = null, y_bf16: bool = false };
 
 pub fn verifyCall(l: Layer, rows: u32, nseg: u32) bool {
     return verifyFits(l, rows, nseg) and rows <= l.verify_upto and rules.verifyCode(l.gu.code, rows, l.dims, l.width) and rules.verifyCode(l.dn.code, rows, l.dims, l.width);
@@ -205,6 +211,7 @@ pub const Experts = struct {
     table_fn: Function,
     act_fn: Function,
     out_fn: Function,
+    out_bf16_fn: Function,
     split_fn: Function,
     mix10_fns: [2]Function,
     mix10_occ: [2]u32,
@@ -257,6 +264,7 @@ pub const Experts = struct {
             .table_fn = try mod.function("tf_fitq_moe_table"),
             .act_fn = try mod.function("tf_fitq_moe_act"),
             .out_fn = try mod.function("tf_fitq_moe_out"),
+            .out_bf16_fn = try mod.function("tf_fitq_moe_out_bf16"),
             .split_fn = try mod.function("tf_fitq_moe_split"),
             .mix10_fns = .{ try mix_mod.function("tf_fitq_moe_gum10"), try mix_mod.function("tf_fitq_moe_dnm10") },
             .mix10_occ = undefined,
@@ -457,6 +465,21 @@ pub const Experts = struct {
         try launch.launch(e.out_fn, .{ .grid = .{ .x = rows, .y = 1, .z = 1 }, .block = .{ .x = row_threads } }, s, &a);
     }
 
+    pub fn scatterBf16(e: *const Experts, s: Stream, h: u64, ldh: u32, d: u32, members: u64, picks: u64, experts: u32, y: u64, ldy: u32, rows: u32) !void {
+        if (rows == 0) return;
+        if (d % 4 != 0 or h % 8 != 0 or ldh % 4 != 0 or ldh < d or y % 8 != 0 or ldy % 4 != 0 or ldy < d or members % 4 != 0 or picks % 4 != 0) return error.FitqShape;
+        var a: launch.Args = .{};
+        a.add(h);
+        a.add(@as(i32, @intCast(ldh)));
+        a.add(@as(i32, @intCast(d)));
+        a.add(members);
+        a.add(picks);
+        a.add(@as(i32, @intCast(experts)));
+        a.add(y);
+        a.add(@as(i32, @intCast(ldy)));
+        try launch.launch(e.out_bf16_fn, .{ .grid = .{ .x = rows, .y = 1, .z = 1 }, .block = .{ .x = row_threads } }, s, &a);
+    }
+
     /// Execute one routed FITQ MoE layer (uniform or mixed code per side).
     pub fn run(e: *const Experts, k: *const Kernels, s: Stream, l: Layer, w: *const Work, c: Call) !void {
         if (c.rows == 0) return;
@@ -469,6 +492,7 @@ pub const Experts = struct {
         if (w.nseg != 0 and nseg > w.nseg) return error.FitqShape;
         const small = t == tile and decodeCall(l, c.rows, w.slots);
         const ver = t == tile and verifyFits(l, c.rows, nseg) and (c.verify orelse verifyCall(l, c.rows, nseg));
+        if (c.y_bf16 and (small or ver)) return error.FitqShape;
         const pipe_gu = ver and rules.verifyPipe(l.gu.code, c.rows, l.dims);
         const pipe_dn = ver and rules.verifyPipe(l.dn.code, c.rows, l.dims);
         const xin = inRows(l, w);
@@ -509,9 +533,15 @@ pub const Experts = struct {
         if (ver) return e.verify(k, s, l.dn.code, pipe_dn, p, dn, true, c.y, c.ldy);
         const use_uni_w3 = t == prompt_tile and rules.preOptOn() and k.promptCompactFits();
         const fuse_out = use_uni_w3 and c.y % 16 == 0 and c.ldy % 4 == 0 and c.ldy >= l.dims;
-        const dn_done = use_uni_w3 and try k.p5k.rfk.tryLaunchPre8Uni(s, l.dn.code, w.at(.segs_dn), c.plan.counts, nseg, @divExact(@as(u32, @intCast(dn.n128)), 128), if (fuse_out) c.y else 0, c.ldy, c.plan.members, w.at(.hdn));
+        const dn_done = use_uni_w3 and try k.p5k.rfk.tryLaunchPre8UniMode(s, l.dn.code, w.at(.segs_dn), c.plan.counts, nseg, @divExact(@as(u32, @intCast(dn.n128)), 128), if (fuse_out) c.y else 0, c.ldy, c.plan.members, w.at(.hdn), c.y_bf16);
         if (!dn_done) try l.dn.exec(k, s, w.at(.segs_dn), nseg, t);
-        if (!(dn_done and fuse_out)) try e.scatter(s, w.at(.hdn), l.dims, l.dims, c.plan.members, c.picks, l.experts, c.y, c.ldy, routed);
+        if (!(dn_done and fuse_out)) {
+            if (c.y_bf16) {
+                try e.scatterBf16(s, w.at(.hdn), l.dims, l.dims, c.plan.members, c.picks, l.experts, c.y, c.ldy, routed);
+            } else {
+                try e.scatter(s, w.at(.hdn), l.dims, l.dims, c.plan.members, c.picks, l.experts, c.y, c.ldy, routed);
+            }
+        }
     }
 
     pub fn runAct(e: *const Experts, k: *const Kernels, s: Stream, l: Layer, w: *const Work, c: Call, xdn: host.Rows) !void {
