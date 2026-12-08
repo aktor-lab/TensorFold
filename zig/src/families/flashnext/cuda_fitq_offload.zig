@@ -690,8 +690,18 @@ pub const Layer = struct {
             return execDirect(s, router, l, x, n, picks, plan, y, xin_ready, y_bf16);
         }
 
-        // 3. Fast path: all needed experts fit simultaneously in cache_slots + scratch_slots.
-        if (num_needed <= o.state.cache_slots + o.state.scratch_slots) {
+        // 3. Fast path: all misses in this call fit in (evictable unpinned cache slots + scratch_slots).
+        var misses_in_call: usize = 0;
+        for (needed) |e| {
+            if (o.state.slot_of[e] < 0) misses_in_call += 1;
+        }
+        var evictable_in_call: usize = 0;
+        var slot_i: usize = o.state.pinned_slots;
+        while (slot_i < o.state.cache_slots) : (slot_i += 1) {
+            const occ = o.state.expert_in_slot[slot_i];
+            if (occ < 0 or !seen[@intCast(occ)]) evictable_in_call += 1;
+        }
+        if (misses_in_call <= evictable_in_call + o.state.scratch_slots) {
             var dma_buf: [max_experts]CacheState.Placement = undefined;
             const dmas = o.state.planBatch(needed, &dma_buf);
             if (dmas.len > 0) {
@@ -739,10 +749,11 @@ pub const Layer = struct {
         var wave_idx: usize = 0;
         if (has_resident) {
             maskPicks(picks_host, wave_picks.host, &resident_mask, count_i);
-            try p.d.check(p.d.api.cuMemcpyHtoDAsync_v2(wave_picks.dev, wave_picks.host.ptr, pairs * @sizeOf(i32), s.handle), "cuMemcpyDtoH(wave0)");
+            try p.d.check(p.d.api.cuMemcpyHtoDAsync_v2(wave_picks.dev, wave_picks.host.ptr, pairs * @sizeOf(i32), s.handle), "cuMemcpyHtoDAsync(wave0)");
             try execDirect(s, router, l, x, n, wave_picks.dev, plan, y, xin_ready, y_bf16);
             try o.compute_done.record(s);
             o.has_compute_done = true;
+            if (num_miss > 0) try s.synchronize();
             wave_idx += 1;
         }
 
