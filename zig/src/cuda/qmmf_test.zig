@@ -97,6 +97,13 @@ test "large BF16 tiles preserve pinned slices and leave decode and other formats
     narrow_up.n = 5120;
     narrow_up.npad = 5120;
     try std.testing.expect(!promptEligible(512, narrow_up));
+    const q4_up: Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 8192, .k = 256, .npad = 8192 };
+    try std.testing.expect(promptEligible(512, q4_up));
+    try std.testing.expect(!promptEligible(511, q4_up));
+    var narrow_q4 = q4_up;
+    narrow_q4.n = 4096;
+    narrow_q4.npad = 4096;
+    try std.testing.expect(!promptEligible(512, narrow_q4));
     const out = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 2560, .k = 3072, .npad = 2560 }, 4);
     const p = planFor(4218, out, true);
     try std.testing.expect(promptEligible(4218, out) and p.fused and p.sk == 4 and !p.reduce and !p.cluster);

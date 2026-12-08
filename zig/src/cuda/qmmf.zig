@@ -203,7 +203,7 @@ pub fn promptSymbol(comptime out: Out, comptime fused: bool) [:0]const u8 {
 /// Only large BF16 grids use the prompt tile; the packed allocation contains complete 128-column tiles.
 pub fn promptEligible(m: usize, w: Weight) bool {
     return m >= prompt_rows and w.mode == .bf16 and w.n >= 128 and
-        (w.k >= 512 or (w.n == 10240 and w.k == 320)) and w.npad % 128 == 0;
+        (w.k >= 512 or (w.n == 10240 and w.k == 320) or (w.n == 8192 and w.k == 256)) and w.npad % 128 == 0;
 }
 
 const narrow8_bm64_shared: u32 = 3 * 9216;

@@ -1,4 +1,4 @@
-//! The fused BF16 read-out's tiles under the contract: each bit-equal to the launches it replaces, with two controls.
+//! The fused BF16 read-out's tiles under the contract: each bit-equal to the launches it replaces, with controls.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
@@ -11,27 +11,28 @@ const g = core.contract.gates;
 const tiles = flash.tiles;
 const tk = flash.tile_kernels;
 
-const dims = 2560;
 const streams = 4;
-const wide = dims * streams;
-const low = 320;
-const n_down = low + streams;
-const nc = dims / 256;
 const eps: f32 = 1e-6;
 const most = 3072;
 
 pub const Kind = enum { down, up };
 pub const Fault = enum { none, rz, raw };
-pub const Entry = struct { name: []const u8, kind: Kind, di: usize = 1, fault: Fault = .none };
+pub const Entry = struct { name: []const u8, kind: Kind, di: usize = 1, dims: usize = 2560, low: usize = 320, fault: Fault = .none };
 
 pub const entries = [_]Entry{
     .{ .name = "cuda flashnext fn_hcn_down2 (normalize and fp32 down, 32-row tiles)", .kind = .down, .di = 0 },
     .{ .name = "cuda flashnext fn_hcn_down3 (normalize and fp32 down, 48-row tiles)", .kind = .down, .di = 1 },
     .{ .name = "cuda flashnext fn_hcn_down4 (normalize and fp32 down, 64-row tiles)", .kind = .down, .di = 2 },
     .{ .name = "cuda flashnext fn_hcn_up3 (bf16 up, gates and the four-stream mix)", .kind = .up },
+    .{ .name = "cuda flashnext fn_hcn_up3_k256 (bf16 up, gates and the four-stream mix, k=256)", .kind = .up, .dims = 2048, .low = 256 },
     .{ .name = "control: fn_hcn_down3 rounding its normed rows toward zero", .kind = .down, .fault = .rz },
     .{ .name = "control: fn_hcn_up3 gating its up rows before their bf16 rounding", .kind = .up, .fault = .raw },
+    .{ .name = "control: fn_hcn_up3_k256 gating its up rows before their bf16 rounding", .kind = .up, .dims = 2048, .low = 256, .fault = .raw },
 };
+
+const served_2560 = [_]c.Shape{ .{ .rows = 768, .n = 2560, .k = 1 }, .{ .rows = 769, .n = 2560, .k = 1 }, .{ .rows = 1000, .n = 2560, .k = 1 }, .{ .rows = 1536, .n = 2560, .k = 1 }, .{ .rows = 2053, .n = 2560, .k = 1 }, .{ .rows = 3072, .n = 2560, .k = 1 } };
+const served_2048 = [_]c.Shape{ .{ .rows = 768, .n = 2048, .k = 1 }, .{ .rows = 769, .n = 2048, .k = 1 }, .{ .rows = 1000, .n = 2048, .k = 1 }, .{ .rows = 1536, .n = 2048, .k = 1 }, .{ .rows = 2053, .n = 2048, .k = 1 }, .{ .rows = 3072, .n = 2048, .k = 1 } };
+const served_down = served_2560 ++ served_2048;
 
 fn noSums(_: c.Shape) usize {
     return 0;
@@ -45,7 +46,7 @@ pub fn spec(e: Entry) c.Spec {
         .out = .raw,
         .nan = .{ .stated = "every output byte equal to the launches it replaces, planted non-finite rows included" },
         .replaces = if (e.kind == .down) "fn_hc_normalize, then the qmmf lane's fp32 down" else "the qmmf lane's bf16 up, then fn_hc_dense_mix over fn_hc_normalize's rows",
-        .served = &.{ .{ .rows = 768, .n = dims, .k = 1 }, .{ .rows = 769, .n = dims, .k = 1 }, .{ .rows = 1000, .n = dims, .k = 1 }, .{ .rows = 1536, .n = dims, .k = 1 }, .{ .rows = 2053, .n = dims, .k = 1 }, .{ .rows = 3072, .n = dims, .k = 1 } },
+        .served = if (e.kind == .down) &served_down else if (e.dims == 2048) &served_2048 else &served_2560,
     };
 }
 
@@ -87,8 +88,15 @@ pub const Hcn = struct {
         self.rig.reset();
         self.nout = 0;
         self.shape = shape;
+        const dims = if (self.entry.kind == .down) shape.n else self.entry.dims;
+        const wide = dims * streams;
+        const low: usize = if (dims == 2048) 256 else 320;
+        const n_down = low + streams;
+        const nc = dims / 256;
         const m = shape.rows;
-        if (m == 0 or m > most or shape.n != dims) return false;
+        if (m == 0 or m > most) return false;
+        if (self.entry.kind == .down and dims != 2560 and dims != 2048) return false;
+        if (self.entry.kind == .up and shape.n != self.entry.dims) return false;
         const a = self.rig.gpu.gpa;
         var prng = std.Random.DefaultPrng.init(seed ^ 0x68636e);
         const r = prng.random();
@@ -124,7 +132,7 @@ pub const Hcn = struct {
         self.w = cuda.modelopt.bf16Weight(try self.rig.input(std.mem.sliceAsBytes(packed_w)), rows, k);
         self.norm = try self.rig.scratch(m * wide * 2);
         if (self.entry.kind == .down) {
-            try self.out(m * n_down * 4); // the down's fp32 rows
+            try self.out(m * n_down * 4);
             self.part = try self.rig.scratch(8 * m * n_down * 4);
         } else {
             const act = try a.alloc(u16, m * low);
@@ -132,8 +140,8 @@ pub const Hcn = struct {
             for (act) |*x| x.* = c.toBf16(r.float(f32) * 2 - 1);
             self.act = try self.rig.input(std.mem.sliceAsBytes(act));
             self.up = try self.rig.scratch(m * wide * 2);
-            try self.out(m * dims * 2); // the mixed rows
-            try self.out(m * (dims / 32) * 4); // their 32-column sums
+            try self.out(m * dims * 2);
+            try self.out(m * (dims / 32) * 4);
         }
         var total: usize = 0;
         for (self.lens[0..self.nout]) |l| total += l;
@@ -154,10 +162,14 @@ pub const Hcn = struct {
             const f = self.ctl orelse self.t.hcn_down[self.entry.di];
             return tiles.fusedDown(f, tk.hcn_down_mt[self.entry.di], s, self.h, self.pss, self.scale, self.w, o[0], m, eps);
         }
-        try tiles.fusedUpMix(self.ctl orelse self.t.hcn_up, s, self.act, self.w, self.h, self.pss, self.scale, o[0], o[1], m, eps);
+        const up_fn = if (self.entry.low == 256) self.t.hcn_up_k256 else self.t.hcn_up;
+        try tiles.fusedUpMix(self.ctl orelse up_fn, s, self.act, self.w, self.h, self.pss, self.scale, o[0], o[1], m, eps);
     }
 
     fn theirs(self: *Hcn, o: []const u64) !void {
+        const dims = self.shape.n;
+        const wide = dims * streams;
+        const low: usize = if (dims == 2048) 256 else 320;
         const m = self.shape.rows;
         const s = self.rig.s;
         try self.glue.hcNormalize(s, self.h, self.pss, self.scale, self.norm, eps, m, dims, streams);
@@ -241,11 +253,13 @@ pub const Set = struct {
         var ctl = try cuda.Module.load(gpu.d, &controls.bytes);
         errdefer ctl.unload();
         set.* = .{ .gpa = gpu.gpa, .glue = glue, .lane = lane, .t = t, .ctl = ctl };
-        try set.lane.loadPrompt(gpu.d); // the engine's lane: qmmf's BF16 prompt tiles (TF_FLASHNEXT_PROMPT_BF16)
+        try set.lane.loadPrompt(gpu.d);
         const rz = try set.ctl.function("tf_ctl_hcn_down3_rz");
         try rz.allowDynamicShared(tk.hcnDownSmem(3));
         const raw = try set.ctl.function("tf_ctl_hcn_up3_raw");
         try raw.allowDynamicShared(tk.hcnUpSmem(tk.hcn_up_mt));
+        const raw_k256 = try set.ctl.function("tf_ctl_hcn_up3_k256_raw");
+        try raw_k256.allowDynamicShared(tk.hcnUpSmem(tk.hcn_up_mt));
         for (&set.items, entries) |*x, e| x.* = .{
             .rig = .{ .gpu = gpu, .s = s },
             .entry = e,
@@ -255,7 +269,7 @@ pub const Set = struct {
             .ctl = switch (e.fault) {
                 .none => null,
                 .rz => rz,
-                .raw => raw,
+                .raw => if (e.low == 256) raw_k256 else raw,
             },
         };
         for (&set.items) |*x| try list.append(a, x.kernel());

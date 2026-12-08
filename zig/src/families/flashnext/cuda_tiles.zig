@@ -98,9 +98,10 @@ pub const fused_rows: usize = 768;
 pub fn nativeFused(hc_w: HcW) bool {
     const down = hc_w.down.native orelse return false;
     const up = hc_w.up.native orelse return false;
+    const dims_w = down.k / streams;
     return down.mode == .bf16 and up.mode == .bf16 and down.scale == 1.0 and up.scale == 1.0 and streams == 4 and
-        dims % 64 == 0 and down.k == wide and down.n == hc_w.n_down and down.n <= 336 and down.n % 2 == 0 and
-        up.k == low and low == 320 and up.n == wide;
+        dims_w > 0 and down.k == dims_w * streams and dims_w % 256 == 0 and down.n == hc_w.n_down and down.n <= 336 and down.n % 2 == 0 and
+        (up.k == 320 or up.k == 256) and up.n == down.k;
 }
 
 /// The down tile (16 * mt rows a CTA, two CTAs a row tile) whose CTAs take the fewest waves over `sms` times mt.
@@ -119,9 +120,10 @@ pub fn pickDown(n: usize, sms: usize) usize {
 
 /// The fused down over rows [0, n) on `f`, a tile of 16 * mt rows: the streams normed on chip, times the BF16 down.
 pub fn fusedDown(f: cuda.Function, mt: usize, stream: cuda.Stream, h: u64, pss: u64, scale: u64, down: cuda.qmmf.Weight, part: u64, n: usize, e: f32) !void {
+    const dims_w = down.k / streams;
     var a: cuda.Args = .{};
     for ([_]u64{ h, pss, scale, down.codes, part }) |v| a.add(v);
-    for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims, dims / 256, streams }) |v| a.add(cint(v));
+    for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims_w, dims_w / 256, streams }) |v| a.add(cint(v));
     a.add(e);
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(mt) }, stream, &a);
 }
@@ -129,11 +131,12 @@ pub fn fusedDown(f: cuda.Function, mt: usize, stream: cuda.Stream, h: u64, pss: 
 /// The fused up+mix over rows [0, n) on `f`: act times the BF16 up, gated onto the streams normed on chip, mixed.
 pub fn fusedUpMix(f: cuda.Function, stream: cuda.Stream, act: u64, up: cuda.qmmf.Weight, h: u64, pss: u64, scale: u64, mixed: u64, xsm: u64, n: usize, e: f32) !void {
     const mt = tk.hcn_up_mt;
+    const dims_w = up.n / streams;
     var b: cuda.Args = .{};
     for ([_]u64{ act, up.codes, h, pss, scale, mixed, xsm }) |v| b.add(v);
-    for ([_]usize{ n, dims, dims / 256 }) |v| b.add(cint(v));
+    for ([_]usize{ n, dims_w, dims_w / 256 }) |v| b.add(cint(v));
     b.add(e);
-    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(mt) }, stream, &b);
+    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * (dims_w / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(mt) }, stream, &b);
 }
 
 /// Rows [r0, r0 + n) of the BF16 read-out in three launches with the five launches' bytes; no normed rows in memory.
@@ -141,15 +144,20 @@ pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Sc
     const down = hc_w.down.native orelse return error.UnexpectedTensor;
     const up = hc_w.up.native orelse return error.UnexpectedTensor;
     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
-    const h = s.h + r0 * wide * 2;
-    const pss = s.pss + r0 * pss_n * 4;
-    const act = s.act + r0 * low * 2;
-    const xs_act = s.xs_act + r0 * (low / 32) * 4;
+    const wide_w = down.k;
+    const dims_w = wide_w / streams;
+    const low_w = up.k;
+    const pss_w = (dims_w / 256) * streams;
+    const h = s.h + r0 * wide_w * 2;
+    const pss = s.pss + r0 * pss_w * 4;
+    const act = s.act + r0 * low_w * 2;
+    const xs_act = s.xs_act + r0 * (low_w / 32) * 4;
     const inj = if (hc_w.has_inj == 1) s.inj + r0 * streams * 2 else act;
     const di = pickDown(n, k.tiles.sms);
     try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
-    try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
-    try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
+    try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low_w, hc_w.n_down, hc_w.has_inj);
+    const up_fn = if (low_w == 256) k.tiles.hcn_up_k256 else k.tiles.hcn_up;
+    try fusedUpMix(up_fn, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims_w * 2, s.xsm + r0 * (dims_w / 32) * 4, n, eps);
 }
 
 test "fused read-out: the down tile is the one whose waves over 48 SMs cost least" {
@@ -164,4 +172,23 @@ test "fused read-out: the down tile is the one whose waves over 48 SMs cost leas
 pub fn experts(stream: cuda.Stream, f: cuda.Function, wn: usize, x: u64, x_stride: usize, slot_n: usize, w: u64, kg: usize, nb: usize, plan: cuda.grouped.Plan, out: u64, n: usize, items: usize) !void {
     var a = cuda.experts.Affine4Experts.argsOf(x, x_stride, slot_n, w, kg, nb, plan, out, n);
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(items * cdiv(nb, wn)) }, .block = .{ .x = 256 }, .shared = tk.fexp_smem }, stream, &a);
+}
+
+test "fused read-out: nativeFused admits Qwen4 (8192, 256) and Flash Next (10240, 320)" {
+    const zero: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 };
+    const mk = struct {
+        fn of(w_cols: usize, l_cols: usize) HcW {
+            return .{
+                .scale = zero,
+                .down = .{ .w = zero, .s = zero, .b = zero, .n = l_cols + 4, .k = w_cols, .native = cuda.modelopt.bf16Weight(0, l_cols + 4, w_cols) },
+                .up = .{ .w = zero, .s = zero, .b = zero, .n = w_cols, .k = l_cols, .native = cuda.modelopt.bf16Weight(0, w_cols, l_cols) },
+                .n_down = l_cols + 4,
+                .has_inj = 1,
+            };
+        }
+    }.of;
+    try std.testing.expect(nativeFused(mk(10240, 320)));
+    try std.testing.expect(nativeFused(mk(8192, 256)));
+    try std.testing.expect(!nativeFused(mk(8192, 192)));
+    try std.testing.expect(!nativeFused(mk(0, 256)));
 }

@@ -19,3 +19,10 @@ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16
                                                              float* __restrict__ XSM, int M, int D, int NC, float eps) {
     hcn::upmix_body<3, 5>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
 }
+
+extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3_k256(
+    const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,
+    const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+    float* __restrict__ XSM, int M, int D, int NC, float eps) {
+    hcn::upmix_body<3, 4>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
+}
