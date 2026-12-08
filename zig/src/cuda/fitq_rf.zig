@@ -331,7 +331,7 @@ pub const Kernels = struct {
         var a: launch.Args = .{};
         a.add(tab);
         a.add(@as(i32, @intCast(segs.len)));
-        try launch.launch(r.plain8_u1_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 192 }, .pdl = r.pdl }, s, &a);
+        try launch.launch(r.plain8_u1_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 192 } }, s, &a);
     }
 };
 
