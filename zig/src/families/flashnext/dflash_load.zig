@@ -239,6 +239,30 @@ fn gib(n: u64) f64 {
     return @as(f64, @floatFromInt(n)) / (1 << 30);
 }
 
+fn envBool(name: [*:0]const u8, default: bool) bool {
+    const raw = std.c.getenv(name) orelse return default;
+    const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (txt.len == 0) return default;
+    if (std.mem.eql(u8, txt, "1") or std.ascii.eqlIgnoreCase(txt, "true") or std.ascii.eqlIgnoreCase(txt, "yes")) return true;
+    if (std.mem.eql(u8, txt, "0") or std.ascii.eqlIgnoreCase(txt, "false") or std.ascii.eqlIgnoreCase(txt, "no")) return false;
+    return default;
+}
+
+fn envUsize(name: [*:0]const u8, default: usize) usize {
+    const raw = std.c.getenv(name) orelse return default;
+    const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (txt.len == 0) return default;
+    return std.fmt.parseInt(usize, txt, 10) catch default;
+}
+
+fn envF64(name: [*:0]const u8, default: f64) f64 {
+    const raw = std.c.getenv(name) orelse return default;
+    const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (txt.len == 0) return default;
+    const v = std.fmt.parseFloat(f64, txt) catch return default;
+    return if (std.math.isFinite(v) and v >= 0.0) v else default;
+}
+
 /// The drafter from `dir`: config.json beside model.safetensors (bf16) or model.fitq (FITQ, written for the served
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *const cuda.Context, stream: cuda.Stream, dir: []const u8, tap_rows: usize, target: ?core.fitq.Target, store: ?*wt.Store, tp_rank: usize) !*Drafter {
     _ = tp_rank;
@@ -359,7 +383,53 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     errdefer gpa.free(dr.cand);
     dr.gh = try gpa.alloc(f32, df.MAX_M * df.RANK);
     dr.log = log_rounds;
-    dr.plain = .{ .streams = plain_streams, .context = plain_context };
+    dr.sm_major = @intCast(@max(0, ctx.attribute(.compute_capability_major) catch 0));
+    dr.sm_minor = @intCast(@max(0, ctx.attribute(.compute_capability_minor) catch 0));
+    dr.sms = @intCast(@max(0, ctx.attribute(.multiprocessor_count) catch 0));
+    const explicit_plain_streams = if (std.c.getenv("TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS")) |raw|
+        std.mem.trim(u8, std.mem.span(raw), " \t\r\n").len > 0
+    else
+        false;
+    const eff_plain_streams = if (explicit_plain_streams)
+        plain_streams
+    else
+        df.policy_mod.smDefaultPlainStreams(dr.sm_major, dr.sm_minor, dr.sms, plain_streams);
+    dr.plain = .{ .streams = eff_plain_streams, .context = plain_context };
+    dr.policy = df.policy_mod.DraftPolicy.init(dr.sm_major, dr.sm_minor, dr.sms);
+    dr.policy_mode = df.policy_mod.smDefaultPolicyMode(dr.sm_major, dr.sm_minor, dr.sms);
+    dr.skip_ingest = envBool("TF_DFLASH2_SKIP_INGEST", df.policy_mod.smDefaultSkipIngest(dr.sm_major, dr.sm_minor, dr.sms));
+    dr.plain_acc_min = envF64("TF_DFLASH2_PLAIN_ACC", df.policy_mod.smDefaultPlainAccMin(dr.sm_major, dr.sm_minor, dr.sms));
+    dr.plain_probe_period = envUsize("TF_DFLASH2_PLAIN_PROBE", 32);
+    dr.max_draft_c4 = envUsize("TF_DFLASH2_MAX_DRAFT_C4", 0);
+    dr.policy_log = envBool("TF_DFLASH2_POLICY_LOG", false);
+    if (std.c.getenv("TF_DFLASH2_POLICY")) |raw| {
+        const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, txt, "rowcost")) {
+            dr.policy_mode = .rowcost;
+        } else if (std.mem.eql(u8, txt, "legacy")) {
+            dr.policy_mode = .legacy;
+        } else if (std.mem.eql(u8, txt, "empirical")) {
+            dr.policy_mode = .empirical;
+        }
+    }
+    if (std.c.getenv("TF_DFLASH2_ROW_COST")) |raw| {
+        const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (txt.len > 0) {
+            if (std.fmt.parseFloat(f64, txt)) |v| {
+                if (std.math.isFinite(v) and v >= 0.0) dr.explicit_row_cost = v;
+            } else |_| {}
+        }
+    }
+    if (dr.explicit_row_cost == null) {
+        if (std.c.getenv("TF_FLASHNEXT_CONFIDENCE")) |raw| {
+            const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (txt.len > 0) dr.use_legacy_stop = true;
+        }
+    }
+    std.log.info(
+        "dflash2: policy={s} sm={d}.{d} sms={d} plain_streams={d} plain_ctx={d} skip_ingest={any} plain_acc={d:.2} probe={d} max_c4={d}",
+        .{ @tagName(dr.policy_mode), dr.sm_major, dr.sm_minor, dr.sms, dr.plain.streams, dr.plain.context, dr.skip_ingest, dr.plain_acc_min, dr.plain_probe_period, dr.max_draft_c4 },
+    );
     if (coded) {
         std.log.info("dflash2: drafter from {s} (Apache-2.0), FITQ linears ({d} plain8, {d} {s}): {d:.2} GiB of FITQ matrices and kit, {d:.2} GiB of exact tensors and {d:.2} GiB of scratch on the device", .{ dir, l.plain8, l.packed_n, l.code_name, gib(kitBytes(dr.kit.?)), gib(l.at), gib(dr.scratch.len) });
     } else std.log.info("dflash2: drafter from {s} (Apache-2.0), bf16 linears: {d:.2} GiB of weights and {d:.2} GiB of scratch on the device", .{ dir, gib(l.at), gib(dr.scratch.len) });

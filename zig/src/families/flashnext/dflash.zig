@@ -11,6 +11,7 @@ const block = @import("dflash_block.zig");
 const ranks = @import("dflash_ranks.zig");
 const frame = @import("dflash_frame.zig");
 const graph = @import("dflash_graph.zig");
+pub const policy_mod = @import("dflash_policy.zig");
 pub const BLOCK: usize = 8;
 pub const MASK: u32 = 248077;
 pub const WIN: i64 = 2048; // the context window (and a ring's slots)
@@ -245,6 +246,26 @@ pub const Drafter = struct {
     suffix_rounds: u64 = 0, // draft requests evaluated when TF_DFLASH2_SUFFIX=1 (0 when flag OFF)
     suffix_hits: u64 = 0, // rounds served by in-session suffix fallback (skips DFlash2 block pass)
     suffix_tokens_proposed: u64 = 0, // total suffix draft tokens proposed across active session
+    policy: policy_mod.DraftPolicy = .{}, // online empirical cost_ms(t) + 9-bin chance_rate(p)
+    policy_mode: policy_mod.Mode = .empirical,
+    explicit_row_cost: ?f64 = null, // TF_DFLASH2_ROW_COST explicit override
+    use_legacy_stop: bool = false, // TF_FLASHNEXT_CONFIDENCE without TF_DFLASH2_ROW_COST
+    skip_ingest: bool = true, // TF_DFLASH2_SKIP_INGEST (default on): skip drafter ingest & use plain round when plain holds
+    plain_acc_min: f64 = 0.0, // TF_DFLASH2_PLAIN_ACC: adaptive plain fallback when c>=5, mean_ctx>=plain_ctx, mean(acc_ema)<plain_acc_min
+    plain_probe_period: u64 = 32, // TF_DFLASH2_PLAIN_PROBE: probe 1 draft round every N adaptive-plain rounds
+    adaptive_plain_streak: u64 = 0,
+    last_skip_plain: bool = false, // true when the latest draft() chose fast skip_ingest plain (static or adaptive)
+    max_draft_c4: usize = 0, // TF_DFLASH2_MAX_DRAFT_C4 (0 = uncapped 7)
+    policy_log: bool = false, // TF_DFLASH2_POLICY_LOG=1: periodic empirical cost/chance summary
+    sm_major: u32 = 0,
+    sm_minor: u32 = 0,
+    sms: u32 = 0,
+    // Contamination-free verify timing handed from verifyFn to draft() for online DraftPolicy
+    last_verify_ms: f64 = 0.0,
+    last_verify_streams: usize = 0,
+    last_verify_rows: usize = 0,
+    last_verify_round: u64 = 0,
+    last_verify_had_plain_only: bool = false,
     mma: bool = false, // TF_FLASHNEXT_DFLASH2_ATTN_MMA (default on): the block's attention past 512 keys on tensor core
     head64: bool = true, // TF_FLASHNEXT_DFLASH2_HEAD64 (default on): compact pred rows (skip slot 0) + 2x<=64 _8p FITQ
     banded: bool = true, // TF_FLASHNEXT_DFLASH2_BANDED (default on): per-stream 2-band plain8 drafter LM head
@@ -683,5 +704,6 @@ test {
     _ = @import("dflash_test.zig");
     _ = @import("dflash_block.zig");
     _ = @import("dflash_select.zig");
+    _ = @import("dflash_policy.zig");
     _ = @import("cuda_lanes_dflash.zig");
 }

@@ -9,6 +9,7 @@ const lanes_draft = @import("cuda_lanes_draft.zig");
 const draws = @import("cuda_lanes_draws.zig");
 const fast = @import("cuda_window_fast.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
+const pipe_time = @import("cuda_fitq_pipe.zig");
 const round_streams: usize = 64;
 
 pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype) type {
@@ -37,20 +38,55 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             defer if (!use_stack) self.gpa.free(drafted);
             var plain: usize = 0;
             var held: usize = 0;
+            var held_rows: usize = 0;
+            // Fast plain-mode bypass for DFlash2: when all windows are 1-row, plain threshold holds,
+            // skip_ingest is on, TP=1, and no draft window is open, run the CUDA-graphed engine.round()
+            // path directly (zero tap writes, zero rollback snapshots, zero drafter ingest).
+            var fast_plain_df2 = false;
+            if (self.dflash) |dr| {
+                if (self.ranks == null and dr.skip_ingest and windows.len > 0) {
+                    var all_one_closed = true;
+                    var pos_sum: u64 = 0;
+                    for (windows) |w| {
+                        const l = try self.lane(w.stream);
+                        if (w.rows() != 1 or w.held != 0 or w.parents != null) {
+                            all_one_closed = false;
+                            break;
+                        }
+                        if (l.draft) |d| {
+                            if (d.open) {
+                                all_one_closed = false;
+                                break;
+                            }
+                        }
+                        pos_sum += w.positions[0];
+                    }
+                    if (all_one_closed and (dr.plain.holds(windows.len, pos_sum) or dr.last_skip_plain)) {
+                        fast_plain_df2 = true;
+                    }
+                }
+            }
             for (windows, out, 0..) |w, *o, wi| {
                 if (w.held != 0 or w.parents != null) return error.HeldDraftsNotBuilt;
                 const l = try self.lane(w.stream);
                 const rows = w.rows();
-                if (l.draft != null) {
+                if (l.draft != null and !fast_plain_df2) {
                     if (rows > mtp.window()) return error.WindowTooWide;
                     for (w.positions, 0..) |p, r| if (p != l.seq.fed + 1 + r) return error.PositionMismatch;
                     row_ids[wi][0] = w.pending;
                     @memcpy(row_ids[wi][1..rows], w.tokens);
                     drafted[held] = wi;
                     held += 1;
+                    held_rows += rows;
                 } else {
                     if (rows != 1) return error.CannotRewind;
                     if (w.positions[0] != l.seq.fed + 1) return error.PositionMismatch;
+                    if (l.draft) |*d| {
+                        // Keep Draft metadata coherent for idempotent keepFn/rollback(keep=1) -> settle() no-op.
+                        d.fed0 = l.seq.fed;
+                        d.rows = 1;
+                        d.open = false;
+                    }
                     seqs[plain] = &l.seq;
                     ids[plain] = w.pending;
                     at_window[plain] = wi;
@@ -60,7 +96,21 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             }
             const env_rows = try @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows);
             const cap = @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
+            const verify_t0 = if (self.dflash != null and held > 0) pipe_time.nowNs() else 0;
             try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap);
+            if (self.dflash) |dr| {
+                if (held > 0) {
+                    dr.last_verify_ms = @as(f64, @floatFromInt(pipe_time.nowNs() -| verify_t0)) / 1_000_000.0;
+                    dr.last_verify_streams = held;
+                    dr.last_verify_rows = held_rows;
+                    dr.last_verify_round = dr.rounds;
+                    dr.last_verify_had_plain_only = plain > 0;
+                } else {
+                    dr.last_verify_ms = 0.0;
+                    dr.last_verify_streams = 0;
+                    dr.last_verify_rows = 0;
+                }
+            }
             // a greedy row's id from the card (cuda_round_argmax.zig): only a row whose draw reads its logits downloads
             const use_plain_stack = use_stack and plain <= round_streams;
             var picks_s: [round_streams]u32 = undefined;
