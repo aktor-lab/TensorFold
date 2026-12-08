@@ -1,6 +1,7 @@
 //! Phase 1 sm_120 GPU<->CPU FITQ expert offload: pinned host-RAM backing, per-layer VRAM LRU + non-evicting
 //! fetch_scratch, Basalt-style expert-profile warm-pinning, dedicated dma_stream + CUDA event sync, and telemetry.
 const std = @import("std");
+const builtin = @import("builtin");
 const cuda = @import("cuda");
 const sys = @import("sys");
 const fm = @import("cuda_fitq_matrix.zig");
@@ -91,11 +92,11 @@ fn trimNonEmpty(raw: ?[]const u8) ?[]const u8 {
 /// Strict `sm_120`-only gate: refuses `sm_121` (GB10 unified memory) and all non-`sm_120` or integrated GPUs.
 pub fn checkGpu(sm: u32, integrated: bool) Error!void {
     if (sm == 121) {
-        std.log.err("fitq-offload: sm_120-only gate refused sm_121 (GB10 unified memory must never offload experts to host RAM)", .{});
+        if (!builtin.is_test) std.log.err("fitq-offload: sm_120-only gate refused sm_121 (GB10 unified memory must never offload experts to host RAM)", .{});
         return error.FitqOffloadUnsupportedGpu;
     }
     if (sm != 120 or integrated) {
-        std.log.err("fitq-offload: sm_120-only gate refused GPU sm_{d} (integrated={any}); FITQ expert offload requires discrete sm_120 Blackwell", .{ sm, integrated });
+        if (!builtin.is_test) std.log.err("fitq-offload: sm_120-only gate refused GPU sm_{d} (integrated={any}); FITQ expert offload requires discrete sm_120 Blackwell", .{ sm, integrated });
         return error.FitqOffloadUnsupportedGpu;
     }
 }
