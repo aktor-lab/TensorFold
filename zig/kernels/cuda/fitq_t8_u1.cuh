@@ -10,6 +10,7 @@ FQ_DEV void t8_u1_body(const SegTab& segs, int nseg) {
     __shared__ int sm[NW][128];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int total = segs.s[nseg - 1].unit0 + segs.s[nseg - 1].units;
+    bool pdl_done = false;
     for (int u = blockIdx.x; u < total; u += gridDim.x) {
         int si = 0;
         while (si + 1 < nseg && u >= segs.s[si].unit0 + segs.s[si].units) ++si;
@@ -18,7 +19,6 @@ FQ_DEV void t8_u1_body(const SegTab& segs, int nseg) {
         const int nks = seg.nks, blk = lu / nks, split = lu - blk * nks;
         const int k_start = split * seg.kts, kt1 = min(seg.kt, k_start + seg.kts), kt0 = k_start + w;
         if (k_start >= seg.kt) continue;
-        const int xr = seg.tok_in ? seg.tok_in[0] : 0;
 
         int acc[FJ][4];
 #pragma unroll
@@ -26,7 +26,6 @@ FQ_DEV void t8_u1_body(const SegTab& segs, int nseg) {
 #pragma unroll
             for (int r = 0; r < 4; ++r) acc[j][r] = 0;
 
-        const int8_t* xp = seg.xq + size_t(xr) * seg.ldx + 16 * t;
         const uint4* wp = reinterpret_cast<const uint4*>(seg.w) + size_t(blk) * seg.kt * 16 * 32 + lane;
         auto load_h = [&](int kt, int half, uint32_t (&wh)[32]) {
             const uint4* p = wp + (size_t(kt) * 16 + half * 8) * 32;
@@ -39,6 +38,15 @@ FQ_DEV void t8_u1_body(const SegTab& segs, int nseg) {
                 wh[4 * c + 3] = v.w;
             }
         };
+        uint32_t wh[2][32];
+        uint4 bq[2];
+        if (kt0 < kt1) load_h(kt0, 0, wh[0]);
+        if (!pdl_done) {
+            fitq_pdl_wait();
+            pdl_done = true;
+        }
+        const int xr = seg.tok_in ? fitq_pdl_dep(seg.tok_in)[0] : 0;
+        const int8_t* xp = fitq_pdl_dep(seg.xq) + size_t(xr) * seg.ldx + 16 * t;
         auto load_x = [&](int kt) -> uint4 {
             return (g == 0) ? ldg_b16(xp + kt * KSPAN) : make_uint4(0u, 0u, 0u, 0u);
         };
@@ -54,10 +62,7 @@ FQ_DEV void t8_u1_body(const SegTab& segs, int nseg) {
                 }
         };
 
-        uint32_t wh[2][32];
-        uint4 bq[2];
         if (kt0 < kt1) {
-            load_h(kt0, 0, wh[0]);
             bq[0] = load_x(kt0);
 #pragma unroll 1
             for (int kt = kt0; kt < kt1; kt += NW) {

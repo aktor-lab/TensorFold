@@ -11,7 +11,7 @@ template <class Dec> __host__ __device__ constexpr bool dec_t8_half_pipe() { ret
 
 // Warp loop for T8 (64 words = 16 uint4s): two 32-word half-tile buffers (64 regs total, zero reg growth).
 template <int NT, bool SKIP_EMPTY_STORE>
-FQ_DEV void t8_half_pipe_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red, int r0 = 0) {
+FQ_DEV void t8_half_pipe_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red, int r0 = 0, bool pdl_wait_first = false) {
     constexpr int WCH = 16, HALF_W = 32, HALF_CH = 8;
     const int g = lane >> 2, t = lane & 3;
     int acc[FJ][NT][4];
@@ -21,12 +21,6 @@ FQ_DEV void t8_half_pipe_warp(const Seg& s, int nt, int blk, int kt0, int kt1, i
         for (int n = 0; n < NT; ++n)
 #pragma unroll
             for (int r = 0; r < 4; ++r) acc[j][n][r] = 0;
-    const int8_t* xp[NT];
-#pragma unroll
-    for (int n = 0; n < NT; ++n) {
-        const int slot = 8 * n + g, row = r0 + slot;
-        xp[n] = slot < nt ? s.xq + size_t(s.tok_in ? s.tok_in[row] : row) * s.ldx + 16 * t : fq_zero_x + 16 * t;
-    }
     const uint4* wp = reinterpret_cast<const uint4*>(s.w) + size_t(blk) * s.kt * WCH * 32 + lane;
     auto load_half = [&](int kt, int half, uint32_t (&wh)[HALF_W]) {
         const uint4* p = wp + (size_t(kt) * WCH + half * HALF_CH) * 32;
@@ -36,6 +30,18 @@ FQ_DEV void t8_half_pipe_warp(const Seg& s, int nt, int blk, int kt0, int kt1, i
             wh[4 * c] = v.x; wh[4 * c + 1] = v.y; wh[4 * c + 2] = v.z; wh[4 * c + 3] = v.w;
         }
     };
+    uint32_t wh[2][HALF_W];
+    uint4 bq[2][NT];
+    if (kt0 < kt1) load_half(kt0, 0, wh[0]);
+    if (pdl_wait_first) fitq_pdl_wait();
+    const int* tok_in_p = s.tok_in ? fitq_pdl_dep(s.tok_in) : nullptr;
+    const int8_t* xq_p = fitq_pdl_dep(s.xq);
+    const int8_t* xp[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int slot = 8 * n + g, row = r0 + slot;
+        xp[n] = slot < nt ? xq_p + size_t(tok_in_p ? tok_in_p[row] : row) * s.ldx + 16 * t : fq_zero_x + 16 * t;
+    }
     auto load_x = [&](int kt, uint4 (&b)[NT]) {
 #pragma unroll
         for (int n = 0; n < NT; ++n) b[n] = ldg_b16(xp[n] + kt * KSPAN);
@@ -52,10 +58,7 @@ FQ_DEV void t8_half_pipe_warp(const Seg& s, int nt, int blk, int kt0, int kt1, i
                 for (int n = 0; n < NT; ++n) mma_u8(acc[j0 + dj][n], a, f ? b[n].z : b[n].x, f ? b[n].w : b[n].y);
             }
     };
-    uint32_t wh[2][HALF_W];
-    uint4 bq[2][NT];
     if (kt0 < kt1) {
-        load_half(kt0, 0, wh[0]);
         load_x(kt0, bq[0]);
 #pragma unroll 1
         for (int kt = kt0; kt < kt1; kt += kstep) {

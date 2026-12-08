@@ -127,22 +127,13 @@ template <class Dec> __host__ __device__ constexpr int dec_fq10_nt4() { return F
 
 template <class Dec, int NT4, bool RING2 = true>
 FQ_DEV void row_warp_fq10_u4v(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red,
-                              const int* vsum, int r0 = 0) {
+                              const int* vsum, int r0 = 0, bool pdl_wait_first = false) {
     constexpr int W = Dec::WORDS, WCH = W / 4;
     constexpr bool PACK_Q3 = (Dec::NIB == 3) && (Dec::FB == 2 && Dec::S == 1 && Dec::D == 4);
     constexpr bool SINGLE_ACC = (Dec::S == 1 && Dec::FB == 2 && Dec::D == 4);
 
     const int g = lane >> 2, t = lane & 3;
     const uint32_t sh = (g & 1) ? 4u : 0u;
-    const int8_t* xp[NT4];
-    uint32_t keep[NT4];
-#pragma unroll
-    for (int m = 0; m < NT4; ++m) {
-        const int slot = 4 * m + (g >> 1);
-        const int row = r0 + slot;
-        xp[m] = (slot < nt) ? (s.xq + size_t(s.tok_in ? s.tok_in[row] : row) * s.ldx + 16 * t) : (fq_zero_x + 16 * t);
-        keep[m] = (slot < nt) ? 0xFFFFFFFFu : 0u;
-    }
 
     int acc_c[FJ][NT4][4];
     int acc_f[FJ][SINGLE_ACC ? 1 : NT4][4];
@@ -157,15 +148,37 @@ FQ_DEV void row_warp_fq10_u4v(const Seg& s, int nt, int blk, int kt0, int kt1, i
             }
 
     const size_t trow = size_t(blk) * s.kt;
-    auto ld = [&](int kt, uint32_t (&w)[W], uint4 (&x)[NT4]) {
+    auto ld_w = [&](int kt, uint32_t (&w)[W]) {
         const uint4* p = reinterpret_cast<const uint4*>(s.w) + (trow + kt) * WCH * 32 + lane;
 #pragma unroll
         for (int c = 0; c < WCH; ++c) {
             const uint4 v = ldg_stream16(p + c * 32);
             w[4 * c] = v.x; w[4 * c + 1] = v.y; w[4 * c + 2] = v.z; w[4 * c + 3] = v.w;
         }
+    };
+    uint32_t wd_init[W];
+    if constexpr (RING2) {
+        if (kt0 < kt1) ld_w(kt0, wd_init);
+    }
+    if (pdl_wait_first) fitq_pdl_wait();
+    const int* tok_in_p = s.tok_in ? fitq_pdl_dep(s.tok_in) : nullptr;
+    const int8_t* xq_p = fitq_pdl_dep(s.xq);
+    const int8_t* xp[NT4];
+    uint32_t keep[NT4];
+#pragma unroll
+    for (int m = 0; m < NT4; ++m) {
+        const int slot = 4 * m + (g >> 1);
+        const int row = r0 + slot;
+        xp[m] = (slot < nt) ? (xq_p + size_t(tok_in_p ? tok_in_p[row] : row) * s.ldx + 16 * t) : (fq_zero_x + 16 * t);
+        keep[m] = (slot < nt) ? 0xFFFFFFFFu : 0u;
+    }
+    auto ld_x = [&](int kt, uint4 (&x)[NT4]) {
 #pragma unroll
         for (int m = 0; m < NT4; ++m) x[m] = ldg_b16(xp[m] + kt * KSPAN);
+    };
+    auto ld = [&](int kt, uint32_t (&w)[W], uint4 (&x)[NT4]) {
+        ld_w(kt, w);
+        ld_x(kt, x);
     };
     auto comp = [&](const uint32_t (&w)[W], const uint4 (&x)[NT4]) {
         uint32_t bd[NT4][4];
@@ -226,7 +239,11 @@ FQ_DEV void row_warp_fq10_u4v(const Seg& s, int nt, int blk, int kt0, int kt1, i
 
     if constexpr (RING2) {
         uint32_t wd[2][W]; uint4 xd[2][NT4];
-        if (kt0 < kt1) ld(kt0, wd[0], xd[0]);
+        if (kt0 < kt1) {
+#pragma unroll
+            for (int i = 0; i < W; ++i) wd[0][i] = wd_init[i];
+            ld_x(kt0, xd[0]);
+        }
 #pragma unroll 1
         for (int kt = kt0; kt < kt1; kt += 2 * kstep) {
             const int k2 = kt + kstep;

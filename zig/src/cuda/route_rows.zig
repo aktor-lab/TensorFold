@@ -73,12 +73,22 @@ pub const RouteRows = struct {
     topk_fn: Function,
     topk_warp_fn: Function,
     topk_warp_ep_fn: Function,
+    pdl: bool,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
-        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .mid32_fn = try mod.function("tf_route_logits_m32"), .mid64_fn = try mod.function("tf_route_logits_m64"), .slice_fn = try mod.function("tf_route_logits_slice"), .fused_fn = try mod.function("tf_route_fused_decode"), .fused_v2_fn = try mod.function("tf_route_fused_decode_v2"), .topk_fn = try mod.function("tf_route_topk"), .topk_warp_fn = try mod.function("tf_route_topk_warp"), .topk_warp_ep_fn = try mod.function("tf_route_topk_warp_ep") };
+        const abi = @import("abi.zig");
+        var dev: abi.Device = 0;
+        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        var major: c_int = 0;
+        try d.check(d.api.cuDeviceGetAttribute(&major, .compute_capability_major, dev), "cuDeviceGetAttribute");
+        const pdl_on = major >= 9 and blk: {
+            const raw = std.c.getenv("TF_FITQ_PDL") orelse break :blk true;
+            break :blk !std.mem.eql(u8, std.mem.span(raw), "0");
+        };
+        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .mid32_fn = try mod.function("tf_route_logits_m32"), .mid64_fn = try mod.function("tf_route_logits_m64"), .slice_fn = try mod.function("tf_route_logits_slice"), .fused_fn = try mod.function("tf_route_fused_decode"), .fused_v2_fn = try mod.function("tf_route_fused_decode_v2"), .topk_fn = try mod.function("tf_route_topk"), .topk_warp_fn = try mod.function("tf_route_topk_warp"), .topk_warp_ep_fn = try mod.function("tf_route_topk_warp_ep"), .pdl = pdl_on };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
         try r.mid32_fn.allowDynamicShared(mid32_shared);
@@ -203,7 +213,7 @@ pub const RouteRows = struct {
         a.add(arrive);
         const v2 = @import("fitq_moe_rules.zig").p5On();
         const fn_ = if (v2) g.fused_v2_fn else g.fused_fn;
-        try launch_.launch(fn_, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 256 }, .shared = @intCast(fusedShared(rows, d)) }, s, &a);
+        try launch_.launch(fn_, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 256 }, .shared = @intCast(fusedShared(rows, d)), .pdl = v2 and g.pdl }, s, &a);
     }
 };
 

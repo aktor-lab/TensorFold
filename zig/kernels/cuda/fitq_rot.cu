@@ -5,7 +5,10 @@
 #define TF_FITQ_ROT(BS, E, MAXT)                                                                                        \
     extern "C" __global__ void __launch_bounds__(MAXT) tf_fitq_rot_##BS##_##E(const uint16_t* in, int ldi, int d,         \
             const uint32_t* isign, const int* sidx, int sstride, int8_t* xq, int ldq, float* xamax, int* xsum) {         \
-        tf_fitq::rot_row<E, BS>(blockIdx.x, threadIdx.x, blockDim.x, in, ldi, d, isign, sidx, sstride, xq, ldq, xamax, xsum);   \
+        tf_fitq::fitq_pdl_wait();                                                                                        \
+        tf_fitq::fitq_pdl_launch();                                                                                      \
+        tf_fitq::rot_row<E, BS>(blockIdx.x, threadIdx.x, blockDim.x, tf_fitq::fitq_pdl_dep(in), ldi, d, isign,          \
+                                sidx ? tf_fitq::fitq_pdl_dep(sidx) : nullptr, sstride, xq, ldq, xamax, xsum);            \
     }
 #define TF_FITQ_ROT_NARROW(BS) TF_FITQ_ROT(BS, 8, 1024) TF_FITQ_ROT(BS, 16, 1024) TF_FITQ_ROT(BS, 128, 256)
 TF_FITQ_ROT_NARROW(1) TF_FITQ_ROT_NARROW(2) TF_FITQ_ROT_NARROW(4) TF_FITQ_ROT_NARROW(8) TF_FITQ_ROT_NARROW(16)
@@ -35,12 +38,16 @@ struct RotMulti256 {
 extern "C" __global__ void __launch_bounds__(1024) tf_fitq_rot_multi_256_8(const __grid_constant__ RotMulti256 m) {
     const int k = blockIdx.y;
     if (k >= m.n) return;
-    tf_fitq::rot_row<8, 256>(blockIdx.x, threadIdx.x, blockDim.x, m.in[k], m.ldi, m.d, m.isign[k], nullptr, 0, m.xq[k], m.ldq, m.xamax[k], m.xsum[k]);
+    tf_fitq::fitq_pdl_wait();
+    tf_fitq::fitq_pdl_launch();
+    tf_fitq::rot_row<8, 256>(blockIdx.x, threadIdx.x, blockDim.x, tf_fitq::fitq_pdl_dep(m.in[k]), m.ldi, m.d, m.isign[k], nullptr, 0, m.xq[k], m.ldq, m.xamax[k], m.xsum[k]);
 }
 
 // Multi-input/multi-sign rot_512_8 producer: blockIdx.y selects slot [0..m.n), blockIdx.x selects row.
 extern "C" __global__ void __launch_bounds__(1024) tf_fitq_rot_multi_512_8(const __grid_constant__ RotMulti256 m) {
     const int k = blockIdx.y;
     if (k >= m.n) return;
-    tf_fitq::rot_row<8, 512>(blockIdx.x, threadIdx.x, blockDim.x, m.in[k], m.ldi, m.d, m.isign[k], nullptr, 0, m.xq[k], m.ldq, m.xamax[k], m.xsum[k]);
+    tf_fitq::fitq_pdl_wait();
+    tf_fitq::fitq_pdl_launch();
+    tf_fitq::rot_row<8, 512>(blockIdx.x, threadIdx.x, blockDim.x, tf_fitq::fitq_pdl_dep(m.in[k]), m.ldi, m.d, m.isign[k], nullptr, 0, m.xq[k], m.ldq, m.xamax[k], m.xsum[k]);
 }

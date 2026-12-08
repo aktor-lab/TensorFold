@@ -1461,6 +1461,7 @@ FQ_DEV void pdl_up_body(const Args& a) {
     if (tid < 4) m_uos[tid] = a.up.osign ? a.up.osign[ub * 4 + tid] : 0u;
 
     pdl_wait();
+    pdl_launch();
 
     const int8_t* const uxq_g = pdl_dep(a.dn.xq);
     const float* const uamax_g = reinterpret_cast<const float*>(uxq_g + CH * LOW);

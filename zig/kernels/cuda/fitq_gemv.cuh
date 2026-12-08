@@ -98,12 +98,12 @@ template <class Dec> __host__ __device__ constexpr bool dec_pipe1() { return Pip
 
 // One warp: 128-row block blk, k-tiles kt0, kt0+kstep, ... < kt1, nt token rows from r0; sums to red.
 template <class Dec, int VAR, int NT, int NTX, bool PIPE2 = false, class V = NoVs>
-FQ_DEV void dec_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red, V v = {}, int r0 = 0) {
+FQ_DEV void dec_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red, V v = {}, int r0 = 0, bool pdl_wait_first = false) {
     if constexpr (NT == 1 && NTX == 1 && dec_fq10_nt4<Dec>() > 0) {
-        return row_warp_fq10_u4v<Dec, dec_fq10_nt4<Dec>(), Dec::FQ10_RING2>(s, nt, blk, kt0, kt1, kstep, lane, red, v.vsum, r0);
+        return row_warp_fq10_u4v<Dec, dec_fq10_nt4<Dec>(), Dec::FQ10_RING2>(s, nt, blk, kt0, kt1, kstep, lane, red, v.vsum, r0, pdl_wait_first);
     }
     if constexpr (dec_t8_half_pipe<Dec>() && NT <= 2) {
-        return t8_half_pipe_warp<NT, false>(s, nt, blk, kt0, kt1, kstep, lane, red, r0);
+        return t8_half_pipe_warp<NT, false>(s, nt, blk, kt0, kt1, kstep, lane, red, r0, pdl_wait_first);
     }
     constexpr int W = Dec::WORDS, WCH = W / 4;
     const int g = lane >> 2, t = lane & 3;
@@ -114,24 +114,37 @@ FQ_DEV void dec_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep,
         for (int n = 0; n < NT; ++n)
 #pragma unroll
             for (int r = 0; r < 4; ++r) acc[j][n][r] = 0;
-    const int8_t* xp[NT];
-#pragma unroll
-    for (int n = 0; n < NT; ++n) {
-        const int slot = 8 * n + g, row = r0 + slot;
-        xp[n] = slot < nt ? s.xq + size_t(s.tok_in ? s.tok_in[row] : row) * s.ldx + 16 * t : fq_zero_x + 16 * t;
-    }
     uint32_t wd[2][W];
     uint4 bq[2][NT];
     const size_t trow = size_t(blk) * s.kt;
-    auto load = [&](int kt, uint32_t (&w)[W], uint4 (&b)[NT]) {
+    auto load_w = [&](int kt, uint32_t (&w)[W]) {
         const uint4* p = reinterpret_cast<const uint4*>(s.w) + (trow + kt) * WCH * 32 + lane;
 #pragma unroll
         for (int c = 0; c < WCH; ++c) {
             const uint4 x = ldg_stream16(p + c * 32);
             w[4 * c] = x.x; w[4 * c + 1] = x.y; w[4 * c + 2] = x.z; w[4 * c + 3] = x.w;
         }
+    };
+    constexpr bool PIPE = (NTX <= 2 && NT <= 2 && dec_pipe1<Dec>()) || (NT == 1 && NTX == 1 && W <= 24) || (PIPE2 && W <= 32);
+    if constexpr (PIPE) {
+        if (kt0 < kt1) load_w(kt0, wd[0]);
+    }
+    if (pdl_wait_first) fitq_pdl_wait();
+    const int* tok_in_p = s.tok_in ? fitq_pdl_dep(s.tok_in) : nullptr;
+    const int8_t* xq_p = fitq_pdl_dep(s.xq);
+    const int8_t* xp[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int slot = 8 * n + g, row = r0 + slot;
+        xp[n] = slot < nt ? xq_p + size_t(tok_in_p ? tok_in_p[row] : row) * s.ldx + 16 * t : fq_zero_x + 16 * t;
+    }
+    auto load_x = [&](int kt, uint4 (&b)[NT]) {
 #pragma unroll
         for (int n = 0; n < NT; ++n) b[n] = ldg_b16(xp[n] + kt * KSPAN);
+    };
+    auto load = [&](int kt, uint32_t (&w)[W], uint4 (&b)[NT]) {
+        load_w(kt, w);
+        load_x(kt, b);
     };
     auto compute = [&](const uint32_t (&w)[W], const uint4 (&b)[NT]) {
 #pragma unroll
@@ -144,9 +157,8 @@ FQ_DEV void dec_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep,
                 for (int n = 0; n < NT; ++n) mma_u8(acc[j][n], a, f ? b[n].z : b[n].x, f ? b[n].w : b[n].y);
             }
     };
-    constexpr bool PIPE = (NTX <= 2 && NT <= 2 && dec_pipe1<Dec>()) || (NT == 1 && NTX == 1 && W <= 24) || (PIPE2 && W <= 32);
     if constexpr (PIPE) {
-        if (kt0 < kt1) load(kt0, wd[0], bq[0]);
+        if (kt0 < kt1) load_x(kt0, bq[0]);
 #pragma unroll 1
         for (int kt = kt0; kt < kt1; kt += 2 * kstep) {
             const int k2 = kt + kstep;
@@ -183,7 +195,7 @@ struct CtaScope {
 
 // One unit (128-row block x K split) by WPC warps; token rows r0 .. r0+nt-1.
 template <class Dec, int VAR, int NTX, int WPC, class Scope = CtaScope, bool PIPE2 = false, class V = NoVs, bool TIGHT = false>
-FQ_DEV void dec_cta(const Seg& s, int nt, int lu, int* red, unsigned* flag, int h = 0, V v = {}, int r0 = 0) {
+FQ_DEV void dec_cta(const Seg& s, int nt, int lu, int* red, unsigned* flag, int h = 0, V v = {}, int r0 = 0, bool pdl_wait_first = false) {
     constexpr int PL = 8 * NTX * RSTR;
     auto tid = Scope::tid();
     if constexpr (TIGHT) asm volatile("" : "+r"(tid));
@@ -191,13 +203,13 @@ FQ_DEV void dec_cta(const Seg& s, int nt, int lu, int* red, unsigned* flag, int 
     const int ks = lu % s.nks, blk = lu / s.nks;
     const int kt0 = ks * s.kts, kt1 = min(s.kt, kt0 + s.kts);
     if constexpr (NTX == 4) {
-        if (nt > 24) dec_warp<Dec, VAR, 4, NTX, PIPE2>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, {}, r0);
-        else dec_warp<Dec, VAR, 3, NTX, PIPE2>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, {}, r0);
+        if (nt > 24) dec_warp<Dec, VAR, 4, NTX, PIPE2>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, {}, r0, pdl_wait_first);
+        else dec_warp<Dec, VAR, 3, NTX, PIPE2>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, {}, r0, pdl_wait_first);
     } else if constexpr (NTX == 2) {
-        if (nt > 8) dec_warp<Dec, VAR, 2, NTX, PIPE2>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL);
-        else dec_warp<Dec, VAR, 1, NTX>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL);
+        if (nt > 8) dec_warp<Dec, VAR, 2, NTX, PIPE2>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, {}, 0, pdl_wait_first);
+        else dec_warp<Dec, VAR, 1, NTX>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, {}, 0, pdl_wait_first);
     } else {
-        dec_warp<Dec, VAR, 1, NTX, false, V>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, v);
+        dec_warp<Dec, VAR, 1, NTX, false, V>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, v, 0, pdl_wait_first);
     }
     Scope::sync(h);
     const bool direct = s.nks == 1;
@@ -292,10 +304,12 @@ FQ_DEV void gdec_body(const Segs& segs, int nseg, int rows, const VT& vt = VT{})
     const int parts = HALVES == 4 && rows > 0 && rows <= 96 ? 3 : HALVES;
     const int total = parts * (segs[nseg - 1].unit0 + segs[nseg - 1].units);
     int si = 0;
+    bool pdl_done = false;
     for (int u = blockIdx.x; u < total; u += gridDim.x) {
         if constexpr (HALVES == 1) {
             while (u >= segs[si].unit0 + segs[si].units) ++si;
-            dec_cta<Dec, VAR, NTX, WPC, CtaScope, false, decltype(vt.at(0)), TIGHT>(segs[si], rows > 0 ? rows : segs[si].ntok, u - segs[si].unit0, red, flag, 0, vt.at(si));
+            dec_cta<Dec, VAR, NTX, WPC, CtaScope, false, decltype(vt.at(0)), TIGHT>(segs[si], rows > 0 ? rows : segs[si].ntok, u - segs[si].unit0, red, flag, 0, vt.at(si), 0, !pdl_done);
+            pdl_done = true;
         } else {
             constexpr int HS = HALVES == 4 ? 2 : 1;
             const int uu = parts == 3 ? int(unsigned(u) / 3u) : u >> HS;
@@ -303,7 +317,8 @@ FQ_DEV void gdec_body(const Segs& segs, int nseg, int rows, const VT& vt = VT{})
             while (uu >= segs[si].unit0 + segs[si].units) ++si;
             const int nt = (rows > 0 ? rows : segs[si].ntok) - 32 * half;
             if (nt <= 0) continue;
-            dec_cta<Dec, VAR, NTX, WPC, CtaScope, false, decltype(vt.at(0))>(segs[si], min(32, nt), uu - segs[si].unit0, red, flag, 0, vt.at(si), 32 * half);
+            dec_cta<Dec, VAR, NTX, WPC, CtaScope, false, decltype(vt.at(0))>(segs[si], min(32, nt), uu - segs[si].unit0, red, flag, 0, vt.at(si), 32 * half, !pdl_done);
+            pdl_done = true;
         }
     }
 }

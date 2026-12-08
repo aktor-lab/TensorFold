@@ -19,17 +19,19 @@ pub const Kernels = struct {
     plain8_hp_fns: [2]Function,
     plain8_hp_grid: [2]u32,
     rot_multi_512_fn: Function,
+    pdl: bool,
     rfk: rf.Kernels,
 
-    pub fn load(d: *const Driver, dec_mod: Module, pre_mod: Module, rot_mod: Module, sms: u32, smem_optin: u32) !Kernels {
+    pub fn load(d: *const Driver, dec_mod: Module, pre_mod: Module, rot_mod: Module, sms: u32, smem_optin: u32, pdl: bool) !Kernels {
         var p: Kernels = undefined;
+        p.pdl = pdl;
         inline for (.{ "", "_sums" }, 0..) |suffix, v| {
             const f = try dec_mod.function("tf_fitq_dec_plain8_hp_1" ++ suffix);
             p.plain8_hp_fns[v] = f;
             p.plain8_hp_grid[v] = sms * @max(try f.occupancy(dec_threads, decShared(1)), 1);
         }
         p.rot_multi_512_fn = try rot_mod.function("tf_fitq_rot_multi_512_8");
-        p.rfk = try rf.Kernels.load(d, dec_mod, pre_mod, sms, smem_optin);
+        p.rfk = try rf.Kernels.load(d, dec_mod, pre_mod, sms, smem_optin, pdl);
         return p;
     }
 
@@ -47,13 +49,14 @@ pub const Kernels = struct {
             .grid = .{ .x = rows, .y = @intCast(m.n), .z = 1 },
             .block = .{ .x = host.rotThreads(d, 8) },
             .shared = host.rotShared(d, 512, 8),
+            .pdl = p.pdl,
         };
         try launch.launch(p.rot_multi_512_fn, cfg, s, &a);
     }
 
     pub fn launchPlain8Hp(p: *const Kernels, s: Stream, v: usize, total_units: u32, a: *launch.Args) !void {
         const grid = @min(p.plain8_hp_grid[v], @max(total_units, 1));
-        try launch.launch(p.plain8_hp_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1) }, s, a);
+        try launch.launch(p.plain8_hp_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1), .pdl = p.pdl }, s, a);
     }
 };
 

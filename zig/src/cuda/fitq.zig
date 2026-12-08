@@ -14,6 +14,11 @@ pub const dense = @import("fitq_dense.zig");
 pub const multi = @import("fitq_multi.zig");
 pub const p5 = @import("fitq_p5.zig");
 
+pub fn pdlEnvOn() bool {
+    const raw = std.c.getenv("TF_FITQ_PDL") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
 pub const Code = host.Code;
 pub const Seg = host.Seg;
 pub const SegTab = host.SegTab;
@@ -119,6 +124,7 @@ pub const Kernels = struct {
     sms: u32,
     smem_optin: u32,
     rot_static_max: u32,
+    pdl: bool,
     p5k: p5.Kernels,
 
     /// Loads the five embedded FITQ images (owned: call unload), resolves all kernels, and configures opt-in smem.
@@ -142,6 +148,9 @@ pub const Kernels = struct {
         var optin: c_int = 0;
         try d.check(d.api.cuDeviceGetAttribute(&optin, .max_shared_memory_per_block_optin, dev), "cuDeviceGetAttribute");
         k.smem_optin = @intCast(@max(optin, 0));
+        var major: c_int = 0;
+        try d.check(d.api.cuDeviceGetAttribute(&major, .compute_capability_major, dev), "cuDeviceGetAttribute");
+        k.pdl = major >= 9 and pdlEnvOn();
         k.fused = try fuse.Fused.load(d, k.smem_optin);
         errdefer k.fused.unload();
         k.repack_fn = try k.load_mod.function("tf_fitq_repack");
@@ -250,7 +259,7 @@ pub const Kernels = struct {
             k.rot_spread_fns[i] = try k.rot_mod.function(std.fmt.comptimePrint("tf_fitq_rot_spread_{d}_8", .{bs}));
         }
         k.rot_multi_256_fn = try k.rot_mod.function("tf_fitq_rot_multi_256_8");
-        k.p5k = try p5.Kernels.load(d, k.dec_mod, k.pre_mod, k.rot_mod, k.sms, k.smem_optin);
+        k.p5k = try p5.Kernels.load(d, k.dec_mod, k.pre_mod, k.rot_mod, k.sms, k.smem_optin, k.pdl);
         return k;
     }
     pub fn promptFits(k: *const Kernels) bool { return host.promptFits(k.smem_optin); }
@@ -300,7 +309,7 @@ pub const Kernels = struct {
         const f = k.rot_fns[b][slot(e)] orelse return error.FitqShape;
         var a: launch.Args = .{};
         inline for (.{ in, @as(i32, @intCast(ldi)), @as(i32, @intCast(d)), signs, sidx, @as(i32, @intCast(sstride)), x.xq, @as(i32, @intCast(x.ldx)), x.amax, x.sum }) |v| a.add(v);
-        const cfg: launch.Config = .{ .grid = .{ .x = rows, .y = 1, .z = 1 }, .block = .{ .x = host.rotThreads(d, e) }, .shared = host.rotShared(d, rot_in, e) };
+        const cfg: launch.Config = .{ .grid = .{ .x = rows, .y = 1, .z = 1 }, .block = .{ .x = host.rotThreads(d, e) }, .shared = host.rotShared(d, rot_in, e), .pdl = k.pdl };
         try launch.launch(f, cfg, s, &a);
     }
 
@@ -311,7 +320,7 @@ pub const Kernels = struct {
         if (d % 256 != 0 or m.ldi < m.d or m.ldq < @as(i32, @intCast(host.rowPitch(d)))) return error.FitqShape;
         var a: launch.Args = .{};
         a.add(m);
-        try launch.launch(k.rot_multi_256_fn, .{ .grid = .{ .x = rows, .y = @intCast(m.n), .z = 1 }, .block = .{ .x = host.rotThreads(d, 8) } }, s, &a);
+        try launch.launch(k.rot_multi_256_fn, .{ .grid = .{ .x = rows, .y = @intCast(m.n), .z = 1 }, .block = .{ .x = host.rotThreads(d, 8) }, .pdl = k.pdl }, s, &a);
     }
 
     pub fn splitShape(k: *const Kernels, code: Code, ntx: u32) struct { slots: u32, min_kts: u32 } {
@@ -400,17 +409,17 @@ pub const Kernels = struct {
             if (p5.on() and t == 0 and code == .plain8) return k.p5k.launchPlain8Hp(s, v, total_units, &a);
             if (dense.p4On() and total_units > k.sms) {
                 if (t == 0) if (fq10Index(code)) |fi| if (fi < 3) {
-                    return launch.launch(k.dec_p3_fns[fi][v], .{ .grid = .{ .x = @min(k.dec_p3_grid[fi][v], total_units), .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1) }, s, &a);
+                    return launch.launch(k.dec_p3_fns[fi][v], .{ .grid = .{ .x = @min(k.dec_p3_grid[fi][v], total_units), .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1), .pdl = k.pdl }, s, &a);
                 };
                 if (t == 1 and code == .plain8) {
-                    return launch.launch(k.plain8_p3_fns[v], .{ .grid = .{ .x = @min(k.plain8_p3_grid[v], total_units), .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(2) }, s, &a);
+                    return launch.launch(k.plain8_p3_fns[v], .{ .grid = .{ .x = @min(k.plain8_p3_grid[v], total_units), .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(2), .pdl = k.pdl }, s, &a);
                 }
             }
             if (t == 1 and code == .plain8) return k.p5k.rfk.launchPlain8Hp2(s, v, total_units, &a);
-            if (fq10Index(code)) |fi| return launch.launch(k.fq10p_fns[fi][t][v], .{ .grid = .{ .x = k.fq10p_grid[fi][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx) }, s, &a);
+            if (fq10Index(code)) |fi| return launch.launch(k.fq10p_fns[fi][t][v], .{ .grid = .{ .x = k.fq10p_grid[fi][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx), .pdl = k.pdl }, s, &a);
         }
         if (t == 2 and code == .plain8 and route != .one) return k.p5k.rfk.launchPlain8_4c(s, v, &a);
-        try launch.launch(k.dec_fns[ci][t][v], .{ .grid = .{ .x = k.dec_grid[ci][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx) }, s, &a);
+        try launch.launch(k.dec_fns[ci][t][v], .{ .grid = .{ .x = k.dec_grid[ci][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx), .pdl = k.pdl and t < 2 }, s, &a);
     }
 
     /// Zero-sum u4v decode for t3p5..t6 at 1..4 rows (and t3p5/t4 at 5..8 rows via _8v); falls back cleanly otherwise.
@@ -431,7 +440,7 @@ pub const Kernels = struct {
         if (try k.p5k.rfk.tryLaunchU4v(s, code, segs, rows, v, &a)) return;
         const fn_ = if (rows <= 4) k.dec4_fns[fi][v] else k.dec8_fns[fi][v];
         const grid = if (rows <= 4) k.dec4_grid[fi][v] else k.dec8_grid[fi][v];
-        try launch.launch(fn_, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1) }, s, &a);
+        try launch.launch(fn_, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1), .pdl = k.pdl }, s, &a);
     }
 
     pub fn narrowFits(k: *const Kernels, blocks: u32, nseg: usize) bool {
@@ -453,7 +462,12 @@ pub const Kernels = struct {
         var a: launch.Args = .{};
         a.add(seg);
         a.add(@as(i32, @intCast(rows)));
-        const cfg: launch.Config = .{ .grid = .{ .x = k.sms, .y = 1, .z = 1 }, .block = .{ .x = 32 * host.narrow_warps }, .shared = narrowShared(@intCast(t + 1)) };
+        const grid_x: u32 = if (seg.unit0 == 0 and seg.units > 0) blk: {
+            const units: u32 = @intCast(seg.units);
+            const live: u32 = if (seg.kts >= host.narrow_cta_kts) units else (units + 1) / 2;
+            break :blk @min(k.sms, @max(live, 1));
+        } else k.sms;
+        const cfg: launch.Config = .{ .grid = .{ .x = grid_x, .y = 1, .z = 1 }, .block = .{ .x = 32 * host.narrow_warps }, .shared = narrowShared(@intCast(t + 1)), .pdl = k.pdl };
         try launch.launch(k.narrow_fns[@intFromEnum(code)][t][v], cfg, s, &a);
     }
 

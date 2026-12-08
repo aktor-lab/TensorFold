@@ -171,64 +171,82 @@ extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode_v2(
     __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     __nv_bfloat16* ws = xs + xr * LD;
     const int e0 = blockIdx.y * EB, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const int rows_s = xr + EB;
+    // Preload static read-only router weights W[e0..e0+EB) into SMEM ws before grid_wait (sm_90+ PDL).
     for (int c = 0; c < chunks; ++c) {
         const int k0 = c * KC;
         if (k0 + KC <= D) {
             constexpr int KN = KC / 8;  // 64 (power-of-2: zero integer division)
-            for (int v = threadIdx.x; v < rows_s * KN; v += NT) {
+            for (int v = threadIdx.x; v < EB * KN; v += NT) {
                 const int i = v >> 6, k = k0 + ((v & 63) << 3);
-                const bool x_row = i < xr;
-                const int r = x_row ? m0 + i : e0 + i - xr;
-                const bool read = x_row || r < E;
-                const __nv_bfloat16* src = x_row ? X + static_cast<long long>(r) * x_ld + k
-                                                 : W + static_cast<long long>(read ? r : 0) * D + k;
-                qmm_frag::cp16z((x_row ? xs + i * LD : ws + (i - xr) * LD) + k, src, read);
+                const int r = e0 + i;
+                const bool read = r < E;
+                qmm_frag::cp16z(ws + i * LD + k, W + static_cast<long long>(read ? r : 0) * D + k, read);
             }
         } else {
             const int kn = (D - k0) / 8;
-            for (int v = threadIdx.x; v < rows_s * kn; v += NT) {
+            for (int v = threadIdx.x; v < EB * kn; v += NT) {
                 const int i = v / kn, k = k0 + 8 * (v % kn);
-                const bool x_row = i < xr;
-                const int r = x_row ? m0 + i : e0 + i - xr;
-                const bool read = x_row || r < E;
-                const __nv_bfloat16* src = x_row ? X + static_cast<long long>(r) * x_ld + k
-                                                 : W + static_cast<long long>(read ? r : 0) * D + k;
-                qmm_frag::cp16z((x_row ? xs + i * LD : ws + (i - xr) * LD) + k, src, read);
+                const int r = e0 + i;
+                const bool read = r < E;
+                qmm_frag::cp16z(ws + i * LD + k, W + static_cast<long long>(read ? r : 0) * D + k, read);
             }
         }
-        qmm_frag::commit();
     }
-    float acc[4] = {};
-    const __nv_bfloat16* arow = xs + min(lane % 16, xr - 1) * LD + (lane / 16) * 8;
-    const __nv_bfloat16* brow = ws + (lane % 8) * LD + ((lane / 8) % 2) * 8;
-    for (int c = 0; c < chunks; ++c) {
-        slice_wait<7>(chunks - 1 - c);
-        __syncthreads();
-        if (warp != 0) continue;
-        const int steps = min(KC, D - c * KC) / 16;
-        if (steps == KC / 16) {
-#pragma unroll
-            for (int k4 = 0; k4 < KC / 16; k4 += PF) {
-                uint32_t b[PF][2], a[PF][4];
-#pragma unroll
-                for (int j = 0; j < PF; ++j) {
-                    qmm_frag::ldmatrix2(b[j], brow + c * KC + (k4 + j) * 16);
-                    qmm_frag::ldmatrix4(a[j], arow + c * KC + (k4 + j) * 16);
-                }
-#pragma unroll
-                for (int j = 0; j < PF; ++j) qmm_frag::mma(acc, a[j], b[j][0], b[j][1]);
+    qmm_frag::commit();
+    qmm_frag::grid_wait();
+    const __nv_bfloat16* Xp = X;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("" : "+l"(Xp) :: "memory");
+#endif
+    {
+        const int kn = D >> 3;
+        if (xr == 1) {
+            for (int v = threadIdx.x; v < kn; v += NT) {
+                const int k = v << 3;
+                qmm_frag::cp16z(xs + k, Xp + static_cast<long long>(m0) * x_ld + k, true);
+            }
+        } else if (D == 2048) {
+            for (int v = threadIdx.x; v < xr * 256; v += NT) {
+                const int i = v >> 8, k = (v & 255) << 3;
+                qmm_frag::cp16z(xs + i * LD + k, Xp + static_cast<long long>(m0 + i) * x_ld + k, true);
             }
         } else {
-            for (int kk = 0; kk < steps; ++kk) {
-                uint32_t b[2], a[4];
-                qmm_frag::ldmatrix2(b, brow + c * KC + kk * 16);
-                qmm_frag::ldmatrix4(a, arow + c * KC + kk * 16);
-                qmm_frag::mma(acc, a, b[0], b[1]);
+            for (int v = threadIdx.x; v < xr * kn; v += NT) {
+                const int i = v / kn, k = (v % kn) << 3;
+                qmm_frag::cp16z(xs + i * LD + k, Xp + static_cast<long long>(m0 + i) * x_ld + k, true);
             }
         }
     }
+    qmm_frag::commit();
+    slice_wait<7>(0);
+    __syncthreads();
     if (warp == 0) {
+        float acc[4] = {};
+        const __nv_bfloat16* arow = xs + min(lane % 16, xr - 1) * LD + (lane / 16) * 8;
+        const __nv_bfloat16* brow = ws + (lane % 8) * LD + ((lane / 8) % 2) * 8;
+        for (int c = 0; c < chunks; ++c) {
+            const int steps = min(KC, D - c * KC) / 16;
+            if (steps == KC / 16) {
+#pragma unroll
+                for (int k4 = 0; k4 < KC / 16; k4 += PF) {
+                    uint32_t b[PF][2], a[PF][4];
+#pragma unroll
+                    for (int j = 0; j < PF; ++j) {
+                        qmm_frag::ldmatrix2(b[j], brow + c * KC + (k4 + j) * 16);
+                        qmm_frag::ldmatrix4(a[j], arow + c * KC + (k4 + j) * 16);
+                    }
+#pragma unroll
+                    for (int j = 0; j < PF; ++j) qmm_frag::mma(acc, a[j], b[j][0], b[j][1]);
+                }
+            } else {
+                for (int kk = 0; kk < steps; ++kk) {
+                    uint32_t b[2], a[4];
+                    qmm_frag::ldmatrix2(b, brow + c * KC + kk * 16);
+                    qmm_frag::ldmatrix4(a, arow + c * KC + kk * 16);
+                    qmm_frag::mma(acc, a, b[0], b[1]);
+                }
+            }
+        }
         const int e = e0 + 2 * t;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {

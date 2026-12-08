@@ -115,12 +115,14 @@ pub const Kernels = struct {
     sk: ?DeviceBuffer,
     sms: u32,
     smem_optin: u32,
+    pdl: bool,
 
-    pub fn load(d: *const Driver, dec_mod: Module, pre_mod: Module, sms: u32, smem_optin: u32) !Kernels {
+    pub fn load(d: *const Driver, dec_mod: Module, pre_mod: Module, sms: u32, smem_optin: u32, pdl: bool) !Kernels {
         var r: Kernels = undefined;
         r.sk = null;
         r.sms = sms;
         r.smem_optin = smem_optin;
+        r.pdl = pdl;
         inline for (.{ "", "_sums" }, 0..) |suffix, v| {
             const p1w3 = try pre_mod.function("tf_fitq_pre1c_w3" ++ suffix);
             if (host.promptCompactFits(smem_optin)) try p1w3.allowDynamicShared(49152);
@@ -212,7 +214,7 @@ pub const Kernels = struct {
             return true;
         }
         if (code == .t3p5) {
-            try launch.launch(r.t3p5_4v_mb3_fns[v], .{ .grid = .{ .x = r.t3p5_4v_mb3_grid[v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1) }, s, a);
+            try launch.launch(r.t3p5_4v_mb3_fns[v], .{ .grid = .{ .x = r.t3p5_4v_mb3_grid[v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(1), .pdl = r.pdl }, s, a);
             return true;
         }
         return false;
@@ -238,7 +240,7 @@ pub const Kernels = struct {
 
     pub fn launchPlain8Hp2(r: *const Kernels, s: Stream, v: usize, total_units: u32, a: *launch.Args) !void {
         const grid = @min(r.plain8_hp2_grid[v], @max(total_units, 1));
-        try launch.launch(r.plain8_hp2_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(2) }, s, a);
+        try launch.launch(r.plain8_hp2_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(2), .pdl = r.pdl }, s, a);
     }
 
     pub fn launchPre4Rf(r: *const Kernels, s: Stream, tier: usize, scatter: bool, grid: u32, a: *launch.Args) !void {
@@ -329,7 +331,7 @@ pub const Kernels = struct {
         var a: launch.Args = .{};
         a.add(tab);
         a.add(@as(i32, @intCast(segs.len)));
-        try launch.launch(r.plain8_u1_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 192 } }, s, &a);
+        try launch.launch(r.plain8_u1_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 192 }, .pdl = r.pdl }, s, &a);
     }
 };
 

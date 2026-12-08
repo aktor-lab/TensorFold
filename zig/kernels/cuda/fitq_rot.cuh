@@ -62,6 +62,36 @@ template <int E, int BS> FQ_DEV void fwht_cta(float (&x)[E], int tid, int nt, in
         }
         return;
     }
+    if constexpr (BS == 128 * E) {
+#pragma unroll
+        for (int h = 1; h < E; h <<= 1)
+#pragma unroll
+            for (int j = 0; j < E; ++j)
+                if (!(j & h)) { const float a = x[j], b = x[j + h]; x[j] = fadd(a, b); x[j + h] = fsub(a, b); }
+#pragma unroll
+        for (int dl = 1; dl < 32; dl <<= 1) {
+            const uint32_t up = (lane & dl) ? 1u : 0u;
+#pragma unroll
+            for (int j = 0; j < E; ++j) { const float y = __shfl_xor_sync(0xffffffffu, x[j], dl); x[j] = fadd(y, fneg_if(x[j], up)); }
+        }
+        // Bank-conflict-free 1-barrier 4-warp exchange (exact h=32*E then h=64*E IEEE RNE order, 0 extra SMEM).
+        const int b = tid >> 7, bt = tid & 127, lw = bt >> 5;
+        float* bsm = sm + b * BS;
+#pragma unroll
+        for (int j = 0; j < E; ++j) bsm[j * 128 + bt] = x[j];
+        rbar(nt);
+#pragma unroll
+        for (int j = 0; j < E; ++j) {
+            const float v0 = bsm[j * 128 + lane];
+            const float v1 = bsm[j * 128 + lane + 32];
+            const float v2 = bsm[j * 128 + lane + 64];
+            const float v3 = bsm[j * 128 + lane + 96];
+            const float a = (lw & 1) ? fsub(v0, v1) : fadd(v0, v1);
+            const float c = (lw & 1) ? fsub(v2, v3) : fadd(v2, v3);
+            x[j] = (lw & 2) ? fsub(a, c) : fadd(a, c);
+        }
+        return;
+    }
 #pragma unroll
     for (int h = 1; h < BS; h <<= 1) {
         if (h < E) {

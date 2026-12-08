@@ -28,7 +28,7 @@ __host__ __device__ constexpr int narrow_smem(int nt) { return NARROW_WARPS * 8 
 
 // One warp: block blk's k-tiles kt0, kt0 + kstep, .. < kt1 for NT n8 token tiles, P tiles in flight (register ring);
 template <class Dec, int NT, int P>
-FQ_DEV void narrow_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red) {
+FQ_DEV void narrow_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane, int* red, bool pdl_wait_first = false) {
     constexpr int W = Dec::WORDS, WCH = W / 4;
     const int g = lane >> 2, t = lane & 3;
     int acc[FJ][NT][4];
@@ -38,24 +38,36 @@ FQ_DEV void narrow_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kst
         for (int n = 0; n < NT; ++n)
 #pragma unroll
             for (int r = 0; r < 4; ++r) acc[j][n][r] = 0;
-    const int8_t* xp[NT];   // empty token slots read the zero row (unconditional loads)
-#pragma unroll
-    for (int n = 0; n < NT; ++n) {
-        const int slot = 8 * n + g;
-        xp[n] = slot < nt ? s.xq + size_t(s.tok_in ? s.tok_in[slot] : slot) * s.ldx + 16 * t : fq_zero_x + 16 * t;
-    }
     uint32_t wd[P][W];
     uint4 bq[P][NT];
     const uint4* wp = reinterpret_cast<const uint4*>(s.w) + size_t(blk) * s.kt * WCH * 32 + lane;
-    auto load = [&](int kt, uint32_t (&w)[W], uint4 (&b)[NT]) {
+    auto load_w = [&](int kt, uint32_t (&w)[W]) {
         const uint4* p = wp + size_t(kt) * WCH * 32;
 #pragma unroll
         for (int c = 0; c < WCH; ++c) {
             const uint4 v = ldg_stream16(p + c * 32);
             w[4 * c] = v.x; w[4 * c + 1] = v.y; w[4 * c + 2] = v.z; w[4 * c + 3] = v.w;
         }
+    };
+#pragma unroll
+    for (int i = 0; i + 1 < P; ++i)
+        if (kt0 + i * kstep < kt1) load_w(kt0 + i * kstep, wd[i]);
+    if (pdl_wait_first) fitq_pdl_wait();
+    const int* tok_in_p = s.tok_in ? fitq_pdl_dep(s.tok_in) : nullptr;
+    const int8_t* xq_p = fitq_pdl_dep(s.xq);
+    const int8_t* xp[NT];   // empty token slots read the zero row (unconditional loads)
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int slot = 8 * n + g;
+        xp[n] = slot < nt ? xq_p + size_t(tok_in_p ? tok_in_p[slot] : slot) * s.ldx + 16 * t : fq_zero_x + 16 * t;
+    }
+    auto load_x = [&](int kt, uint4 (&b)[NT]) {
 #pragma unroll
         for (int n = 0; n < NT; ++n) b[n] = ldg_b16(xp[n] + kt * KSPAN);
+    };
+    auto load = [&](int kt, uint32_t (&w)[W], uint4 (&b)[NT]) {
+        load_w(kt, w);
+        load_x(kt, b);
     };
     auto compute = [&](const uint32_t (&w)[W], const uint4 (&b)[NT]) {
 #pragma unroll
@@ -70,7 +82,7 @@ FQ_DEV void narrow_warp(const Seg& s, int nt, int blk, int kt0, int kt1, int kst
     };
 #pragma unroll
     for (int i = 0; i + 1 < P; ++i)
-        if (kt0 + i * kstep < kt1) load(kt0 + i * kstep, wd[i], bq[i]);
+        if (kt0 + i * kstep < kt1) load_x(kt0 + i * kstep, bq[i]);
 #pragma unroll 1
     for (int kt = kt0; kt < kt1; kt += P * kstep) {
 #pragma unroll
@@ -149,14 +161,15 @@ FQ_DEV void narrow_end(const Seg& s, int nt, int blk, int ks, const int* red, un
 
 // One unit (128-row block x K split ks of nks) by the scope's WPC warps.
 template <class Dec, int VAR, int NT, int WPC, class Scope>
-FQ_DEV void narrow_unit(const Seg& s, int nt, int lu, int* red, unsigned* flag, int h) {
+FQ_DEV void narrow_unit(const Seg& s, int nt, int lu, int* red, unsigned* flag, int h, bool pdl_wait_first = false, bool pdl_launch_last = false) {
     constexpr int PL = 8 * NT * RSTR;
     const auto tid = Scope::tid();
     const int w = tid >> 5, lane = tid & 31;
     const int ks = lu % s.nks, blk = lu / s.nks;
     const int kt0 = ks * s.kts, kt1 = min(s.kt, kt0 + s.kts);
     NARROW_PROBE(1);
-    narrow_warp<Dec, NT, NARROW_RING>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL);
+    narrow_warp<Dec, NT, NARROW_RING>(s, nt, blk, kt0 + w, kt1, WPC, lane, red + w * PL, pdl_wait_first);
+    if (pdl_launch_last) fitq_pdl_launch();
     Scope::sync(h);
     NARROW_PROBE(2);
     narrow_end<VAR, NT, WPC, Scope>(s, nt, blk, ks, red, flag, h);
@@ -168,11 +181,14 @@ template <class Dec, int VAR, int NT>
 FQ_DEV void narrow_walk(const Seg& g, int rows, int* red, unsigned* flag, int h) {
     const int nt = rows > 0 ? rows : g.ntok, end = g.unit0 + g.units;
     if (g.kts >= NARROW_CTA_KTS) {
-        for (int u = dealt(g.unit0, blockIdx.x, gridDim.x); u < end; u += gridDim.x)
-            narrow_unit<Dec, VAR, NT, NARROW_WARPS, CtaScope>(g, nt, u - g.unit0, red, flag, 0);
+        const int u0 = dealt(g.unit0, blockIdx.x, gridDim.x);
+        for (int u = u0; u < end; u += gridDim.x)
+            narrow_unit<Dec, VAR, NT, NARROW_WARPS, CtaScope>(g, nt, u - g.unit0, red, flag, 0, u == u0, u + int(gridDim.x) >= end);
     } else {
-        for (int u = dealt(g.unit0, blockIdx.x + h * gridDim.x, 2 * gridDim.x); u < end; u += 2 * gridDim.x)
-            narrow_unit<Dec, VAR, NT, NARROW_WARPS / 2, HalfScope>(g, nt, u - g.unit0, red + h * (NARROW_WARPS / 2) * 8 * NT * RSTR, flag + 1 + h, h);
+        const int step = 2 * int(gridDim.x);
+        const int u0 = dealt(g.unit0, blockIdx.x + h * gridDim.x, step);
+        for (int u = u0; u < end; u += step)
+            narrow_unit<Dec, VAR, NT, NARROW_WARPS / 2, HalfScope>(g, nt, u - g.unit0, red + h * (NARROW_WARPS / 2) * 8 * NT * RSTR, flag + 1 + h, h, u == u0, u + step >= end);
     }
 }
 
