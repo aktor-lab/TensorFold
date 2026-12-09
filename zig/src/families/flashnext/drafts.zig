@@ -62,11 +62,11 @@ pub fn copyDrafts(hist: []const u32, min: usize, out: []u32) usize {
 /// Modeled on Basalt's SuffixDrafter: lives strictly on one active Lane, seeded only from that request's tokens, and
 /// freed when the Lane closes.
 pub const SuffixIndex = struct {
-    pub const WAYS: usize = 8;
+    pub const WAYS: usize = 16;
     pub const LONG_ORDER: usize = 8;
     pub const FIRST_CAP: usize = 1 << 11;
-    pub const DEFAULT_MIN_MATCH: usize = 4;
-    pub const DEFAULT_MAX_MATCH: usize = 32;
+    pub const DEFAULT_MIN_MATCH: usize = 6;
+    pub const DEFAULT_MAX_MATCH: usize = 128;
     pub const DEFAULT_CAPACITY_TOKENS: usize = 1 << 18;
     const LONG_BIT: u32 = 1 << 31;
 
@@ -303,8 +303,8 @@ pub const SuffixIndex = struct {
 
 /// Empirical bucketed suffix-vs-DFlash2 arbitration policy (strictly per-request, modeled on Basalt DraftPolicy).
 pub const SuffixPolicy = struct {
-    pub const BUCKETS: usize = 4;
-    const PRIOR_Q = [BUCKETS]f64{ 0.75, 0.88, 0.95, 0.97 };
+    pub const BUCKETS: usize = 5;
+    const PRIOR_Q = [BUCKETS]f64{ 0.72, 0.88, 0.95, 0.97, 0.985 };
     const PRIOR_N: f64 = 4.0;
     const DECAY: f64 = 0.97;
     const MARGIN: f64 = 0.03;
@@ -317,7 +317,8 @@ pub const SuffixPolicy = struct {
         if (match_len < 6) return 0;
         if (match_len < 12) return 1;
         if (match_len < 24) return 2;
-        return 3;
+        if (match_len < 48) return 3;
+        return 4;
     }
 
     pub fn lookupRate(self: *const SuffixPolicy, match_len: usize) f64 {
@@ -435,6 +436,36 @@ test "SuffixPolicy: strong matches beat DFlash2, repeated misses adapt bucket do
     for (0..6) |_| pol.observe(4, 4, 0);
     try std.testing.expect(pol.lookupRate(4) < 0.45);
     try std.testing.expectEqual(@as(usize, 0), pol.chooseSuffixLen(4, 8, 0.035, 2.0, 5.0, 1));
+}
+
+test "SuffixIndex: 128-token horizon and 16-way slots disambiguate repeated structured blocks" {
+    const gpa = std.testing.allocator;
+    var idx = try SuffixIndex.init(gpa, SuffixIndex.DEFAULT_MIN_MATCH, SuffixIndex.DEFAULT_MAX_MATCH, 8192);
+    defer idx.deinit(gpa);
+
+    var hist: std.ArrayList(u32) = .empty;
+    defer hist.deinit(gpa);
+    // 10 repeated blocks: unique id token + 48 identical boilerplate tokens + unique next-block marker.
+    for (0..10) |b| {
+        try hist.append(gpa, @intCast(1000 + b));
+        for (0..48) |t| try hist.append(gpa, @intCast(2000 + t));
+        try hist.append(gpa, @intCast(3000 + b));
+    }
+    // Query with block 1's unique id + the 48 identical boilerplate tokens: must match block 1 (not block 9!).
+    try hist.append(gpa, 1001);
+    for (0..48) |t| try hist.append(gpa, @intCast(2000 + t));
+    try idx.sync(gpa, hist.items);
+
+    var out: [4]u32 = undefined;
+    const prop = idx.propose(&out);
+    try std.testing.expectEqual(@as(usize, 49), prop.match_len);
+    try std.testing.expectEqual(@as(u32, 3001), out[0]);
+
+    // 5-token coincidental match is rejected under DEFAULT_MIN_MATCH = 6.
+    idx.reset();
+    try idx.sync(gpa, &.{ 10, 11, 12, 13, 14, 99, 10, 11, 12, 13, 14 });
+    const short_prop = idx.propose(&out);
+    try std.testing.expectEqual(@as(usize, 0), short_prop.count);
 }
 
 test {
