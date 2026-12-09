@@ -253,7 +253,10 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
     const ul = Kit.fedLaunch(ut, fg_up.d, fg_up.rot_in);
     const feed: ?g_feed.HcFeed = if (ul) |l| .{ .isign = l.isign, .xq = kit.x.xq, .ldq = @intCast(kit.x.ldx), .xamax = kit.x.amax, .xsum = kit.x.sum } else null;
     try g.hcReduceActFitq(pass.stream, kit.ybf, hc_w.n_down, tcol, tail, tsk, tn, s.act, s.xs_act, inj_ptr, n, streams, hc_low, hc_w.has_inj, feed);
-    if (ul) |l| try kit.runFed(pass.stream, l, n) else try kit.run(pass.stream, ut, s.act, n);
+    if (ul) |l| {
+        if (try kit.tryRunFedHcUpMix(pass.stream, l, s.norm, s.mixed, s.xsm, n, hc_dims, streams)) return;
+        try kit.runFed(pass.stream, l, n);
+    } else try kit.run(pass.stream, ut, s.act, n);
     try pass.tri.hcDenseMix(s.hc_up, s.norm, s.mixed, s.xsm, n, hc_dims, streams);
 }
 

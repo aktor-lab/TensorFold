@@ -122,6 +122,7 @@ pub const Kernels = struct {
     plain8_u1_grid: [2]u32,
     pre1c_w3_fns: [2]Function,
     pre_plain8_w3_fns: [2]Function,
+    pre_plain8_hc_up_mix_fn: Function,
     pre1c_sk_w3_fn: Function,
     pre_plain8_sk_w3_fn: Function,
     pre4_w3_fns: [3][2]Function,
@@ -152,6 +153,8 @@ pub const Kernels = struct {
             r.plain8_u1_fns[v] = p8u1;
             r.plain8_u1_grid[v] = sms * @max(try p8u1.occupancy(192, 0), 1);
         }
+        r.pre_plain8_hc_up_mix_fn = try pre_mod.function("tf_fitq_pre_plain8_hc_up_mix_d2048");
+        if (host.promptCompactFits(smem_optin)) try r.pre_plain8_hc_up_mix_fn.allowDynamicShared(41472);
         r.pre1c_sk_w3_fn = try pre_mod.function("tf_fitq_pre1c_sk_w3");
         r.pre_plain8_sk_w3_fn = try pre_mod.function("tf_fitq_pre_plain8_sk_w3");
         if (host.promptCompactFits(smem_optin)) {
@@ -331,6 +334,18 @@ pub const Kernels = struct {
 
     pub fn launchPlain8Direct(r: *const Kernels, s: Stream, v: usize, grid: u32, a: *launch.Args) !void {
         try launch.launch(r.pre_plain8_w3_fns[v], .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = 49152 }, s, a);
+    }
+
+    pub fn launchPlain8HcUpMix(r: *const Kernels, s: Stream, segs: u64, norm: u64, mixed: u64, xsm: u64, rows: u32) !void {
+        const ntb = (rows + 63) / 64;
+        const grid: u32 = 16 * ntb;
+        var a: launch.Args = .{};
+        a.add(segs);
+        a.add(norm);
+        a.add(mixed);
+        a.add(xsm);
+        a.add(@as(i32, @intCast(rows)));
+        try launch.launch(r.pre_plain8_hc_up_mix_fn, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = 41472 }, s, &a);
     }
 
     pub fn launchPre1cW3(r: *const Kernels, s: Stream, v: usize, grid: u32, a: *launch.Args) !void {

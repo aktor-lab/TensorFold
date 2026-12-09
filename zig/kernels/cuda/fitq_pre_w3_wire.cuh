@@ -19,6 +19,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_direct_w
     const tf_fitq::Seg* segs, int nseg, int rows) {
     tf_fitq::gpre_dense_w3_2x4_body<tf_fitq::V_ACC, true>(segs, nseg, rows, nullptr, 0);
 }
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre_plain8_hc_up_mix_d2048(
+    const tf_fitq::Seg* segs, const uint16_t* norm, uint16_t* mixed, float* xsm, int rows) {
+    tf_fitq::gpre_plain8_hc_up_mix_d2048_body(segs, norm, mixed, xsm, rows);
+}
 
 // ===== Dense Narrow-N / Large-K Split-K (non-atomic int4 slices, 48 KiB, occ=2) =====
 extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_pre1c_sk_w3(

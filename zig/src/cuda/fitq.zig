@@ -475,6 +475,12 @@ pub const Kernels = struct {
     pub fn promptSums(k: *const Kernels, s: Stream, code: Code, segs: u64, nseg: u32, blocks: u32, rows: u32) !void { return k.promptVar(s, code, segs, nseg, blocks, rows, 1, false); }
     pub fn promptCompact(k: *const Kernels, s: Stream, code: Code, segs: u64, nseg: u32, blocks: u32, rows: u32) !void { return k.promptVar(s, code, segs, nseg, blocks, rows, 0, true); }
     pub fn promptCompactSums(k: *const Kernels, s: Stream, code: Code, segs: u64, nseg: u32, blocks: u32, rows: u32) !void { return k.promptVar(s, code, segs, nseg, blocks, rows, 1, true); }
+    pub fn promptPlain8HcUpMix(k: *const Kernels, s: Stream, segs: u64, norm: u64, mixed: u64, xsm: u64, rows: u32) !void {
+        if (rows == 0) return;
+        if (segs % 8 != 0) return error.FitqShape;
+        if (!k.promptCompactFits()) return error.FitqPromptNeedsSm80;
+        return k.p5k.rfk.launchPlain8HcUpMix(s, segs, norm, mixed, xsm, rows);
+    }
 
     fn promptVar(k: *const Kernels, s: Stream, code: Code, segs: u64, nseg: u32, blocks: u32, rows: u32, v: usize, compact: bool) !void {
         if (nseg == 0 or rows == 0) return;

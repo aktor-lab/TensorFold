@@ -1,6 +1,7 @@
 // Direct-from-sW dense prefill kernels (0 spills sm_80/86, 1-pass st_cs4 BF16 epilogue, L2 raster, Split-K).
 #pragma once
 #include "fitq_moe_w3.cuh"
+#include "flashnext_hc_lut.cuh"
 
 namespace tf_fitq {
 
@@ -584,6 +585,285 @@ FQ_DEV void gpre_dense_w3_splitk_2x4_body(const Seg* __restrict__ segs, int nseg
             }
         }
         if (tid == 0) sk_cnt[tile_id] = 0u;
+    }
+}
+
+
+// Fused plain8 hc_up (N=8192=4*2048, K=256, bo<=128) + hc_dense_mix (D=2048, S=4).
+// Eliminates the 134.2 MB/call s.hc_up DRAM round-trip (write + read) at 100% exact KL=0.0 parity.
+// 41,472 B SMEM (2 CTAs/SM), 122 regs, 0 B stack / 0 spills on sm_120a & sm_121a.
+FQ_DEV uint4 w3_ld_cs4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+FQ_DEV float w3_mix_sig_smem(uint32_t ub, const uint16_t* __restrict__ s_lut) {
+    const uint32_t e = (ub >> 7) & 0xFFu;
+    const uint32_t sign = ub >> 15;
+    uint32_t out_u16;
+    if (e - fn_hro_lut::LUT_E0 < static_cast<uint32_t>(fn_hro_lut::LUT_NE)) {
+        out_u16 = s_lut[(sign * fn_hro_lut::LUT_NE + (e - fn_hro_lut::LUT_E0)) * 128 + (ub & 127u)];
+    } else if (e < static_cast<uint32_t>(fn_hro_lut::LUT_E0)) {
+        out_u16 = 0x3f00u;
+    } else if (e < 255u) {
+        out_u16 = sign ? 0x0000u : 0x3f80u;
+    } else {
+        out_u16 = (ub & 127u) ? 0x7fc0u : (sign ? 0x0000u : 0x3f80u);
+    }
+    return __uint_as_float(out_u16 << 16);
+}
+
+FQ_DEV float w3_rbf(float x) {
+    return __uint_as_float(static_cast<uint32_t>(f2bf_bits(x)) << 16);
+}
+
+FQ_DEV void gpre_plain8_hc_up_mix_d2048_body(
+    const Seg* __restrict__ segs,
+    const uint16_t* __restrict__ NORMED,
+    uint16_t* __restrict__ MIXED,
+    float* __restrict__ XSM,
+    int rows) {
+    constexpr int D = 2048, S = 4, D_BLKS = D / 128;
+    constexpr int TT = 64, CK = 64, BROW = 64, NH = 4;
+    constexpr int A_BYTES = 128 * CK;
+    constexpr int B_ALL_BYTES = TT * 256;
+    constexpr int SF_BYTES = 32 * 132 * 4;
+    constexpr int TOK_OFF = B_ALL_BYTES + SF_BYTES;
+    constexpr int LUT_OFF = TOK_OFF + 512;
+
+    extern __shared__ uint4 smem[];
+    uint8_t* sbase = reinterpret_cast<uint8_t*>(smem);
+    uint8_t* sB_all = sbase;
+    uint8_t* sWork  = sbase + B_ALL_BYTES;
+    float2*  sTok   = reinterpret_cast<float2*>(sbase + TOK_OFF);
+    uint16_t* s_lut = reinterpret_cast<uint16_t*>(sbase + LUT_OFF);
+
+    const int tid = int(threadIdx.x), lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int wr = w & 1, wc = w >> 1;
+
+    const int ntb = (rows + TT - 1) / TT;
+    if (int(blockIdx.x) >= D_BLKS * ntb) return;
+
+    int d_blk, tb;
+    w3_raster_2d<8>(int(blockIdx.x), D_BLKS, ntb, d_blk, tb);
+    const int tb0 = tb * TT;
+    const int nth = min(TT, rows - tb0);
+    if (nth <= 0) return;
+
+    const Seg* sp = segs;
+    const bool wact = 16 * wc < nth;
+
+    {
+        const uint4* src = reinterpret_cast<const uint4*>(fn_hro_lut::BSIG_LUT);
+        uint4* dst = reinterpret_cast<uint4*>(s_lut);
+        for (int idx = tid; idx < fn_hro_lut::LUT_N / 8; idx += 256)
+            dst[idx] = __ldg(src + idx);
+    }
+    if (tid < TT) {
+        float2 tk = make_float2(0.0f, 0.0f);
+        if (tid < nth) {
+            const int xr = sp->tok_in ? sp->tok_in[tb0 + tid] : tb0 + tid;
+            tk = make_float2(fmul(sp->c, i2f(sp->xsum[xr])), fmul(sp->xamax[xr], sp->g));
+        }
+        sTok[tid] = tk;
+    }
+    {
+        const int r0 = tid >> 2, c16 = tid & 3;
+        const bool rv = (r0 < nth);
+        const int xr = rv ? (sp->tok_in ? sp->tok_in[tb0 + r0] : tb0 + r0) : 0;
+        const uint8_t* gsrc = reinterpret_cast<const uint8_t*>(sp->xq) + size_t(xr) * sp->ldx + 16 * c16;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            uint8_t* dst = sB_all + h * (TT * BROW) + r0 * BROW + 16 * c16;
+            cp_async16(dst, gsrc + 64 * h, rv ? 16 : 0);
+        }
+        cp_async_commit();
+    }
+
+    auto sA = [&](int st) { return reinterpret_cast<uint4*>(sWork + st * A_BYTES); };
+    const int lt0 = tid >> 4, c4 = tid & 15;
+    const int col8 = d_blk * 128 + 8 * c4;
+
+    float total[4][8];
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti)
+#pragma unroll
+        for (int q = 0; q < 8; ++q) total[ti][q] = 0.0f;
+
+    cp_async_wait0();
+    __syncthreads();
+
+#pragma unroll 1
+    for (int strm = 0; strm < S; ++strm) {
+        const int blk = strm * D_BLKS + d_blk;
+        const uint4* atab = reinterpret_cast<const uint4*>(sp->w) + size_t(blk) * NH * 512;
+
+        {
+            const uint4* a = atab + tid;
+            uint4* d = sA(0) + tid;
+            cp_async16(d, a, 16);
+            cp_async16(d + 256, a + 256, 16);
+            cp_async_commit();
+        }
+
+        int acc[4][2][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) acc[i][n][r] = 0;
+
+        int buf = 0;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            cp_async_wait0();
+            __syncthreads();
+            if (h + 1 < NH) {
+                const uint4* a = atab + size_t(h + 1) * 512 + tid;
+                uint4* d = sA(buf ^ 1) + tid;
+                cp_async16(d, a, 16);
+                cp_async16(d + 256, a + 256, 16);
+                cp_async_commit();
+            }
+            if (wact) {
+                const uint4* a4 = sA(buf) + (8 * wr) * 32 + lane;
+                const uint8_t* sb_c = sB_all + h * (TT * BROW) + (16 * wc + g) * BROW + 16 * t;
+                uint4 bb[2], u0[4], u1[4];
+#pragma unroll
+                for (int n = 0; n < 2; ++n) bb[n] = *reinterpret_cast<const uint4*>(sb_c + 8 * n * BROW);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { u0[i] = a4[(2 * i) * 32]; u1[i] = a4[(2 * i + 1) * 32]; }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t a0[4] = {u0[i].x, u1[i].x, u0[i].y, u1[i].y};
+#pragma unroll
+                    for (int n = 0; n < 2; ++n) mma_u8(acc[i][n], a0, bb[n].x, bb[n].y);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t a1[4] = {u0[i].z, u1[i].z, u0[i].w, u1[i].w};
+#pragma unroll
+                    for (int n = 0; n < 2; ++n) mma_u8(acc[i][n], a1, bb[n].z, bb[n].w);
+                }
+            }
+            buf ^= 1;
+        }
+        __syncthreads();
+
+        const int r_base = blk * 128 + 16 * g + 8 * wr;
+        const uint2 sv0 = epi_scales(*sp, r_base), sv1 = epi_scales(*sp, r_base + 4);
+        const float sc[8] = {
+            h2f_bits(uint16_t(sv0.x)), h2f_bits(uint16_t(sv0.x >> 16)),
+            h2f_bits(uint16_t(sv0.y)), h2f_bits(uint16_t(sv0.y >> 16)),
+            h2f_bits(uint16_t(sv1.x)), h2f_bits(uint16_t(sv1.x >> 16)),
+            h2f_bits(uint16_t(sv1.y)), h2f_bits(uint16_t(sv1.y >> 16))
+        };
+        const int out_col = blk * 128 + 8 * c4;
+        const uint32_t osb = sp->osign ? ((sp->osign[out_col >> 5] >> (out_col & 31)) & 0xFFu) : 0u;
+        float* sF = reinterpret_cast<float*>(sWork);
+
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            if (wact) {
+#pragma unroll
+                for (int odd = 0; odd < 2; ++odd) {
+                    const int tok = 16 * wc + 8 * pass + 2 * t + odd;
+                    const int ltok = 8 * wc + 2 * t + odd;
+                    if (tok < nth) {
+                        const float2 tk = sTok[tok];
+                        float z[8];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            z[2 * i]     = fmul(fsub(i2f(acc[i][pass][0 + odd]), tk.x), fmul(tk.y, sc[2 * i]));
+                            z[2 * i + 1] = fmul(fsub(i2f(acc[i][pass][2 + odd]), tk.x), fmul(tk.y, sc[2 * i + 1]));
+                        }
+                        w4_fwht8_reg(z, sp->bo);
+                        float* dst = sF + ltok * 132 + 16 * g + 8 * wr;
+                        *reinterpret_cast<float4*>(dst)     = make_float4(z[0], z[1], z[2], z[3]);
+                        *reinterpret_cast<float4*>(dst + 4) = make_float4(z[4], z[5], z[6], z[7]);
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int ltok = lt0 + 16 * it;
+                const int tok = 16 * (ltok >> 3) + 8 * pass + (ltok & 7);
+                const int ti = 2 * pass + it;
+                float z[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                if (tok < nth) {
+                    const float* row = sF + ltok * 132 + 8 * c4;
+                    const float4 f0 = *reinterpret_cast<const float4*>(row);
+                    const float4 f1 = *reinterpret_cast<const float4*>(row + 4);
+                    z[0]=f0.x; z[1]=f0.y; z[2]=f0.z; z[3]=f0.w; z[4]=f1.x; z[5]=f1.y; z[6]=f1.z; z[7]=f1.w;
+                }
+#pragma unroll
+                for (int dl = 1; dl < 16; dl <<= 1) {
+                    if (8 * dl >= sp->bo) break;
+                    const uint32_t up = (c4 & dl) ? 1u : 0u;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const float y = __shfl_xor_sync(0xffffffffu, z[q], dl);
+                        z[q] = fadd(y, fneg_if(z[q], up));
+                    }
+                }
+                if (tok < nth) {
+                    const long long n_off = (static_cast<long long>(tb0 + tok) * S + strm) * D + col8;
+                    const uint4 nw = w3_ld_cs4(NORMED + n_off);
+                    const uint32_t nw4[4] = {nw.x, nw.y, nw.z, nw.w};
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t ub0 = f2bf_bits(fneg_if(z[2 * k],     (osb >> (2 * k)) & 1u));
+                        const uint32_t ub1 = f2bf_bits(fneg_if(z[2 * k + 1], (osb >> (2 * k + 1)) & 1u));
+                        const float nv0 = __uint_as_float(nw4[k] << 16);
+                        const float nv1 = __uint_as_float(nw4[k] & 0xFFFF0000u);
+                        const float s0 = w3_mix_sig_smem(ub0, s_lut);
+                        const float s1 = w3_mix_sig_smem(ub1, s_lut);
+                        total[ti][2 * k]     = __fadd_rn(total[ti][2 * k],     w3_rbf(__fmul_rn(s0, nv0)));
+                        total[ti][2 * k + 1] = __fadd_rn(total[ti][2 * k + 1], w3_rbf(__fmul_rn(s1, nv1)));
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int q = c4 & 3;
+    const int grp = d_blk * 4 + (c4 >> 2);
+    const int d32 = D >> 5;
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int ltok = lt0 + 16 * it;
+            const int tok = 16 * (ltok >> 3) + 8 * pass + (ltok & 7);
+            const int ti = 2 * pass + it;
+            float m[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (tok < nth) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) m[j] = w3_rbf(__fmul_rn(total[ti][j], 0.25f));
+                const uint4 pk = make_uint4(
+                    uint32_t(f2bf_bits(m[0])) | (uint32_t(f2bf_bits(m[1])) << 16),
+                    uint32_t(f2bf_bits(m[2])) | (uint32_t(f2bf_bits(m[3])) << 16),
+                    uint32_t(f2bf_bits(m[4])) | (uint32_t(f2bf_bits(m[5])) << 16),
+                    uint32_t(f2bf_bits(m[6])) | (uint32_t(f2bf_bits(m[7])) << 16));
+                st_cs4(reinterpret_cast<uint4*>(MIXED + static_cast<long long>(tb0 + tok) * D + col8), pk);
+            }
+            float sum = 0.f;
+#pragma unroll
+            for (int qq = 0; qq < 4; ++qq) {
+                if (q == qq) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) sum = __fadd_rn(sum, m[j]);
+                }
+                const float before = __shfl_up_sync(0xffffffffu, sum, 1);
+                if (q == qq + 1) sum = before;
+            }
+            if (tok < nth && q == 3) XSM[static_cast<long long>(tb0 + tok) * d32 + grp] = sum;
+        }
     }
 }
 

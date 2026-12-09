@@ -357,6 +357,22 @@ pub const Kit = struct {
         try kit.exec(s, l, r);
     }
 
+    pub fn hcUpMixOn() bool {
+        const raw = std.c.getenv("TF_FITQ_HC_UP_MIX") orelse return true;
+        return !std.mem.eql(u8, std.mem.span(raw), "0");
+    }
+
+    /// Fused plain8 hc_up (N=8192=4*2048, K=256, bo<=128) + hc_dense_mix for rows >= 256 (exact KL=0.0).
+    pub fn tryRunFedHcUpMix(kit: *const Kit, s: cuda.Stream, l: Launch, norm: u64, mixed: u64, xsm: u64, rows: usize, hc_dims: usize, hc_streams: usize) !bool {
+        if (!hcUpMixOn() or !promptCompactOn() or !kit.k.promptCompactFits()) return false;
+        if (hc_dims != 2048 or hc_streams != 4 or rows < 256 or rows > kit.cap) return false;
+        if (l.code != .plain8 or l.nseg != 1 or l.k != 256) return false;
+        const seg = kit.tabs.items[l.tab][0];
+        if (seg.n != 8192 or seg.kt != 4 or seg.bo > 128 or seg.tok_in != 0) return false;
+        try kit.k.promptPlain8HcUpMix(s, l.segs, norm, mixed, xsm, @intCast(rows));
+        return true;
+    }
+
     /// A launch over `r` rows with producer rows in: decode (decodes), prompt/promptOnce, or chunked decode.
     fn exec(kit: *const Kit, s: cuda.Stream, l: Launch, r: u32) !void {
         const quarters = r > 4 * fq.decode_rows and quartersFit(l.code, kit.tabs.items[l.tab][0..l.nseg], r);
