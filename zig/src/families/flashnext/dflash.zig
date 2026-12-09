@@ -67,6 +67,8 @@ pub const Kernels = struct {
     top16_lse_part: cuda.Function,
     top16_lse_merge: cuda.Function,
     select: cuda.Function,
+    gather_taps: cuda.Function,
+    select_tree: cuda.Function,
     rmsnorm: cuda.Function,
     rmsnorm_pred: cuda.Function,
     rmsnorm_pred_k: cuda.Function,
@@ -140,7 +142,20 @@ pub const Slot = struct {
     }
 };
 /// One stream's request: `n` rows of its last verify into its context first (0: none), its anchor at `pos`, its drafts.
-pub const Req = struct { slot: *Slot, pos: i64, n: usize, anchor: u32, propose: bool = true, depth: u8 = BLOCK - 1, out: *[BLOCK - 1]u32, probs: *[BLOCK - 1]f64 };
+pub const Req = struct {
+    slot: *Slot,
+    pos: i64,
+    n: usize,
+    anchor: u32,
+    propose: bool = true,
+    depth: u8 = BLOCK - 1,
+    out: *[BLOCK - 1]u32,
+    probs: *[BLOCK - 1]f64,
+    path: ?[]const u32 = null,
+    tree_nodes: u8 = 0,
+    tree_branch: u8 = 4,
+    tree_out: ?*[15]@import("cuda_tree.zig").NodeOut = null,
+};
 /// A round's requests sorted: their kept rows as context runs, and those that propose, in order.
 pub const Sorted = struct { runs: []const Run, active: []const Req };
 /// Each request's kept rows still in taps_step (written in round `rounds`) as a run, else its context restarts at its
@@ -159,7 +174,7 @@ pub fn sort(tap_bytes: usize, rounds: u64, taps_step: u64, reqs: []const Req, ru
             lost.* += 1;
             continue;
         }
-        runs[nr] = .{ .ring = s.ring.ptr, .taps = taps_step + s.v_row0 * tap_bytes, .n = q.n, .pos0 = s.v_pos0 };
+        runs[nr] = .{ .ring = s.ring.ptr, .taps = taps_step + s.v_row0 * tap_bytes, .n = q.n, .pos0 = s.v_pos0, .path = q.path, .row0 = s.v_row0 };
         nr += 1;
     }
     return .{ .runs = runs[0..nr], .active = active[0..na] };
@@ -183,8 +198,8 @@ pub const Exchange = struct {
     gather: *const fn (ctx: *anyopaque, mine: u64, all: u64, n: usize, stream: cuda.abi.Stream) anyerror!void,
     check: *const fn (ctx: *anyopaque) anyerror!void,
 };
-/// Context runs: `n` tap rows at `taps` (consecutive), positions pos0.., into `ring`.
-pub const Run = struct { ring: u64, taps: u64, n: usize, pos0: i64 };
+/// Context runs: `n` tap rows at `taps` (consecutive, or indexed by `path`), positions pos0.., into `ring`.
+pub const Run = struct { ring: u64, taps: u64, n: usize, pos0: i64, path: ?[]const u32 = null, row0: usize = 0 };
 /// Data-parallel stream partition across 2 ranks for `S` active streams in blockPass:
 pub const Split = struct { off: usize, count: usize, half: usize, dp: bool };
 pub fn splitStreams(world: usize, rank: usize, S: usize, dp_ok: bool) Split {
@@ -312,6 +327,7 @@ pub const Drafter = struct {
     plse: u64 = 0,
     tail_lse: u64 = 0,
     sel_out: u64 = 0,
+    tap_path: u64 = 0,
     pacc: u64 = 0,
     // host tables
     h_ids: [MAX_M]i32 = undefined,
@@ -434,7 +450,12 @@ pub const Drafter = struct {
         for (runs) |r| n += r.n;
         if (n == 0) return;
         if (n > MAX_CTX) return error.DrafterContextTooWide;
-        if (overlapOptOn() and runs.len <= MAX_S) {
+        var any_path = false;
+        for (runs) |r| if (r.path) |pt| if (!@import("cuda_tree.zig").isPrefixPath(pt)) {
+            any_path = true;
+            break;
+        };
+        if (overlapOptOn() and runs.len <= MAX_S and !any_path) {
             var spans: [MAX_S]CopySpan = undefined;
             for (coalesceRuns(dr.config.tapBytes(), runs, &spans)) |sp| {
                 try block.copy(stream, dr.cin + sp.dst_row * dr.config.tapBytes(), sp.taps, sp.n * dr.config.tapBytes());
@@ -458,8 +479,15 @@ pub const Drafter = struct {
             return;
         }
         var row: usize = 0;
+        const tb = dr.config.tapBytes();
         for (runs) |r| {
-            try block.copy(stream, dr.cin + row * dr.config.tapBytes(), r.taps, r.n * dr.config.tapBytes());
+            if (r.path) |pt| {
+                for (pt[0..r.n], 0..) |src_r, j| {
+                    try block.copy(stream, dr.cin + (row + j) * tb, r.taps + @as(usize, src_r) * tb, tb);
+                }
+            } else {
+                try block.copy(stream, dr.cin + row * tb, r.taps, r.n * tb);
+            }
             for (0..r.n) |j| {
                 dr.h_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
                 dr.h_crings[row + j] = r.ring;
@@ -480,6 +508,7 @@ pub const Drafter = struct {
         gbytes: usize = 0,
         gpu_selected: bool = false,
         banded_mask: u64 = 0,
+        tree_nodes: usize = 0,
     };
 
     fn cpuSelectForced() bool {
@@ -507,6 +536,9 @@ pub const Drafter = struct {
         for (sorted.runs) |r| n_ingest += r.n;
         if (active.len > 0 and dr.world == 1 and dr.pred_dev != 0 and dr.succ_dev != 0 and n_ingest <= 64 and !cpuSelectForced()) {
             const S = active.len;
+            const tree_mod = @import("cuda_tree.zig");
+            const tree_nodes: usize = if (S == 1 and active[0].tree_out != null) active[0].tree_nodes else 0;
+            const tree_branch: usize = if (tree_nodes > 0) active[0].tree_branch else 4;
             var p_rows: usize = 1;
             for (active, 0..) |q, i| {
                 noteMidVocab(&q.slot.mid_vocab_hits, q.anchor);
@@ -516,12 +548,34 @@ pub const Drafter = struct {
             }
             const M = S * (if (dr.head64) p_rows else BLOCK);
             const banded_mask = block.bandedMask(dr, e, M, active);
+            var any_nonprefix_path = false;
+            for (sorted.runs) |r| if (r.path) |pt| if (!tree_mod.isPrefixPath(pt)) {
+                any_nonprefix_path = true;
+                break;
+            };
+            const gather_taps = any_nonprefix_path and sorted.runs.len == 1 and n_ingest > 0 and n_ingest <= tree_mod.max_rows;
+            const tap_row0: u32 = if (gather_taps) @intCast(sorted.runs[0].row0) else 0;
             var spans: [MAX_S]CopySpan = undefined;
-            const coalesced = if (n_ingest > 0) coalesceRuns(dr.config.tapBytes(), sorted.runs, &spans) else spans[0..0];
-            const direct_taps = n_ingest == 0 or (coalesced.len == 1 and coalesced[0].taps == dr.taps_step);
-            if (n_ingest > 0 and !direct_taps) {
-                for (coalesced) |sp| {
-                    try block.copy(stream, dr.cin + sp.dst_row * dr.config.tapBytes(), sp.taps, sp.n * dr.config.tapBytes());
+            const coalesced = if (n_ingest > 0 and !any_nonprefix_path) coalesceRuns(dr.config.tapBytes(), sorted.runs, &spans) else spans[0..0];
+            const direct_taps = n_ingest == 0 or (!any_nonprefix_path and coalesced.len == 1 and coalesced[0].taps == dr.taps_step);
+            if (n_ingest > 0 and !direct_taps and !gather_taps) {
+                if (any_nonprefix_path) {
+                    const tb = dr.config.tapBytes();
+                    var dst_row: usize = 0;
+                    for (sorted.runs) |r| {
+                        if (r.path) |pt| {
+                            for (pt[0..r.n], 0..) |src_r, j| {
+                                try block.copy(stream, dr.cin + (dst_row + j) * tb, r.taps + @as(usize, src_r) * tb, tb);
+                            }
+                        } else {
+                            try block.copy(stream, dr.cin + dst_row * tb, r.taps, r.n * tb);
+                        }
+                        dst_row += r.n;
+                    }
+                } else {
+                    for (coalesced) |sp| {
+                        try block.copy(stream, dr.cin + sp.dst_row * dr.config.tapBytes(), sp.taps, sp.n * dr.config.tapBytes());
+                    }
                 }
             }
             if (dr.h_fused_ul == null) dr.h_fused_ul = try cuda.HostBuffer.alloc(dr.d, block.fused_ul_bytes);
@@ -538,6 +592,11 @@ pub const Drafter = struct {
                     }
                     row += r.n;
                 }
+                if (gather_taps) {
+                    const p_path: [*]i32 = @ptrCast(@alignCast(ul.ptr + block.fused_off_tap_path));
+                    const pt = sorted.runs[0].path.?;
+                    for (0..n_ingest) |j| p_path[j] = @intCast(pt[j]);
+                }
             }
             const my_m = S * BLOCK;
             @memcpy(ul[block.fused_off_ids..][0 .. my_m * 4], std.mem.sliceAsBytes(dr.h_ids[0..my_m]));
@@ -545,10 +604,15 @@ pub const Drafter = struct {
             @memcpy(ul[block.fused_off_rings..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_rings[0..S]));
             @memcpy(ul[block.fused_off_starts..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_starts[0..S]));
             @memcpy(ul[block.fused_off_froms..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_froms[0..S]));
-            try block.fusedDraftPass(dr, Tri, e, tri, S, p_rows, n_ingest, direct_taps, banded_mask);
+            try block.fusedDraftPass(dr, Tri, e, tri, S, p_rows, n_ingest, direct_taps, banded_mask, .{
+                .tree_nodes = @intCast(tree_nodes),
+                .tree_branch = @intCast(tree_branch),
+                .gather_taps = gather_taps,
+                .tap_row0 = tap_row0,
+            });
             if (dr.dl_done == null) dr.dl_done = try cuda.Event.init(dr.d, false);
             try dr.dl_done.?.record(stream);
-            return .{ .active = active, .M = M, .p_rows = p_rows, .gpu_selected = true, .banded_mask = banded_mask };
+            return .{ .active = active, .M = M, .p_rows = p_rows, .gpu_selected = true, .banded_mask = banded_mask, .tree_nodes = tree_nodes };
         }
         try dr.ingest(stream, sorted.runs);
         if (active.len == 0) return .{};
@@ -586,13 +650,20 @@ pub const Drafter = struct {
         if (p.active.len == 0) return;
         try dr.dl_done.?.synchronize();
         if (p.gpu_selected) {
-            const SelPair = extern struct { id: u32, prob: f32 };
-            const pairs: [*]const SelPair = @ptrCast(@alignCast(dr.h_sel_dl.?.bytes.ptr));
-            for (p.active, 0..) |q, i| {
-                const base = i * p.p_rows;
-                for (0..p.p_rows) |d| {
-                    q.out[d] = pairs[base + d].id;
-                    q.probs[d] = @as(f64, pairs[base + d].prob);
+            if (p.tree_nodes > 0) {
+                const NodeOut = @import("cuda_tree.zig").NodeOut;
+                const nodes: [*]const NodeOut = @ptrCast(@alignCast(dr.h_sel_dl.?.bytes.ptr));
+                const dst = p.active[0].tree_out.?;
+                for (0..p.tree_nodes) |i| dst[i] = nodes[i];
+            } else {
+                const SelPair = extern struct { id: u32, prob: f32 };
+                const pairs: [*]const SelPair = @ptrCast(@alignCast(dr.h_sel_dl.?.bytes.ptr));
+                for (p.active, 0..) |q, i| {
+                    const base = i * p.p_rows;
+                    for (0..p.p_rows) |d| {
+                        q.out[d] = pairs[base + d].id;
+                        q.probs[d] = @as(f64, pairs[base + d].prob);
+                    }
                 }
             }
         } else {

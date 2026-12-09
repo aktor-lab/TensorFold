@@ -96,6 +96,8 @@ pub const Hooks = struct {
     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
     /// TP2 halves sparse chunk: use `pos0`-invariant QSA score grid (`nb`) so graphs replay across chunk positions.
     sparse_pos_inv: bool = false,
+    /// Tree verification row-indexed parents (`parents[0] == -1`, `0 <= parents[r] < r`); null for linear chain.
+    tree_parents: ?[]const i32 = null,
 };
 
 /// Rows a layer's pending-row log holds.

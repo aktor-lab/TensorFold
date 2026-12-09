@@ -6,6 +6,7 @@ const lanes_draft = @import("cuda_lanes_draft.zig");
 const df = @import("dflash.zig");
 const df_frame = @import("dflash_frame.zig");
 const drafts = @import("drafts.zig");
+const tree_mod = @import("cuda_tree.zig");
 const be = lanes.backend;
 const fast = @import("cuda_window_fast.zig");
 const pipe_time = @import("cuda_fitq_pipe.zig");
@@ -133,12 +134,15 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
     var reqs: [df.MAX_S]df.Req = undefined;
     var outs: [df.MAX_S][df.BLOCK - 1]u32 = undefined;
     var probs: [df.MAX_S][df.BLOCK - 1]f64 = undefined;
+    var tree_outs: [tree_mod.max_tree_nodes]tree_mod.NodeOut = undefined;
     var which: [df.MAX_S]usize = undefined;
     var counts: [df.MAX_S]usize = undefined;
     var stops: [df.MAX_S]f64 = undefined;
     var n: usize = 0;
     var all_had_rows = requests.len > 0;
     var acc_sum: f64 = 0.0;
+    const can_tree_gpu = requests.len == 1 and !plain and self.ranks == null and self.engine.fitq != null and self.engine.batch_k.forms.gdn_state_dtype == .fp32 and dr.world == 1 and dr.pred_dev != 0 and dr.succ_dev != 0;
+    const tree_cap = if (can_tree_gpu) tree_mod.autoTreeNodes(self.engine.driver, self.engine.batch_k.sms, true, false) else 0;
     for (requests, 0..) |r, ri| {
         if (r.lanes != null) return error.TreesNotBuilt;
         const l = try self.lane(r.stream);
@@ -147,9 +151,15 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         var anchor: u32 = undefined;
         var fed: usize = l.seq.fed;
         if (r.rows) |path| {
-            for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
             if (path.len == 0 or r.follow.len < path.len) return error.PositionMismatch;
-            if (overlap) {
+            const is_prefix = tree_mod.isPrefixPath(path);
+            if (d.tree_open) {
+                try self.ops().keepTree(&l.seq, d, path);
+                fed = l.seq.fed;
+            } else if (!is_prefix) {
+                if (d.open or l.seq.fed != d.fed0 + path.len) return error.TreesNotBuilt;
+                fed = l.seq.fed;
+            } else if (overlap) {
                 if (path.len > d.rows) return error.CannotRewind;
                 fed = d.fed0 + path.len;
             } else if (!together) {
@@ -171,7 +181,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                 l.acc_ema = 0.7 * l.acc_ema + 0.3 * acc_f;
                 const prop_f: f32 = @floatFromInt(l.chain.n);
                 l.df_proposed_ema = 0.7 * l.df_proposed_ema + 0.3 * prop_f;
-                dr.policy.observeChances(l.chain.probs[0..l.chain.n], accepted);
+                if (!l.chain.is_tree) dr.policy.observeChances(l.chain.probs[0..l.chain.n], accepted);
             }
         } else {
             all_had_rows = false;
@@ -190,6 +200,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         if (r.position != fed + 1) return error.PositionMismatch;
         acc_sum += @as(f64, l.acc_ema);
         l.chain.n = 0;
+        l.chain.is_tree = false;
         l.suffix_n = 0;
         l.suffix_q = 0.0;
         if (skip_plain) {
@@ -263,7 +274,22 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         }
         counts[n] = if (plain or use_suffix) 0 else eff.k;
         stops[n] = eff.stop;
-        reqs[n] = .{ .slot = &l.slot.?, .pos = @intCast(fed), .n = kept, .anchor = anchor, .propose = counts[n] > 0, .depth = @intCast(counts[n]), .out = &outs[n], .probs = &probs[n] };
+        const use_tree = tree_cap > 0 and counts[n] >= 2 and room >= 2 and !mtp.isSampled(r.stream.sampling) and r.stream.grammar == null and l.seq.media == null and l.seq.pg().pt == 0;
+        const max_tree: u8 = if (use_tree) @intCast(@min(tree_cap, room)) else 0;
+        reqs[n] = .{
+            .slot = &l.slot.?,
+            .pos = @intCast(fed),
+            .n = kept,
+            .anchor = anchor,
+            .propose = counts[n] > 0,
+            .depth = @intCast(counts[n]),
+            .out = &outs[n],
+            .probs = &probs[n],
+            .path = r.rows,
+            .tree_nodes = max_tree,
+            .tree_branch = if (use_tree) @intCast(tree_mod.treeBranch()) else 4,
+            .tree_out = if (use_tree) &tree_outs else null,
+        };
         which[n] = ri;
         n += 1;
         if (n == df.MAX_S and !overlap and !check_adaptive) {
@@ -425,6 +451,22 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
         if (!q.propose) continue;
         const r = requests[ri];
         const l = try self.lane(r.stream);
+        if (q.tree_nodes > 0) if (q.tree_out) |tout| {
+            const tn: usize = q.tree_nodes;
+            var jprobs: [tree_mod.max_tree_nodes]f64 = undefined;
+            for (0..tn) |j| jprobs[j] = @as(f64, tout[j].joint_prob);
+            const raw_n = tree_mod.chooseTreeCount(jprobs[0..tn], tree_mod.treeRowCost(), tn);
+            const keep_n = if (tree_mod.treeBucketOn()) tree_mod.bucketTreeNodes(raw_n, tn) else raw_n;
+            for (0..keep_n) |j| {
+                l.chain.tokens[j] = tout[j].token;
+                l.chain.parents[j] = tout[j].parent;
+                l.chain.joint_probs[j] = @as(f64, tout[j].joint_prob);
+                l.chain.probs[j] = @as(f64, tout[j].own_prob);
+            }
+            l.chain.n = keep_n;
+            l.chain.is_tree = keep_n > 0;
+            continue;
+        };
         if (dr.use_legacy_stop) {
             var stop: mtp.Stop = .{ .c = stop_c };
             for (0..count) |j| {

@@ -528,6 +528,49 @@ pub const Glue = struct {
         try go(g.f.ple_conv, s, .{ rows, cdiv(streams * dims, 512), 1 }, 512, 0, &a);
     }
 
+    pub fn pleConvTree(g: *const Glue, s: cuda.Stream, gated: u64, pss: u64, norm_conv: u64, tail: u64, conv_w: u64, h: u64, hout: u64, nrow: u64, eps: f32, rows: usize, dims: usize, streams: usize, taps: usize, dilation: usize, tree_desc: u64) !void {
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ gated, pss, norm_conv, tail, conv_w, h, hout, nrow });
+        a.add(eps);
+        ints(&a, &.{ dims, streams, taps, dilation });
+        a.add(tree_desc);
+        try go(g.f.ple_conv_tree, s, .{ rows, cdiv(streams * dims, 512), 1 }, 512, 0, &a);
+    }
+
+    pub fn attnPrepTree(g: *const Glue, s: cuda.Stream, proj: u64, tree_desc: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads) !void {
+        if (wt.head_dim != tile_head_dim) return error.RowShape;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ proj, tree_desc, q_scale, k_scale, i_scale, inv, q, kc, vc, iq, ikc });
+        a.add(eps);
+        ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
+        const f = if (g.kv8) g.f.prep8_tree else g.f.prep_tree;
+        try go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+    }
+
+    pub fn qsaScoresTree(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, ikc: u64, ik_scale: u64, inv: u64, tree_desc: u64, sc: u64, eps: f32, nb: usize, rows: usize, blocks: usize) !void {
+        if (wt.index_dim != 128 or wt.index_heads > 8) return error.RowShape;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ iq, pooled, tree_desc, sc });
+        ints(&a, &.{ nb, wt.index_heads, wt.index_ratio, wt.index_top });
+        try go(g.f.scores_tree_prefix, s, .{ rows, cdiv(blocks, 64), 1 }, 256, 0, &a);
+        var b: cuda.Args = .{};
+        ptrs(&b, &.{ iq, ikc, ik_scale, inv, tree_desc, sc });
+        b.add(eps);
+        ints(&b, &.{ nb, wt.index_heads, wt.half, wt.index_ratio, wt.index_top });
+        try go(g.f.scores_tree_tail, s, .{ rows, cdiv(rows, wt.index_ratio), 1 }, 128, 0, &b);
+    }
+
+    pub fn attnKeepTree(g: *const Glue, s: cuda.Stream, ak: @import("cuda_tree.zig").AttnKeep, kp_dev: u64, inv: u64, eps: f32) !void {
+        if (ak.n_layers <= 0) return;
+        var a: cuda.Args = .{};
+        a.add(ak);
+        a.add(kp_dev);
+        a.add(inv);
+        a.add(eps);
+        ints(&a, &.{ wt.half, wt.index_ratio });
+        try go(g.f.attn_keep_tree, s, .{ @intCast(ak.n_layers), 1, 1 }, 256, 0, &a);
+    }
+
     /// On by default: 17..128-row router logits use 32x16/64x16 mid-batch MMA tiles (same bits).
     pub fn routeMidOn() bool {
         return true;

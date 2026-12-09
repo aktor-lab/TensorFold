@@ -30,7 +30,9 @@ pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hoo
         // the same copies, row best, and pinned async DtoH in the same order, inside the window's graph when it has one
         var tail: graph_tail.Tail = .{};
         if (keeps) {
-            tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = ple_tail_n * wide * 2 };
+            if (hooks.tree_parents == null) {
+                tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = ple_tail_n * wide * 2 };
+            }
             tail.after = .{ .dst = d.saved.ptr + d.layout.nrow_at, .n = n * wide * 2 };
         }
         if (ahead) {
@@ -50,7 +52,7 @@ pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hoo
         if (ahead and tail.best_dst != null) graph_tail.notePinned(d.best.ptr, n);
     } else {
         if (comptime @hasField(@TypeOf(o.e.*), "rollback_pending")) try o.e.joinRollback();
-        if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+        if (keeps and hooks.tree_parents == null) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
         try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, hooks);
         if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow, n * wide * 2);
     }

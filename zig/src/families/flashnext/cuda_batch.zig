@@ -263,6 +263,13 @@ pub fn Pass(comptime Tri: type) type {
             const s = self.s;
             if (!self.prepared) try s.ready();
             try self.uploadIds(ids);
+            if (self.hooks.tree_parents) |parents| {
+                const tree_mod = @import("cuda_tree.zig");
+                const desc = try tree_mod.buildDesc(parents, self.pos0);
+                const h_tree = s.hostTree();
+                @memcpy(h_tree, std.mem.asBytes(&desc));
+                try self.upload(s.tree_desc, h_tree);
+            }
             self.lanes_attn = batch_lanes.useAttn(self, ids.len);
             if (self.lanes_attn) try batch_lanes.stageAttn(self);
             try @import("cuda_batch_gdn_lanes.zig").stageGdn(self);
@@ -316,7 +323,13 @@ pub fn Pass(comptime Tri: type) type {
             const n = ids.len;
             if (self.m.ngram_dev) |nd| {
                 const hist = s.hostHist(n * nd.hn);
-                if (self.lanes.len == 0) try ple_device.histRows(self.seq.history[0..], ids, hist);
+                if (self.lanes.len == 0) {
+                    if (self.hooks.tree_parents) |parents| {
+                        try @import("cuda_tree.zig").histRowsTree(self.seq.history[0..], ids, parents, hist);
+                    } else {
+                        try ple_device.histRows(self.seq.history[0..], ids, hist);
+                    }
+                }
                 var row0: usize = 0;
                 for (self.lanes) |l| {
                     try ple_device.histRows(l.seq.history[0..], ids[row0..][0..l.rows], hist[row0 * nd.hn ..][0 .. l.rows * nd.hn]);
@@ -327,7 +340,7 @@ pub fn Pass(comptime Tri: type) type {
             }
             const emb = s.hostEmb(n);
             const xs = s.hostXs(n);
-            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes };
+            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes, .tree_parents = self.hooks.tree_parents };
             gather.main();
             if (gather.failed) |err| return err;
             try self.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
@@ -376,7 +389,7 @@ pub fn Pass(comptime Tri: type) type {
             const dev = self.m.ngram_dev;
             const emb = s.hostEmb(n);
             const xs = s.hostXs(n);
-            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes };
+            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes, .tree_parents = self.hooks.tree_parents };
             var thread: ?std.Thread = if (dev != null or self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
             defer if (thread) |th| th.join();
             if (!self.staged and dev != null) {

@@ -591,6 +591,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             _ = @import("cuda_lanes_open_test.zig").Cases(open);
             _ = @import("cuda_solo_fit.zig");
             _ = @import("cuda_auto_window.zig");
+            _ = @import("cuda_tree.zig");
         }
     };
 }

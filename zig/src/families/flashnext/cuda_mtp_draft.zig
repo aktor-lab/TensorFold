@@ -41,10 +41,13 @@ const Heads = @import("cuda_heads.zig").Heads;
 /// One draft and its temperature-1 probability under the head.
 pub const Pick = struct { token: u32, prob: f64 };
 
-/// A chain of drafts the head holds for the next window.
+/// A chain (or tree) of drafts the head/drafter holds for the next window.
 pub const Chain = struct {
     tokens: [max_chain]u32 = undefined,
     probs: [max_chain]f64 = undefined,
+    parents: [max_chain]i32 = @splat(-1),
+    joint_probs: [max_chain]f64 = @splat(0),
+    is_tree: bool = false,
     n: usize = 0,
 
     pub fn slice(c: *const Chain) []const u32 {
@@ -91,6 +94,8 @@ pub const Draft = struct {
     layout: Layout,
     /// A window ran with the states written to `spare` and is not yet kept or rolled back.
     open: bool = false,
+    /// A tree verify ran (seq.state/conv/tail untouched) and awaits `keepTree` winning-path commit.
+    tree_open: bool = false,
     /// Pending DeltaNet rows: a control word, then each layer's log of batch.late_rows rows; null: rollbacks replay.
     log: ?cuda.DeviceBuffer = null,
     log_first: u32 = 0,
@@ -412,6 +417,8 @@ pub const Draft = struct {
         d.rows = 0;
         d.log_first = 0;
         d.pending = 0;
+        d.open = false;
+        d.tree_open = false;
     }
 };
 

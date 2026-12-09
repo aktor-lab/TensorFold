@@ -25,6 +25,19 @@ pub fn block(self: anytype, lw: *const Layer, layer: usize, li: usize, keep: Lay
     const pw = h.projWidth();
     const cd = h.convDim();
     _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
+    if (self.hooks.tree_parents != null) {
+        if (self.lanes.len != 0 or h.eql(.half)) return error.TreesNotBuilt;
+        try self.copy(keep.proj, s.proj, n * pw * 2);
+        var f: cuda.Args = .{};
+        for ([_]u64{ s.proj, self.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, s.tree_desc }) |v| f.add(v);
+        try cuda.launch.launch(self.k.gdn_front_tree, .{ .grid = .{ .x = @intCast(n), .y = h.nk + h.nv }, .block = .{ .x = 256 } }, self.stream, &f);
+        var a: cuda.Args = .{};
+        for ([_]u64{ s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, s.tree_desc, s.ys }) |v| a.add(v);
+        try cuda.launch.launch(self.k.gdn_rows_tree, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, self.stream, &a);
+        try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
+        self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+        return;
+    }
     // conv, norms, gates, recurrence, gated norm in one block (fn_gdn_fused): only a pass that keeps a mark's state on
     const decode = gdn_fused.decodeOn() and keep.log == 0;
     const fused = self.lanes.len == 0 and (marks.inPass(self) or decode) and self.k.forms.gdn_fused;

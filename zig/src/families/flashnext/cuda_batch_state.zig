@@ -268,6 +268,9 @@ pub const Scratch = struct {
     lanes_tab: u64 = 0,
     /// A shared round's device-staged DeltaNet + PLE lane tables (gdn_lanes_bytes) for reusable verify graphs.
     gdn_lanes_tab: u64 = 0,
+    /// Tree verification descriptor (FnTree::Desc) and winning-path descriptor (FnTree::KeepPath) for c=1 tree verify.
+    tree_desc: u64 = 0,
+    tree_keep: u64 = 0,
     ao: u64 = 0,
     gated: u64 = 0,
     gxs_attn: u64 = 0,
@@ -323,14 +326,17 @@ pub const Scratch = struct {
     }
 
     /// Byte offsets of the staged ids, positions, n-gram rows and their sums, attention lane table, n-gram histories,
-    fn hostAt(cap: usize) [8]usize {
+    fn hostAt(cap: usize) [10]usize {
+        const tree_mod = @import("cuda_tree.zig");
         const pos = std.mem.alignForward(usize, cap * 4, 16);
         const emb = pos + (cap + 1) * 16;
         const xs = emb + cap * dims * 2;
         const tab = std.mem.alignForward(usize, xs + cap * (dims / 32) * 4, 16);
         const hist = std.mem.alignForward(usize, tab + lanes_bytes, 16);
         const gdn_tab = std.mem.alignForward(usize, hist + cap * ple.max_n * 4, 16);
-        return .{ 0, pos, emb, xs, tab, hist, gdn_tab, gdn_tab + gdn_lanes_bytes };
+        const tree_d = std.mem.alignForward(usize, gdn_tab + gdn_lanes_bytes, 16);
+        const tree_k = std.mem.alignForward(usize, tree_d + @sizeOf(tree_mod.Desc), 16);
+        return .{ 0, pos, emb, xs, tab, hist, gdn_tab, tree_d, tree_k, tree_k + @sizeOf(tree_mod.KeepPath) };
     }
 
     /// Waits until the last pass's uploads have read `host` (they are queued behind its kernels), so it may change.
@@ -373,6 +379,16 @@ pub const Scratch = struct {
     pub fn hostGdnLanes(s: *const Scratch) []u8 {
         return s.host.?.bytes[hostAt(s.cap)[6]..][0..gdn_lanes_bytes];
     }
+    /// The staged tree verification descriptor (FnTree::Desc).
+    pub fn hostTree(s: *const Scratch) []u8 {
+        const sz = @sizeOf(@import("cuda_tree.zig").Desc);
+        return s.host.?.bytes[hostAt(s.cap)[7]..][0..sz];
+    }
+    /// The staged winning-path compaction descriptor (FnTree::KeepPath).
+    pub fn hostTreeKeep(s: *const Scratch) []u8 {
+        const sz = @sizeOf(@import("cuda_tree.zig").KeepPath);
+        return s.host.?.bytes[hostAt(s.cap)[8]..][0..sz];
+    }
 
     /// Bytes `alloc(cap)` takes on the device.
     pub fn bytes(cap: usize, z: Sizes) usize {
@@ -390,7 +406,7 @@ pub const Scratch = struct {
         if (cap >= 64) n += gdnChunkScratchBytes(cap);
         n += cap * q_heads * head_dim * 2 + cap * index_heads * index_dim * 2;
         n += att_rows * nch * q_heads * (head_dim + 2) * 4 + cap * out_k * 2 * 2 + cap * (out_k / 32) * 4;
-        n += fused_rows * (idw + 2) * 4 + lanes_bytes + gdn_lanes_bytes;
+        n += fused_rows * (idw + 2) * 4 + lanes_bytes + gdn_lanes_bytes + @sizeOf(@import("cuda_tree.zig").Desc) + @sizeOf(@import("cuda_tree.zig").KeepPath);
         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
         n += @import("cuda_glue_bf16.zig").cnt_bytes;
         n += cap * z.shared * 6 + cap * dims * 4;
@@ -455,6 +471,8 @@ pub const Scratch = struct {
         s.qspr = try s.add(gpa, d, fused_rows * 4);
         s.lanes_tab = try s.add(gpa, d, lanes_bytes);
         s.gdn_lanes_tab = try s.add(gpa, d, gdn_lanes_bytes);
+        s.tree_desc = try s.add(gpa, d, @sizeOf(@import("cuda_tree.zig").Desc));
+        s.tree_keep = try s.add(gpa, d, @sizeOf(@import("cuda_tree.zig").KeepPath));
         s.ao = try s.add(gpa, d, cap * out_k * 2);
         s.gated = try s.add(gpa, d, cap * out_k * 2);
         s.gxs_attn = try s.add(gpa, d, cap * (out_k / 32) * 4);
@@ -498,7 +516,7 @@ pub const Scratch = struct {
         s.dummy = try s.add(gpa, d, 4096);
         try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
         try stream.synchronize();
-        s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[7]);
+        s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[9]);
         s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
         if (shared.on()) s.side = try shared.Side.init(d); // last: a refused allocation above never makes a stream
         return s;
@@ -576,14 +594,21 @@ pub const Gather = struct {
     io: std.Io,
     /// A round's rows, each gathered after its own stream's history (empty: every row after `history`).
     lanes: []const Lane = &.{},
+    tree_parents: ?[]const i32 = null,
 
     pub fn main(g: *Gather) void {
         const t0 = std.Io.Clock.awake.now(g.io).toNanoseconds();
         defer g.ns = std.Io.Clock.awake.now(g.io).toNanoseconds() - t0;
         if (g.lanes.len == 0) {
-            g.ngram.rows(g.history, g.ids, g.emb, g.xs) catch |err| {
-                g.failed = err;
-            };
+            if (g.tree_parents) |parents| {
+                g.ngram.rowsTree(g.history, g.ids, parents, g.emb, g.xs) catch |err| {
+                    g.failed = err;
+                };
+            } else {
+                g.ngram.rows(g.history, g.ids, g.emb, g.xs) catch |err| {
+                    g.failed = err;
+                };
+            }
             return;
         }
         if (gather_lanes.early(g)) return;

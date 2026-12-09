@@ -135,14 +135,26 @@ pub const fused_off_bpos: usize = fused_off_ids + df.MAX_M * 4;
 pub const fused_off_rings: usize = fused_off_bpos + df.MAX_M * 4;
 pub const fused_off_starts: usize = fused_off_rings + df.MAX_S * 8;
 pub const fused_off_froms: usize = fused_off_starts + df.MAX_S * 8;
-pub const fused_ul_bytes: usize = fused_off_froms + df.MAX_S * 8;
+pub const fused_off_tap_path: usize = fused_off_froms + df.MAX_S * 8;
+pub const fused_ul_bytes: usize = fused_off_tap_path + 32 * 4;
 
-/// Host values baked into a captured single-graph DFlash2 pass (HtoD + Ingest + Block + Head + Top16-LSE + df_select + 56B DtoH).
+pub const TreeOpts = struct {
+    tree_nodes: u8 = 0,
+    tree_branch: u8 = 4,
+    gather_taps: bool = false,
+    tap_row0: u32 = 0,
+};
+
+/// Host values baked into a captured single-graph DFlash2 pass (HtoD + Ingest + Block + Head + Top16-LSE + df_select[_tree] + DtoH).
 pub const FusedGraphKey = struct {
     n_ingest: u16,
     direct_taps: bool,
+    gather_taps: bool = false,
+    tap_row0: u32 = 0,
     s: u8,
     p: u8,
+    tree_nodes: u8 = 0,
+    tree_branch: u8 = 4,
     attn_mode: u8,
     head64: bool,
     banded: bool = false,
@@ -324,9 +336,9 @@ pub fn bandedMask(dr: *const Drafter, e: anytype, M_head: usize, active: []const
     return mask;
 }
 
-/// Single-graph fused TP=1 DFlash2 pass: captured pinned HtoD metadata + optional direct-taps Ingest
-/// + 5-layer Block + Target Head + Top16-LSE + GPU-resident df_select + 56 B DtoH (`dr.h_sel_dl`).
-pub fn fusedDraftPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, banded_mask: u64) !void {
+/// Single-graph fused TP=1 DFlash2 pass: captured pinned HtoD metadata + optional direct/gathered Ingest
+/// + 5-layer Block + Target Head + Top16-LSE + GPU-resident df_select[_tree] + compact DtoH (`dr.h_sel_dl`).
+pub fn fusedDraftPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, banded_mask: u64, tree: TreeOpts) !void {
     const M = S * df.BLOCK;
     const keys = mostKeys(dr, 0, S);
     const mode = attnMode(dr.tip, dr.mma, S, keys);
@@ -335,7 +347,7 @@ pub fn fusedDraftPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S:
     const all_mask: u64 = if (S == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(S)) - 1;
     const mixed_banded = banded_mask != 0 and banded_mask != all_mask;
     if (dr.graph_off or !window_graph.enabled() or mixed_banded) {
-        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, banded_mask);
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, banded_mask, tree, mode);
     }
     const banded = banded_mask != 0;
     const e_gen: u64 = if (e.fitq) |k| k.gen else 0;
@@ -349,8 +361,12 @@ pub fn fusedDraftPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S:
     const key: FusedGraphKey = .{
         .n_ingest = @intCast(n_ingest),
         .direct_taps = direct_taps,
+        .gather_taps = tree.gather_taps,
+        .tap_row0 = tree.tap_row0,
         .s = @intCast(S),
         .p = @intCast(p_rows),
+        .tree_nodes = tree.tree_nodes,
+        .tree_branch = tree.tree_branch,
         .attn_mode = mode,
         .head64 = dr.head64,
         .banded = banded,
@@ -361,30 +377,30 @@ pub fn fusedDraftPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S:
         .fitq_head = fitq_head,
     };
     if (dr.fused_graphs.lookup(key)) |exec| return exec.launchOn(st);
-    var graph = recordFused(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, banded_mask, st) catch |err| {
+    var graph = recordFused(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, banded_mask, tree, mode, st) catch |err| {
         std.log.warn("dflash2 fused graph off: capture failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, banded_mask);
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, banded_mask, tree, mode);
     };
     defer graph.deinit();
     var exec = graph.instantiate() catch |err| {
         std.log.warn("dflash2 fused graph off: instantiate failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, banded_mask);
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, banded_mask, tree, mode);
     };
     exec.upload(st) catch |err| {
         exec.deinit();
         std.log.warn("dflash2 fused graph off: upload failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, banded_mask);
+        return fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, banded_mask, tree, mode);
     };
     dr.fused_graphs.put(key, exec);
     return exec.launchOn(st);
 }
 
-fn recordFused(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, mode: u8, banded_mask: u64, st: cuda.Stream) !cuda.graph.Graph {
+fn recordFused(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, banded_mask: u64, tree: TreeOpts, mode: u8, st: cuda.Stream) !cuda.graph.Graph {
     try cuda.graph.beginCapture(st, .thread_local);
-    fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, mode, banded_mask) catch |err| {
+    fusedDraftBody(dr, Tri, e, tri, sc, S, p_rows, n_ingest, direct_taps, banded_mask, tree, mode) catch |err| {
         if (cuda.graph.endCapture(st)) |g| {
             var discarded = g;
             discarded.deinit();
@@ -394,13 +410,27 @@ fn recordFused(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anyty
     return cuda.graph.endCapture(st);
 }
 
-fn fusedDraftBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, mode: u8, banded_mask: u64) !void {
+fn fusedDraftBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, n_ingest: usize, direct_taps: bool, banded_mask: u64, tree: TreeOpts, mode: u8) !void {
     const st = e.stream.*;
     const ul = dr.h_fused_ul.?.bytes;
     if (n_ingest > 0) {
         try upload(st, dr.cpos, ul[fused_off_cpos..][0 .. n_ingest * 8]);
         try upload(st, dr.crings, ul[fused_off_crings..][0 .. n_ingest * 8]);
-        try ingestPassFrom(dr, st, if (direct_taps) dr.taps_step else dr.cin, n_ingest);
+        if (tree.gather_taps) {
+            try upload(st, dr.tap_path, ul[fused_off_tap_path..][0 .. n_ingest * 4]);
+            const tb = dr.config.tapBytes();
+            const row_u4: usize = tb / 16;
+            var ga: cuda.Args = .{};
+            ga.add(dr.taps_step + @as(u64, tree.tap_row0) * tb);
+            ga.add(dr.cin);
+            ga.add(dr.tap_path);
+            ga.add(@as(i32, @intCast(n_ingest)));
+            ga.add(@as(i32, @intCast(row_u4)));
+            try go(dr.k.gather_taps, .{ .x = @intCast(n_ingest), .y = @intCast((row_u4 + 255) / 256) }, 256, st, &ga);
+            try ingestPassFrom(dr, st, dr.cin, n_ingest);
+        } else {
+            try ingestPassFrom(dr, st, if (direct_taps) dr.taps_step else dr.cin, n_ingest);
+        }
     }
     const my_m = S * df.BLOCK;
     try upload(st, dr.ids, ul[fused_off_ids..][0 .. my_m * 4]);
@@ -409,9 +439,10 @@ fn fusedDraftBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: an
     try upload(st, dr.starts, ul[fused_off_starts..][0 .. S * 8]);
     try upload(st, dr.froms, ul[fused_off_froms..][0 .. S * 8]);
     const sp: df.Split = .{ .off = 0, .count = S, .half = S, .dp = false };
-    try passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, true, banded_mask);
+    try passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, true, banded_mask, tree.tree_nodes, tree.tree_branch);
     const dl = dr.h_sel_dl.?.bytes;
-    try downloadAsync(st, dl[0 .. S * p_rows * 8], dr.sel_out);
+    const dl_bytes: usize = if (tree.tree_nodes > 0) @as(usize, tree.tree_nodes) * 16 else S * p_rows * 8;
+    try downloadAsync(st, dl[0..dl_bytes], dr.sel_out);
 }
 
 /// The block pass for `S` streams (tables uploaded for `sp`): the target's embedding, 5 layers, and LM head.
@@ -425,7 +456,7 @@ pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_
     const all_mask: u64 = if (S == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(S)) - 1;
     const mixed_banded = banded_mask != 0 and banded_mask != all_mask;
     if (dr.graph_off or !window_graph.enabled() or mixed_banded) {
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask, 0, 4);
     }
     const banded = banded_mask != 0;
     const e_gen: u64 = if (e.fitq) |k| k.gen else 0;
@@ -454,19 +485,19 @@ pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_
     var graph = recordPass(dr, Tri, e, tri, sc, S, p_rows, sp, mode, banded_mask, st) catch |err| {
         std.log.warn("dflash2 block graph off: capture failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask, 0, 4);
     };
     defer graph.deinit();
     var exec = graph.instantiate() catch |err| {
         std.log.warn("dflash2 block graph off: instantiate failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask, 0, 4);
     };
     exec.upload(st) catch |err| {
         exec.deinit();
         std.log.warn("dflash2 block graph off: upload failed ({s}), eager from here", .{@errorName(err)});
         dr.graph_off = true;
-        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask);
+        return passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask, 0, 4);
     };
     dr.block_graphs.put(key, exec);
     return exec.launchOn(st);
@@ -474,7 +505,7 @@ pub fn pass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_
 
 fn recordPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, sp: df.Split, mode: u8, banded_mask: u64, st: cuda.Stream) !cuda.graph.Graph {
     try cuda.graph.beginCapture(st, .thread_local);
-    passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask) catch |err| {
+    passBody(dr, Tri, e, tri, sc, S, p_rows, sp, mode, false, banded_mask, 0, 4) catch |err| {
         if (cuda.graph.endCapture(st)) |g| {
             var discarded = g;
             discarded.deinit();
@@ -484,7 +515,7 @@ fn recordPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytyp
     return cuda.graph.endCapture(st);
 }
 
-fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, sp: df.Split, mode: u8, gpu_select: bool, banded_mask: u64) !void {
+fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype, S: usize, p_rows: usize, sp: df.Split, mode: u8, gpu_select: bool, banded_mask: u64, tree_nodes: u8, tree_branch: u8) !void {
     const my_s = sp.count;
     const my_m = my_s * df.BLOCK;
     const st = e.stream.*;
@@ -693,20 +724,38 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
         const row_stride: usize = if (dr.head64) p_rows else df.BLOCK;
         const row_off: usize = if (dr.head64) 0 else 1;
         const inv_temp: f32 = @floatCast(1.0 / dr.temp);
-        var a: cuda.Args = .{};
-        a.add(dr.ids);
-        a.add(dr.gtk);
-        a.add(dr.tail_lse);
-        a.add(dr.g);
-        a.add(dr.pred_dev);
-        a.add(dr.succ_dev);
-        a.add(@as(i32, @intCast(p_rows)));
-        a.add(@as(i32, @intCast(row_stride)));
-        a.add(@as(i32, @intCast(row_off)));
-        a.add(inv_temp);
-        a.add(banded_mask);
-        a.add(dr.sel_out);
-        try go(dr.k.select, .{ .x = @intCast(S) }, 512, st, &a);
+        if (tree_nodes > 0 and S == 1) {
+            var a: cuda.Args = .{};
+            a.add(dr.ids);
+            a.add(dr.gtk);
+            a.add(dr.tail_lse);
+            a.add(dr.g);
+            a.add(dr.pred_dev);
+            a.add(dr.succ_dev);
+            a.add(@as(i32, @intCast(p_rows)));
+            a.add(@as(i32, @intCast(row_off)));
+            a.add(@as(i32, @intCast(tree_nodes)));
+            a.add(@as(i32, @intCast(tree_branch)));
+            a.add(inv_temp);
+            a.add(banded_mask);
+            a.add(dr.sel_out);
+            try go(dr.k.select_tree, .{ .x = 1 }, 512, st, &a);
+        } else {
+            var a: cuda.Args = .{};
+            a.add(dr.ids);
+            a.add(dr.gtk);
+            a.add(dr.tail_lse);
+            a.add(dr.g);
+            a.add(dr.pred_dev);
+            a.add(dr.succ_dev);
+            a.add(@as(i32, @intCast(p_rows)));
+            a.add(@as(i32, @intCast(row_stride)));
+            a.add(@as(i32, @intCast(row_off)));
+            a.add(inv_temp);
+            a.add(banded_mask);
+            a.add(dr.sel_out);
+            try go(dr.k.select, .{ .x = @intCast(S) }, 512, st, &a);
+        }
     }
 }
 

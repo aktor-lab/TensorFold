@@ -151,6 +151,8 @@ pub const Key = struct {
         var h: Hash = .{};
         h.geometry(.at(pos0 + rows, seq.cap));
         h.values(&[_]u64{ genOf(seq.gen), seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams, if (hooks.taps) |t| t.out else 0, hooks.head_pick, hooks.head_topk_buf, hooks.head_topk_k });
+        h.fixed(@intFromBool(hooks.tree_parents != null));
+        if (hooks.tree_parents != null) h.values(&[_]u64{s.tree_desc});
         h.keep(hooks.keep);
         if (hooks.tail) |tail| { // absent (the switch off): the key hashes as before
             h.fixed(1);
@@ -271,6 +273,18 @@ pub const RollbackKey = struct {
         for (seq.state) |b| h.values(&[_]u64{b.ptr});
         h.keep(&d.keep);
         return .{ .keep = @intCast(keep), .shape = h.shape.final(), .moving = h.moving.final() };
+    }
+
+    /// Device-staged winning-path tree rollback (`fn_gdn_front_path` + `fn_gdn_rows_path` + `fn_late_roll_path`):
+    /// one constant CUDA graph across all `path.len` (reused across streams when `TF_FLASHNEXT_GRAPH_REUSE=1`).
+    pub fn initTree(seq: anytype, d: anytype, s: *const parts.Scratch) RollbackKey {
+        var h: Hash = .{};
+        h.fixed(1);
+        h.values(&[_]u64{ genOf(seq.gen), genOf(d.gen), seq.tail.ptr, d.saved.ptr, s.h, s.cap, s.tree_keep });
+        for (seq.conv) |b| h.values(&[_]u64{b.ptr});
+        for (seq.state) |b| h.values(&[_]u64{b.ptr});
+        h.keep(&d.keep);
+        return .{ .keep = 0x8000_0000, .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
 

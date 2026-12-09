@@ -297,6 +297,95 @@ pub fn replay(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft,
     return graphed(e, s, seq, d, keep, Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep });
 }
 
+const TreeReplay = struct {
+    e: *prompt.Engine,
+    s: *parts.Scratch,
+    seq: *prompt.Seq,
+    d: *Draft,
+    st: cuda.Stream,
+
+    pub fn run(r: @This()) !void {
+        const k = &r.e.batch_k;
+        var jobs: parts.RollJobs = .{};
+        var li: usize = 0;
+        for (r.e.layers[0..r.e.n_layers], 0..) |*lw, layer| {
+            if (!lw.linear) continue;
+            defer li += 1;
+            const lk = r.d.keep.layers[layer];
+            const h = lw.heads;
+            var f: cuda.Args = .{};
+            for ([_]u64{ lk.proj, r.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, r.s.gq, r.s.gk, r.s.gv, r.s.ggb, r.s.tree_keep }) |v| f.add(v);
+            try cuda.launch.launch(k.gdn_front_path, .{ .grid = .{ .x = 16, .y = h.nk + h.nv }, .block = .{ .x = 256 } }, r.st, &f);
+            var a: cuda.Args = .{};
+            for ([_]u64{ r.s.gq, r.s.gk, r.s.gv, r.s.ggb, r.seq.state[li].ptr, r.s.tree_keep, r.s.ys }) |v| a.add(v);
+            try cuda.launch.launch(k.gdn_rows_path, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, r.st, &a);
+            jobs.j[li] = .{ .win = r.seq.conv[li].ptr, .hist = r.seq.conv[li].ptr, .rows = lk.proj, .stride = @intCast(h.projWidth()), .taps = @intCast(gdn.taps - 1), .c = @intCast(h.convDim()) };
+        }
+        jobs.j[li] = .{ .win = r.seq.tail.ptr, .hist = r.seq.tail.ptr, .rows = r.d.saved.ptr + r.d.layout.nrow_at, .stride = @intCast(r.seq.heads.wide()), .taps = @intCast(wt.ple_tail_n), .c = @intCast(r.seq.heads.wide()) };
+        jobs.n = @intCast(li + 1);
+        const widest = @max(r.seq.heads.convDim(), r.seq.heads.wide());
+        var rj: cuda.Args = .{};
+        rj.add(jobs);
+        rj.add(r.s.tree_keep);
+        try cuda.launch.launch(k.late_roll_path, .{ .grid = .{ .x = @intCast((widest + 255) / 256), .y = @intCast(li + 1) }, .block = .{ .x = 256 } }, r.st, &rj);
+    }
+};
+
+/// Winning-path commit for a tree verify: forks side-stream 1-graph GDN+PLE rollback right after `s.tree_keep`
+/// upload so it runs in parallel with BOTH `fn_attn_keep_tree` and the next DFlash2 draft pass on main stream.
+pub fn keepTree(e: *prompt.Engine, glue: *const @import("cuda_glue.zig").Glue, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft, path: []const u32) !void {
+    const tree_mod = @import("cuda_tree.zig");
+    const kp = try tree_mod.buildKeepPath(path, d.fed0, d.rows);
+    try e.joinRollback();
+    try s.ready();
+    const h_kp = s.hostTreeKeep();
+    @memcpy(h_kp, std.mem.asBytes(&kp));
+    try s.upload(s.tree_keep, h_kp);
+    try s.uploaded();
+
+    // Fork side stream BEFORE attnKeepTree (disjoint memory: GDN/PLE vs KV/IK/pooled) so both overlap immediately.
+    const async_side = @import("dflash.zig").overlapOptOn() and s.side != null and e.tp2 == null and e.collective == null;
+    const run_st = if (async_side) s.side.?.stream else e.stream.*;
+    if (async_side) {
+        const sd = s.side.?;
+        try sd.fork.record(e.stream.*);
+        try sd.stream.wait(sd.fork);
+    }
+
+    // Step 1: Compact KV/IK caches + pool newly completed 4-token blocks in one launch across all attention layers.
+    var ak: tree_mod.AttnKeep = .{
+        .kv_heads = @intCast(seq.heads.kv),
+        .kv8 = @intFromBool(glue.kv8),
+    };
+    var ai: usize = 0;
+    for (e.layers[0..e.n_layers]) |*lw| {
+        if (lw.linear) continue;
+        if (ai >= tree_mod.max_attn_layers) return error.UnexpectedTensor;
+        ak.kc[ai] = seq.kc[ai].ptr;
+        ak.vc[ai] = seq.vc[ai].ptr;
+        ak.ikc[ai] = seq.ikc[ai].ptr;
+        ak.pooled[ai] = seq.pooled[ai].ptr;
+        ak.ik_scale[ai] = lw.ik_scale.ptr;
+        ai += 1;
+    }
+    ak.n_layers = @intCast(ai);
+    try glue.attnKeepTree(e.stream.*, ak, s.tree_keep, s.inv, wt.eps);
+
+    // Step 2: Replay GDN state + shift conv windows & PLE tail along `path` via 1 constant CUDA graph.
+    const pass: TreeReplay = .{ .e = e, .s = s, .seq = seq, .d = d, .st = run_st };
+    if (window_graph.enabled()) {
+        const key: window_graph.RollbackKey = .initTree(seq, d, s);
+        try e.graphs.rollback.run(e.gpa, run_st, key, pass);
+    } else {
+        try pass.run();
+    }
+
+    if (async_side) {
+        try s.side.?.join.record(run_st);
+        e.rollback_pending = true;
+    }
+}
+
 /// `r` (no collective runs in it) as the engine's rollback graph for these buffers and rows, or eagerly when off; at
 pub fn graphed(e: anytype, s: *const parts.Scratch, seq: anytype, d: anytype, keep: usize, r: anytype) !void {
     const ls = lockstep.of(e);

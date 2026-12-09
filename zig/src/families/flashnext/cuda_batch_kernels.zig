@@ -221,6 +221,13 @@ pub const Kernels = struct {
     /// Batched PLE conv and tail shift over device-staged lanes for reusable shared verify graphs.
     ple_conv_lanes: cuda.Function,
     ple_shift_lanes: cuda.Function,
+    /// Tree verification and winning-path rollback kernels (c=1 sm_120 resident-expert).
+    gdn_front_tree: cuda.Function,
+    gdn_rows_tree: cuda.Function,
+    gdn_front_path: cuda.Function,
+    gdn_rows_path: cuda.Function,
+    late_roll_path: cuda.Function,
+    select_tree: cuda.Function,
     /// A FITQ folder's kernels, uploads and planned tables (owned by the engine); null: no FITQ projection.
     fitq: ?*@import("cuda_fitq_proj.zig").Kit = null,
 
@@ -278,6 +285,12 @@ pub const Kernels = struct {
         k.ngram_rows = try k.batch.function("fn_ngram_rows");
         k.ple_conv_lanes = try k.batch.function("fn_ple_conv_lanes");
         k.ple_shift_lanes = try k.batch.function("fn_ple_shift_lanes");
+        k.gdn_front_tree = try k.batch.function("fn_gdn_front_tree");
+        k.gdn_rows_tree = try k.batch.function("fn_gdn_rows_tree");
+        k.gdn_front_path = try k.batch.function("fn_gdn_front_path");
+        k.gdn_rows_path = try k.batch.function("fn_gdn_rows_path");
+        k.late_roll_path = try k.batch.function("fn_late_roll_path");
+        k.select_tree = try k.batch.function("fn_qsa_select_tree");
         const gdn_dtype = k.forms.gdn_state_dtype;
         const fp32_mask = k.forms.gdn_state_fp32_mask;
         switch (gdn_dtype) {

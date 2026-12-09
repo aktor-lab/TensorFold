@@ -479,7 +479,7 @@ fn partBytes(dr: *const Drafter) u64 {
 const chunks: u64 = (df.VOCAB + 4095) / 4096;
 
 /// The scratch's pieces by name and bytes, `part` the linears' K-slice partials.
-fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [36]struct { []const u8, u64 } {
+fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [37]struct { []const u8, u64 } {
     const M: u64 = df.MAX_M;
     const C: u64 = df.MAX_CTX;
     return .{
@@ -492,6 +492,7 @@ fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [36]struct { []const u8
         .{ "starts", df.MAX_S * 8 },                    .{ "froms", df.MAX_S * 8 },          .{ "cpos", C * 8 },                      .{ "crings", C * 8 },
         .{ "gtk", M * df.CW * 4 },                      .{ "pv", M * chunks * df.TOPK * 4 }, .{ "pi", M * chunks * df.TOPK * 4 },     .{ "pm", M * cfg.heads * df.CH * 4 },
         .{ "pl", M * cfg.heads * df.CH * 4 },           .{ "plse", M * chunks * 2 * 4 },     .{ "tail_lse", M * 2 * 4 },              .{ "sel_out", df.MAX_S * (df.BLOCK - 1) * 8 },
+        .{ "tap_path", 32 * 4 },
     };
 }
 
@@ -524,8 +525,8 @@ fn carve(dr: *Drafter, d: *const cuda.Driver) !void {
     try d.check(d.api.cuMemsetD8_v2(dr.scratch.ptr, 0, at), "cuMemsetD8");
 }
 
-fn fieldNames() [36][]const u8 {
-    return .{ "x", "y", "y2", "dyn", "qkv", "q", "kb", "vb", "att", "a", "gu", "act", "g", "logits", "part", "cin", "c1", "ctx", "ckv", "taps_step", "taps_prefill", "ids", "bpos", "rings", "starts", "froms", "cpos", "crings", "gtk", "pv", "pi", "pm", "pl", "plse", "tail_lse", "sel_out" };
+fn fieldNames() [37][]const u8 {
+    return .{ "x", "y", "y2", "dyn", "qkv", "q", "kb", "vb", "att", "a", "gu", "act", "g", "logits", "part", "cin", "c1", "ctx", "ckv", "taps_step", "taps_prefill", "ids", "bpos", "rings", "starts", "froms", "cpos", "crings", "gtk", "pv", "pi", "pm", "pl", "plse", "tail_lse", "sel_out", "tap_path" };
 }
 
 /// The drafter's config.json against the shapes this engine is built for (incoai/Qwen3.8-Flash-Next-DFlash2's).

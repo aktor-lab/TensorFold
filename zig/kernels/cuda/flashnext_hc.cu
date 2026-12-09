@@ -7,6 +7,7 @@
 
 #include "common/fold.cuh"
 #include "common/glue_math.cuh"
+#include "flashnext_tree.cuh"
 #include "common/qmm_frag.cuh"
 #include "fitq_rot.cuh"
 
@@ -480,6 +481,43 @@ extern "C" __global__ void __launch_bounds__(512) fn_ple_conv(const __nv_bfloat1
             xv = bf(TAIL[static_cast<long long>(at) * w + e]);
         } else {
             const int rr = at - nt;
+            const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[rr * S + s], fd), eps)));
+            xv = rbf(__fmul_rn(__fmul_rn(bf(GATED[static_cast<long long>(rr) * w + e]), rinv), NC[e]));
+        }
+        acc = __fmaf_rn(bf(CW[static_cast<long long>(e) * TAPS + t]), xv, acc);
+    }
+    const float act = bsilu(rbf(acc));
+    const float g = bf(GATED[static_cast<long long>(r) * w + e]);
+    const float ple = rbf(__fadd_rn(g, act));
+    const long long at = static_cast<long long>(r) * w + e;
+    HOUT[at] = __float2bfloat16_rn(__fadd_rn(bf(H[at]), ple));
+    const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[r * S + s], fd), eps)));
+    NROW[at] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(g, rinv), NC[e]));
+}
+
+// Tree-aware PLE dilated conv (bit-exact to sequential fn_ple_conv along each row's ancestor chain).
+extern "C" __global__ void __launch_bounds__(512) fn_ple_conv_tree(
+        const __nv_bfloat16* __restrict__ GATED, const float* __restrict__ PSS,
+        const float* __restrict__ NC, const __nv_bfloat16* __restrict__ TAIL,
+        const __nv_bfloat16* __restrict__ CW, const __nv_bfloat16* H,
+        __nv_bfloat16* HOUT, __nv_bfloat16* __restrict__ NROW, float eps,
+        int D, int S, int TAPS, int DIL, const fn_tree::Desc* __restrict__ tree) {
+    const int r = blockIdx.x;
+    const int w = S * D, nt = (TAPS - 1) * DIL;
+    const int e = blockIdx.y * blockDim.x + threadIdx.x;
+    if (e >= w) return;
+    const int s = e / D;
+    const float fd = static_cast<float>(D);
+    const int depth = tree->depth[r];
+    float acc = 0.0f;
+    for (int t = 0; t < TAPS; ++t) {
+        const int back = (TAPS - 1 - t) * DIL;
+        float xv;
+        if (back > depth) {
+            const int at = depth + t * DIL;
+            xv = bf(TAIL[static_cast<long long>(at) * w + e]);
+        } else {
+            const int rr = static_cast<int>(tree->anc[r][depth - back]);
             const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[rr * S + s], fd), eps)));
             xv = rbf(__fmul_rn(__fmul_rn(bf(GATED[static_cast<long long>(rr) * w + e]), rinv), NC[e]));
         }

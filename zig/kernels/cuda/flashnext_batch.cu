@@ -675,3 +675,4 @@ extern "C" __global__ void fn_ep_picks_strided(const int* __restrict__ picks, in
 #include "flashnext_gdn_fused.cuh"
 
 #include "flashnext_ngram.cuh"
+#include "flashnext_batch_tree.cuh"

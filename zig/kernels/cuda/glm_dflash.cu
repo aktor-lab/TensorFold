@@ -813,3 +813,4 @@ extern "C" __global__ void df_stream0(const __nv_bfloat16* __restrict__ x, __nv_
 }
 
 #include "glm_dflash_p5.cuh"
+#include "glm_dflash_tree.cuh"

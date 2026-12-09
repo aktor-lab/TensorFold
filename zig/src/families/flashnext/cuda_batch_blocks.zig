@@ -49,6 +49,11 @@ pub fn pleBlock(self: anytype, lw: *const Layer, ids: []const u32) !void {
     // pleConv modifies s.h without updating s.pss, so the next layer's writeback must recompute s.pss.
     self.pss_ready = false;
     if (self.lanes.len == 0) {
+        if (self.hooks.tree_parents != null) {
+            const g = self.tri.own orelse return error.NativeGlueRequired;
+            try g.pleConvTree(self.stream, s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, lw.val.n, streams, 4, 3, s.tree_desc);
+            return;
+        }
         try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, lw.val.n, streams, 4, 3);
         try marks.tails(self);
         try self.shiftWindow(self.seq.tail.ptr, s.ple_nrow, lw.key.n, n, ple_tail_n, lw.key.n);
@@ -155,6 +160,39 @@ pub fn attnRows(self: anytype, lw: *const Layer, ai: usize, pa: u64, n: usize, a
     const ikc = self.seq.ikc[ai].ptr;
     const pooled = self.seq.pooled[ai].ptr;
     const pg = self.seq.pg;
+    if (self.hooks.tree_parents != null) {
+        if (self.seq.media != null or pg.pt != 0) return error.TreesNotBuilt;
+        const g = self.tri.own orelse return error.NativeGlueRequired;
+        try g.attnPrepTree(self.stream, pa, s.tree_desc, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, eps, n, h);
+        const nb = scoreStride(self.seq.cap);
+        const ends = self.pos0 + n;
+        if (ends > self.seq.cap) return error.UnexpectedTensor;
+        const score_blocks = @min(nb, cdiv(ends, ratio));
+        if (ends / ratio > top) {
+            try g.qsaScoresTree(self.stream, at.iq, pooled, ikc, lw.ik_scale.ptr, s.inv, s.tree_desc, self.seq.scores, eps, nb, n, score_blocks);
+        }
+        var a: cuda.Args = .{};
+        a.add(self.seq.scores);
+        a.add(s.tree_desc);
+        a.add(s.qids);
+        a.add(s.qnk);
+        a.add(s.qspr);
+        a.add(cint(nb));
+        a.add(cint(idw));
+        a.add(cint(top));
+        a.add(cint(ratio));
+        try cuda.launch.launch(self.k.select_tree, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 }, .shared = 45056 }, self.stream, &a);
+        const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+        try self.tri.attnChunks(at.q, kc, vc, at.pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, h, chunks, true, pg);
+        const gate_g = if (at.gated != 0) self.tri.mergeGateGlue() else null;
+        const pn = h.projN();
+        if (gate_g) |mg| {
+            try mg.attnMergeGate(self.stream, s.po, s.pm, s.pl, at.pos, at.ao, s.qnk, s.qspr, n, h, true, pa, at.gated, at.xs, pn);
+            return true;
+        }
+        try self.tri.attnMerge(s.po, s.pm, s.pl, at.pos, at.ao, s.qnk, s.qspr, n, h, true);
+        return false;
+    }
     if (self.seq.media) |m| try m.attn(self.stream, pa, at.pos, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, eps, n, h, pg) else try self.tri.attnPrep(pa, at.pos, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, s.dummy, s.dummy, eps, n, 0, h, pg);
     // attention.qsa_pool for the blocks these rows complete, then each block of rows' scores and attention
     if (self.seq.media) |m| try m.pooled(self.stream, ikc, pooled, at.pos, lw.ik_scale.ptr, s.inv, eps, n, pg) else try self.tri.qsaPool(ikc, pooled, at.pos, lw.ik_scale.ptr, s.inv, eps, n, pg);

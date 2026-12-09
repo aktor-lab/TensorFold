@@ -297,6 +297,63 @@ pub fn Ops(comptime Tri: type) type {
             return o.verifyPick(seq, d, ids, null, false);
         }
 
+        /// Tree verify over `ids` with row-indexed `parents` (`parents[0] == -1`, `0 <= parents[r] < r`).
+        /// Leaves `seq.state`, `seq.conv`, `seq.tail` untouched until `keepTree` commits the winning path.
+        pub fn verifyTree(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, parents: []const i32) !void {
+            if (o.main != null) return error.TreesNotBuilt;
+            const n = ids.len;
+            if (!mtp.rowsOk(n) or n > @import("cuda_tree.zig").max_rows or parents.len != n) return error.WindowTooWide;
+            if (seq.fed + n > seq.cap) return error.PromptTooLong;
+            if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
+            if (d.tree_open) return error.CannotRewind;
+            d.settle(seq);
+            if (d.log != null and d.pending > 0) try o.flushLate(seq, d);
+            d.fed0 = seq.fed;
+            d.rows = n;
+            d.history = seq.history;
+            @memcpy(d.ids[0..n], ids);
+            const hooks: batch.Hooks = .{
+                .logits = .all,
+                .logits_out = d.logits.ptr,
+                .keep = &d.keep,
+                .streams = d.streams.ptr,
+                .taps = o.taps,
+                .host_logits = @import("cuda_batch_state.zig").verifyHostLogits(),
+                .tree_parents = parents,
+            };
+            try verifyTail(o, seq, d, ids, hooks, true);
+            d.open = false;
+            d.tree_open = true;
+        }
+
+        /// Commit winning `path` from an open tree verify (idempotent once committed).
+        pub fn keepTree(o: Self, seq: *prompt.Seq, d: *Draft, path: []const u32) !void {
+            if (o.main != null) return error.TreesNotBuilt;
+            if (!d.tree_open) return;
+            if (path.len == 0 or path.len > d.rows or path[0] != 0) return error.CannotRewind;
+            const e = o.e;
+            const s = if (e.batch_s) |*bs| bs else return error.CannotRewind;
+            const glue = o.tri.own orelse return error.NativeGlueRequired;
+            if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
+            for (e.layers[0..e.n_layers]) |*lw| if (lw.linear) {
+                _ = try e.batch_k.gdnSet(lw.heads);
+                if (!lw.heads.eql(seq.heads)) return error.DraftHeads;
+            };
+            seq.fed = d.fed0 + path.len;
+            var hist = d.history;
+            for (path) |r| {
+                if (r >= d.rows) return error.CannotRewind;
+                hist = .{ hist[1], d.ids[r] };
+            }
+            seq.history = hist;
+            try roll.keepTree(e, glue, s, seq, d, path);
+            d.rows = path.len;
+            d.open = false;
+            d.tree_open = false;
+            d.pending = 0;
+            d.log_first = 0;
+        }
+
         /// `verify` with optional two-card cross-card greedy head pick (`do_pick`, leader ids into `picks`).
         pub fn verifyPick(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, picks: ?[]u32, do_pick: bool) !void {
             return o.verifyHead(seq, d, ids, picks, do_pick, 0, false);
@@ -495,6 +552,12 @@ pub fn Ops(comptime Tri: type) type {
 
         /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
         pub fn rollback(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
+            if (d.tree_open) {
+                var pbuf: [@import("cuda_tree.zig").max_rows]u32 = undefined;
+                if (keep == 0 or keep > d.rows or keep > pbuf.len) return error.CannotRewind;
+                for (0..keep) |i| pbuf[i] = @intCast(i);
+                return o.keepTree(seq, d, pbuf[0..keep]);
+            }
             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
             if (keep == 0 or keep > d.rows) return error.CannotRewind;
             if (keep == d.rows) return d.settle(seq);

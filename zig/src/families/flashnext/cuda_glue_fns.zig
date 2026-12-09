@@ -74,6 +74,7 @@ pub const Fns = struct {
     mix_h: cuda.Function,
     ple_gate: cuda.Function,
     ple_conv: cuda.Function,
+    ple_conv_tree: cuda.Function,
     add_streams: cuda.Function,
     prep: cuda.Function,
     prep_media: cuda.Function,
@@ -117,6 +118,11 @@ pub const Fns = struct {
     fused8_g8_rows2: cuda.Function,
     prep8_lanes: cuda.Function,
     chunks_pairs8_lanes: cuda.Function,
+    prep_tree: cuda.Function,
+    prep8_tree: cuda.Function,
+    scores_tree_prefix: cuda.Function,
+    scores_tree_tail: cuda.Function,
+    attn_keep_tree: cuda.Function,
 };
 
 /// The captured entry points our glue replaces, by Triton name (TF_FLASHNEXT_OWNED lists them).
@@ -243,6 +249,7 @@ pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
         .mix_h = try hc.function("fn_hc_mix_h"),
         .ple_gate = try hc.function("fn_ple_gate"),
         .ple_conv = try hc.function("fn_ple_conv"),
+        .ple_conv_tree = try hc.function("fn_ple_conv_tree"),
         .add_streams = try hc.function("fn_add_streams"),
         .prep = try attn.function("fn_attn_prep"),
         .prep_media = try attn.function("fn_attn_prep_media"),
@@ -283,5 +290,10 @@ pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
         .fused8_g8_rows2 = try attn.function("fn_attn_fused8_g8_rows2"),
         .prep8_lanes = try attn.function("fn_attn_prep8_lanes"),
         .chunks_pairs8_lanes = try attn.function("fn_attn_chunks_pairs8_lanes"),
+        .prep_tree = try attn.function("fn_attn_prep_tree"),
+        .prep8_tree = try attn.function("fn_attn_prep8_tree"),
+        .scores_tree_prefix = try attn.function("fn_qsa_scores_tree_prefix"),
+        .scores_tree_tail = try attn.function("fn_qsa_scores_tree_tail"),
+        .attn_keep_tree = try attn.function("fn_attn_keep_tree"),
     };
 }

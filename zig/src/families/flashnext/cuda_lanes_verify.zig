@@ -32,7 +32,7 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
         var rows: usize = 0;
         while (at + n < drafted.len and n < round_streams) : (n += 1) {
             const w = wins[drafted[at + n]];
-            if (n > 0 and rows + w.rows() > cap) break;
+            if (n > 0 and (rows + w.rows() > cap or w.parents != null or wins[drafted[at]].parents != null)) break;
             const l = try self.lane(w.stream);
             seqs[n] = &l.seq;
             ds[n] = &l.draft.?;
@@ -79,7 +79,9 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             for (seqs[0..n], ds[0..n], idss[0..n], drafted[at..][0..n]) |q, d, ids, wi| {
                 const fed = q.fed;
                 if (comptime @hasField(@TypeOf(self.*), "engine")) {
-                    if (picked or topk_k > 0) {
+                    if (wins[wi].parents) |parents| {
+                        try self.ops().verifyTree(q, d, ids, parents);
+                    } else if (picked or topk_k > 0) {
                         if (self.ranks) |r| {
                             var tap_row: [1]u32 = undefined;
                             var extra = rankExtra(self, &.{ids}, &tap_row);

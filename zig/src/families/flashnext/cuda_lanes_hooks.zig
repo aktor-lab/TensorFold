@@ -67,18 +67,35 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                 }
             }
             for (windows, out, 0..) |w, *o, wi| {
-                if (w.held != 0 or w.parents != null) return error.HeldDraftsNotBuilt;
+                if (w.held != 0) return error.HeldDraftsNotBuilt;
                 const l = try self.lane(w.stream);
                 const rows = w.rows();
                 if (l.draft != null and !fast_plain_df2) {
                     if (rows > mtp.window()) return error.WindowTooWide;
-                    for (w.positions, 0..) |p, r| if (p != l.seq.fed + 1 + r) return error.PositionMismatch;
+                    if (w.parents) |parents| {
+                        const tree_mod = @import("cuda_tree.zig");
+                        if (self.ranks != null or rows > tree_mod.max_rows or parents.len != rows or w.masks.len != 0 or mtp.isSampled(w.stream.sampling)) return error.TreesNotBuilt;
+                        var depths_buf: [tree_mod.max_rows]u32 = undefined;
+                        for (parents, 0..) |p, r| {
+                            if (r == 0) {
+                                if (p != -1) return error.TreesNotBuilt;
+                                depths_buf[0] = 0;
+                            } else {
+                                if (p < 0 or p >= @as(i32, @intCast(r))) return error.TreesNotBuilt;
+                                depths_buf[r] = depths_buf[@intCast(p)] + 1;
+                            }
+                            if (w.positions[r] != l.seq.fed + 1 + depths_buf[r]) return error.PositionMismatch;
+                        }
+                    } else {
+                        for (w.positions, 0..) |p, r| if (p != l.seq.fed + 1 + r) return error.PositionMismatch;
+                    }
                     row_ids[wi][0] = w.pending;
                     @memcpy(row_ids[wi][1..rows], w.tokens);
                     drafted[held] = wi;
                     held += 1;
                     held_rows += rows;
                 } else {
+                    if (w.parents != null) return error.HeldDraftsNotBuilt;
                     if (rows != 1) return error.CannotRewind;
                     if (w.positions[0] != l.seq.fed + 1) return error.PositionMismatch;
                     if (l.draft) |*d| {
@@ -166,7 +183,10 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                 if (n > 0) try r.keepMany(Tri, self.tri(), qs[0..n], ds[0..n], cs[0..n]);
                 return;
             };
-            if (windows.len > 1 and windows.len <= round_streams) {
+            const any_tree = for (windows) |w| {
+                if (w.parents != null) break true;
+            } else false;
+            if (!any_tree and windows.len > 1 and windows.len <= round_streams) {
                 var qs: [round_streams]*prompt.Seq = undefined;
                 var ds: [round_streams]*mtp.Draft = undefined;
                 var cs: [round_streams]usize = undefined;
@@ -187,9 +207,18 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             }
             for (windows, paths) |w, path| {
                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
-                for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
                 const l = try self.lane(w.stream);
-                if (l.draft) |*d| try self.ops().rollback(&l.seq, d, path.len) else if (path.len != w.rows()) return error.CannotRewind;
+                if (l.draft) |*d| {
+                    if (w.parents != null or d.tree_open) {
+                        try self.ops().keepTree(&l.seq, d, path);
+                    } else {
+                        for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
+                        try self.ops().rollback(&l.seq, d, path.len);
+                    }
+                } else {
+                    for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
+                    if (path.len != w.rows()) return error.CannotRewind;
+                }
             }
         }
 
@@ -226,16 +255,19 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             }
         }
 
-        /// The held chain as host tokens: the round loop verifies them as it would copied ones.
+        /// The held chain or tree as host tokens (and parents for trees): the round loop verifies them.
         pub fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.draft == null) return null;
             if (l.suffix_n > 0) return .{ .count = @intCast(l.suffix_n), .tokens = try gpa.dupe(u32, l.suffix_tokens[0..l.suffix_n]) };
-            return .{ .count = @intCast(l.chain.n), .tokens = try gpa.dupe(u32, l.chain.slice()) };
+            const tokens = try gpa.dupe(u32, l.chain.slice());
+            errdefer gpa.free(tokens);
+            const parents = if (l.chain.is_tree and l.chain.n > 0) try gpa.dupe(i32, l.chain.parents[0..l.chain.n]) else null;
+            return .{ .count = @intCast(l.chain.n), .tokens = tokens, .parents = parents };
         }
 
-        /// Each held draft's chain chance under the head (windows.nodeChances): p1 * ... * pj at temperature 1.
+        /// Each held draft's chance under the head/drafter (windows.nodeChances): joint path probability.
         pub fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
             const self = of(ptr);
             const l = try self.lane(s);
@@ -250,6 +282,10 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                 return true;
             }
             if (out.len > l.chain.n) return false;
+            if (l.chain.is_tree) {
+                @memcpy(out, l.chain.joint_probs[0..out.len]);
+                return true;
+            }
             var chance: f64 = 1;
             for (out, l.chain.probs[0..out.len]) |*o, p| {
                 chance *= p;

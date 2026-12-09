@@ -591,3 +591,4 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_paged(const __nv
 
 #include "flashnext_attn_lanes.cuh"
 #include "flashnext_attn_pairs.cuh"
+#include "flashnext_attn_tree.cuh"

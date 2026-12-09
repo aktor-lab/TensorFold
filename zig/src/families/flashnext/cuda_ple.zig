@@ -588,6 +588,44 @@ pub const Ngram = struct {
         }
         @memcpy(history, hist[0..history.len]);
     }
+
+    /// Tree-aware `rows`: hashes each row against its ancestor 2-token history without mutating `history`.
+    pub fn rowsTree(g: *const Ngram, history: []const i64, tokens: []const u32, parents: []const i32, out: []u16, xs: []f32) !void {
+        const heads = g.hash.heads;
+        const w = g.width();
+        if (history.len != 2 or history.len != g.hash.n - 1 or tokens.len != parents.len or out.len != tokens.len * w or xs.len != out.len / 32) return error.UnexpectedTensor;
+        const items = tokens.len * heads;
+        const ids = try g.gpa.alloc(i64, items);
+        defer g.gpa.free(ids);
+        for (tokens, 0..) |token, r| {
+            var hist: [2]i64 = undefined;
+            const p = parents[r];
+            if (p < 0) {
+                hist = .{ history[0], history[1] };
+            } else {
+                const pu: usize = @intCast(p);
+                const gp = parents[pu];
+                hist = .{ if (gp < 0) history[1] else @intCast(tokens[@intCast(gp)]), @intCast(tokens[pu]) };
+            }
+            try lastIds(g.hash, &hist, @intCast(token), ids[r * heads ..][0..heads]);
+        }
+        const n_threads = @min(ple_pool.max_parts, items / 4);
+        if (g.format != .mlx and items > 1) {
+            try @import("cuda_ple_gather.zig").run(g, ids, out);
+        } else if (n_threads <= 1 or g.pool == null) {
+            try g.fill(ids, out, 0, items);
+        } else {
+            const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
+            try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
+        }
+        for (0..tokens.len) |t| {
+            const row = out[t * w ..][0..w];
+            if (g.format == .mlx and g.scale != 1) for (row) |*v| {
+                v.* = toBf16(@as(f32, @bitCast(@as(u32, v.*) << 16)) * g.scale);
+            };
+            sumGroups(row, xs[t * (w / 32) ..][0 .. w / 32]);
+        }
+    }
 };
 test {
     _ = @import("cuda_ple_gather_lanes.zig");
