@@ -59,7 +59,7 @@ pub fn round(e: anytype, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: 
         if (q.gen == 0) break false;
     } else true;
     var graphed = false;
-    if (named and !has_media and e.roundGraphs()) {
+    if (named and !has_media and e.roundGraphs() and e.offloadCanGraph(seqs.len)) {
         const g = &e.round_graph;
         try g.begin(e.gpa, .round);
         try e.keyPass(s, scores, out);

@@ -313,7 +313,9 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
     const skip_drafts = b.step("test-drafter-skip-cuda-host", "Counted shared draft skips without devices");
     const fn_host_mod = flashnextModule(b, host, .debug, cuda, mods.core, mods.lanes, mods.qwen_vision, mods.api);
     for ([_]*std.Build.Module{ mods.nemotron, mods.qwen35, fn_host_mod }) |m| skip_drafts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"zero grant:"} })).step);
-    b.step("test-fitq-offload-host", "FITQ sm_120 expert offload Phase 1 host unit tests without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fn_host_mod, .filters = &.{"fitq offload:"} })).step);
+    const offload_host = b.step("test-fitq-offload-host", "FITQ sm_120 expert offload Phase 1+2 host unit tests without a GPU");
+    offload_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fn_host_mod, .filters = &.{"fitq offload:"} })).step);
+    offload_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.lanes, .filters = &.{"rate_guard:"} })).step);
     @import("qmmf_prompt_host.zig").steps(b, cuda, mods.core, step);
     @import("qwen_contract.zig").host(b, mods.core, step);
     @import("contract_shard_host.zig").host(b, mods.core, step);

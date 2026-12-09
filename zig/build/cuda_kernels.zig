@@ -245,6 +245,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "llama_dflash2", .flags = &.{"-O3"} }, // Llama/Nanbeige DFlash2 drafter kernels (conv2, full GQA, top-32, walk)
     .{ .name = "fitq_moe", .flags = &.{"-O3"} }, // FITQ 1.0 uniform routed-expert kernels and plan split
     .{ .name = "fitq_mix", .flags = &.{"-O3"} }, // FITQ 1.0 compact 1D mixed-code routed-expert kernels
+    .{ .name = "fitq_dplan", .flags = &.{"-O3"} }, // FITQ Phase 2 sm_120 device-side LRU planner + mapped-host miss copy
 };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.

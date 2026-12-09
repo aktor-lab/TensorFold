@@ -253,3 +253,4 @@ pub const fitq_fuse: []const u8 = if (available) &Blob("fatbin_fitq_fuse").bytes
 pub const llama_fitq_fuse: []const u8 = if (available) &Blob("fatbin_llama_fitq_fuse").bytes else &.{};
 pub const fitq_moe: []const u8 = if (available) &Blob("fatbin_fitq_moe").bytes else &.{};
 pub const fitq_mix: []const u8 = if (available) &Blob("fatbin_fitq_mix").bytes else &.{};
+pub const fitq_dplan: []const u8 = if (available) &Blob("fatbin_fitq_dplan").bytes else &.{};

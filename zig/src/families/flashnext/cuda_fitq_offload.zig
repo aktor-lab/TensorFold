@@ -18,11 +18,119 @@ pub const Error = error{
 };
 
 pub const max_experts = 512;
+pub const max_dplan_misses = 128;
 pub const default_scratch_slots: u32 = 8;
 pub const max_scratch_slots: u32 = 32;
 pub const default_admit_uses: u32 = 2;
 pub const min_cache_slots: u32 = 16;
 pub const line_align: usize = 512;
+
+/// Device-side layout descriptor matching `FitqDplanLayout` in `zig/kernels/cuda/fitq_dplan.cu`.
+pub const DeviceLayout = extern struct {
+    gu_w_off: u32,
+    gu_srow_off: u32,
+    gu_osign_off: u32,
+    gu_osign_len: u32,
+    dn_w_off: u32,
+    dn_srow_off: u32,
+    dn_osign_off: u32,
+    dn_osign_len: u32,
+    copy_bytes: u32,
+    pad: u32 = 0,
+
+    pub fn fromHost(lo: ExpertLayout) DeviceLayout {
+        return .{
+            .gu_w_off = lo.gu_w_off,
+            .gu_srow_off = lo.gu_srow_off,
+            .gu_osign_off = lo.gu_osign_off,
+            .gu_osign_len = lo.gu_osign_len,
+            .dn_w_off = lo.dn_w_off,
+            .dn_srow_off = lo.dn_srow_off,
+            .dn_osign_off = lo.dn_osign_off,
+            .dn_osign_len = lo.dn_osign_len,
+            .copy_bytes = lo.copy_bytes,
+        };
+    }
+};
+
+/// Device-side planned miss entry matching `FitqDplanMiss` in `zig/kernels/cuda/fitq_dplan.cu`.
+pub const DeviceMiss = extern struct {
+    expert: u16 = 0,
+    slot: u16 = 0,
+};
+
+/// Device-side per-layer LRU + warm-pin + scratch + active_lines state matching `FitqDplanState` in `fitq_dplan.cu`.
+pub const DevicePlanState = extern struct {
+    count: u32 = 0,
+    cache_slots: u32 = 0,
+    active_lines: u32 = 0,
+    pinned_slots: u32 = 0,
+    scratch_slots: u32 = 0,
+    admit_uses: u32 = 0,
+    miss_count: u32 = 0,
+    pad0: u32 = 0,
+    tick: u64 = 0,
+    calls: u64 = 0,
+    hits: u64 = 0,
+    misses_total: u64 = 0,
+    scratch_misses: u64 = 0,
+    evictions: u64 = 0,
+    dma_bytes: u64 = 0,
+    slot_of: [max_experts]i32 = @splat(-1),
+    expert_in_slot: [max_experts]i32 = @splat(-1),
+    lru_stamp: [max_experts]u64 = @splat(0),
+    hit_count: [max_experts]u32 = @splat(0),
+    misses: [max_dplan_misses]DeviceMiss = @splat(.{}),
+
+    pub fn fromHost(st: *const CacheState) DevicePlanState {
+        var d: DevicePlanState = .{
+            .count = st.count,
+            .cache_slots = st.cache_slots,
+            .active_lines = st.cache_slots,
+            .pinned_slots = st.pinned_slots,
+            .scratch_slots = st.scratch_slots,
+            .admit_uses = st.admit_uses,
+            .miss_count = 0,
+            .tick = st.tick,
+            .calls = st.calls,
+            .hits = st.hits,
+            .misses_total = st.misses,
+            .scratch_misses = st.scratch_misses,
+            .evictions = st.evictions,
+            .dma_bytes = st.dma_bytes,
+        };
+        d.slot_of = st.slot_of;
+        d.expert_in_slot = st.expert_in_slot;
+        d.lru_stamp = st.lru_stamp;
+        d.hit_count = st.hit_count;
+        return d;
+    }
+
+    pub fn copyToHost(d: *const DevicePlanState, st: *CacheState) void {
+        st.tick = d.tick;
+        st.calls = d.calls;
+        st.hits = d.hits;
+        st.misses = d.misses_total;
+        st.scratch_misses = d.scratch_misses;
+        st.evictions = d.evictions;
+        st.dma_bytes = d.dma_bytes;
+        st.slot_of = d.slot_of;
+        st.expert_in_slot = d.expert_in_slot;
+        st.lru_stamp = d.lru_stamp;
+        st.hit_count = d.hit_count;
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(DeviceLayout) == 40);
+    std.debug.assert(@sizeOf(DeviceMiss) == 4);
+    std.debug.assert(@offsetOf(DevicePlanState, "tick") == 32);
+    std.debug.assert(@offsetOf(DevicePlanState, "slot_of") == 88);
+    std.debug.assert(@offsetOf(DevicePlanState, "expert_in_slot") == 88 + max_experts * 4);
+    std.debug.assert(@offsetOf(DevicePlanState, "lru_stamp") == 88 + max_experts * 8);
+    std.debug.assert(@offsetOf(DevicePlanState, "hit_count") == 88 + max_experts * 16);
+    std.debug.assert(@offsetOf(DevicePlanState, "misses") == 88 + max_experts * 20);
+}
 
 /// Parsed `TF_FITQ_EXPERT_LINES` setting: `fit` (auto-size to VRAM) or explicit resident line count per layer.
 pub const LinesSetting = union(enum) {
@@ -33,6 +141,8 @@ pub const LinesSetting = union(enum) {
 /// Runtime offload configuration parsed from environment variables.
 pub const Config = struct {
     enabled: bool = false,
+    dplan_enabled: bool = true,
+    rate_guard_enabled: bool = true,
     lines: LinesSetting = .fit,
     pin_override: ?u32 = null,
     scratch_slots: u32 = default_scratch_slots,
@@ -69,11 +179,15 @@ pub fn readConfig() !Config {
     } else null;
     const scratch_raw = try sys.environment.read(u32, "TF_FITQ_EXPERT_SCRATCH", default_scratch_slots);
     const scratch = std.math.clamp(scratch_raw, 1, max_scratch_slots);
+    const dplan_on = try sys.environment.read(bool, "TF_FITQ_EXPERT_DPLAN", true);
+    const rate_guard_on = try sys.environment.read(bool, "TF_FITQ_OFFLOAD_RATE_GUARD", true);
     const log_layers = try sys.environment.read(bool, "TF_FITQ_EXPERT_LOG", false);
     const prof = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_PROFILE"));
     const prof_save = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_PROFILE_SAVE"));
     return .{
         .enabled = true,
+        .dplan_enabled = dplan_on,
+        .rate_guard_enabled = rate_guard_on,
         .lines = lines,
         .pin_override = pin_override,
         .scratch_slots = scratch,
@@ -427,6 +541,10 @@ pub const Pool = struct {
     picks_wave_dev: ?cuda.DeviceBuffer = null,
     profile: ?Profile = null,
     resolved_cache_slots: ?u32 = null,
+    resolved_pinned_slots: ?u32 = null,
+    dplan_mod: ?cuda.Module = null,
+    dplan_fn: ?cuda.Function = null,
+    dcopy_fn: ?cuda.Function = null,
     flushed: bool = false,
     layers: std.ArrayList(*Layer) = .empty,
 
@@ -440,6 +558,18 @@ pub const Pool = struct {
         errdefer dma_done.deinit();
         var picks_ready = try cuda.Event.init(d, false);
         errdefer picks_ready.deinit();
+
+        var dplan_mod: ?cuda.Module = null;
+        var dplan_fn: ?cuda.Function = null;
+        var dcopy_fn: ?cuda.Function = null;
+        errdefer if (dplan_mod) |*m| m.unload();
+        if (cfg.dplan_enabled and cuda.kernels.fitq_dplan.len > 0) {
+            var m = try cuda.Module.load(d, cuda.kernels.fitq_dplan);
+            errdefer m.unload();
+            dplan_fn = try m.function("fn_fitq_dplan");
+            dcopy_fn = try m.function("fn_fitq_dcopy");
+            dplan_mod = m;
+        }
 
         var profile: ?Profile = null;
         errdefer if (profile) |*pr| pr.deinit(gpa);
@@ -464,8 +594,25 @@ pub const Pool = struct {
             .dma_done = dma_done,
             .picks_ready = picks_ready,
             .profile = profile,
+            .dplan_mod = dplan_mod,
+            .dplan_fn = dplan_fn,
+            .dcopy_fn = dcopy_fn,
         };
         return p;
+    }
+
+    /// True when Phase 2 device-side LRU (`fn_fitq_dplan` + `fn_fitq_dcopy`) is active and guaranteed
+    /// to fit all unique experts for `rows` tokens without overflowing unpinned+scratch or `max_dplan_misses`.
+    pub fn canDplan(p: *const Pool, rows: usize, slots: usize) bool {
+        if (!p.cfg.dplan_enabled or p.dplan_fn == null or p.dcopy_fn == null) return false;
+        const cs = p.resolved_cache_slots orelse return false;
+        const ps = p.resolved_pinned_slots orelse return false;
+        const topk: usize = if (slots > 1) slots - 1 else slots;
+        return canDplanCounts(rows, topk, p.n_experts, cs, ps, p.cfg.scratch_slots);
+    }
+
+    pub fn dplanActive(p: *const Pool) bool {
+        return p.cfg.dplan_enabled and p.dplan_fn != null and p.dcopy_fn != null;
     }
 
     /// Free load-time temporary repack buffer after all layers finish loading.
@@ -480,6 +627,9 @@ pub const Pool = struct {
     pub fn flushTelemetryAndSave(p: *Pool) void {
         if (p.flushed) return;
         p.flushed = true;
+        for (p.layers.items) |l| {
+            if (l.device_dirty) l.syncTelemetryFromDevice();
+        }
         p.logTelemetry();
         if (p.cfg.profile_save_path) |save_path| {
             p.saveProfile(save_path) catch |err| {
@@ -492,6 +642,12 @@ pub const Pool = struct {
     pub fn deinit(p: *Pool) void {
         p.flushTelemetryAndSave();
         p.finishLoad();
+        if (p.dplan_mod) |*m| {
+            m.unload();
+            p.dplan_mod = null;
+        }
+        p.dplan_fn = null;
+        p.dcopy_fn = null;
         if (p.picks_host) |*b| b.free();
         if (p.picks_wave_host) |*b| b.free();
         if (p.picks_wave_dev) |*b| b.free();
@@ -607,7 +763,18 @@ pub const Pool = struct {
     }
 };
 
-/// Per-layer offload state: pinned host bank, VRAM cache + scratch buffer, pinned `moe.W` host mirror, LRU state.
+/// Pure host-testable check for whether `fn_fitq_dplan` can plan all unique experts of `rows` tokens
+/// without overflowing `max_dplan_misses` or `(cache_slots - pinned_slots) + scratch_slots`.
+pub fn canDplanCounts(rows: usize, topk: usize, count: u32, cache_slots: u32, pinned_slots: u32, scratch_slots: u32) bool {
+    if (rows == 0 or topk == 0) return false;
+    const max_unique = @min(@as(usize, count), rows * topk);
+    if (max_unique > max_dplan_misses) return false;
+    const avail: usize = @as(usize, cache_slots -| pinned_slots) + @as(usize, scratch_slots);
+    return max_unique <= avail;
+}
+
+/// Per-layer offload state: pinned host bank, VRAM cache + scratch buffer, pinned `moe.W` host mirror, LRU state,
+/// and Phase 2 device-side LRU state (`dplan_state_dev`, `dplan_layouts_dev`, `host_bank_dev`).
 pub const Layer = struct {
     gpa: std.mem.Allocator,
     pool: *Pool,
@@ -616,19 +783,55 @@ pub const Layer = struct {
     line_bytes: usize,
     layouts: []ExpertLayout,
     host_bank: cuda.HostBuffer,
+    host_bank_dev: u64 = 0,
     cache_buf: cuda.DeviceBuffer,
     ws_host: cuda.HostBuffer,
+    dplan_state_dev: ?cuda.DeviceBuffer = null,
+    dplan_layouts_dev: ?cuda.DeviceBuffer = null,
+    device_dirty: bool = false,
     compute_done: cuda.Event,
     has_compute_done: bool = false,
     state: CacheState,
 
     pub fn deinit(o: *Layer) void {
+        if (o.dplan_state_dev) |*b| b.free();
+        if (o.dplan_layouts_dev) |*b| b.free();
         o.compute_done.deinit();
         o.ws_host.free();
         o.cache_buf.free();
         o.host_bank.free();
         o.gpa.free(o.layouts);
         o.gpa.destroy(o);
+    }
+
+    fn syncToDevice(o: *Layer, s: cuda.Stream) !void {
+        const dev = o.dplan_state_dev orelse return;
+        const host_st = DevicePlanState.fromHost(&o.state);
+        try o.pool.d.check(o.pool.d.api.cuMemcpyHtoDAsync_v2(dev.ptr, std.mem.asBytes(&host_st).ptr, @sizeOf(DevicePlanState), s.handle), "cuMemcpyHtoDAsync(dplan.state)");
+        try s.synchronize();
+        o.device_dirty = false;
+    }
+
+    fn syncFromDevice(o: *Layer, s: cuda.Stream) !void {
+        const dev = o.dplan_state_dev orelse return;
+        try s.synchronize();
+        var host_st: DevicePlanState = undefined;
+        try o.pool.d.check(o.pool.d.api.cuMemcpyDtoH_v2(std.mem.asBytes(&host_st).ptr, dev.ptr, @sizeOf(DevicePlanState)), "cuMemcpyDtoH(dplan.state)");
+        host_st.copyToHost(&o.state);
+        // Rebuild host `ws_host` mirror for every resident expert so subsequent host-planned waves have exact pointers.
+        for (0..o.count) |e| {
+            const slot = o.state.slot_of[e];
+            if (slot >= 0) o.bindSlot(e, @intCast(slot));
+        }
+        o.device_dirty = false;
+    }
+
+    fn syncTelemetryFromDevice(o: *Layer) void {
+        const dev = o.dplan_state_dev orelse return;
+        var host_st: DevicePlanState = undefined;
+        o.pool.d.check(o.pool.d.api.cuMemcpyDtoH_v2(std.mem.asBytes(&host_st).ptr, dev.ptr, @sizeOf(DevicePlanState)), "cuMemcpyDtoH(dplan.telemetry)") catch return;
+        host_st.copyToHost(&o.state);
+        o.device_dirty = false;
     }
 
     fn wsSlice(o: *Layer) []moe.W {
@@ -659,11 +862,45 @@ pub const Layer = struct {
         o.state.dma_bytes += lo.copy_bytes;
     }
 
-    /// Execute one routed-expert layer invocation with Phase 1 host-planned LRU + `dma_stream` offload.
+    /// Execute one routed-expert layer invocation: Phase 2 device-side LRU (`fn_fitq_dplan` + `fn_fitq_dcopy`)
+    /// when `canDplan(n, slots)` holds (0 host sync, 100% CUDA-graph capturable), or Phase 1 host-planned /
+    /// wave-streaming fallback for large prefill chunks or when `TF_FITQ_EXPERT_DPLAN=0`.
     pub fn runWith(o: *Layer, s: cuda.Stream, router: cuda.grouped.Router, l: *const fitq_experts.Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64, xin_ready: bool, y_bf16: bool) !void {
         const p = o.pool;
         const lay = l.owned.layer;
         const pairs = n * l.kit.slots;
+
+        // Phase 2 in-graph fast path: fn_fitq_dplan (1 warp) + fn_fitq_dcopy (64 CTAs, early-exit on hits) + execDirect.
+        if (p.canDplan(n, l.kit.slots) and o.dplan_state_dev != null and o.dplan_layouts_dev != null and o.host_bank_dev != 0) {
+            const st_dev = o.dplan_state_dev.?.ptr;
+            const lo_dev = o.dplan_layouts_dev.?.ptr;
+            var dplan_args: cuda.launch.Args = .{};
+            dplan_args.add(st_dev);
+            dplan_args.add(lo_dev);
+            dplan_args.add(lay.gu.w);
+            dplan_args.add(lay.dn.w);
+            dplan_args.add(o.cache_buf.ptr);
+            dplan_args.add(picks);
+            dplan_args.add(@as(i32, @intCast(pairs)));
+            dplan_args.add(@as(i32, @intCast(o.count)));
+            dplan_args.add(@as(u64, o.line_bytes));
+            try cuda.launch.launch(p.dplan_fn.?, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &dplan_args);
+
+            var dcopy_args: cuda.launch.Args = .{};
+            dcopy_args.add(st_dev);
+            dcopy_args.add(lo_dev);
+            dcopy_args.add(o.host_bank_dev);
+            dcopy_args.add(o.cache_buf.ptr);
+            dcopy_args.add(@as(u64, o.line_bytes));
+            try cuda.launch.launch(p.dcopy_fn.?, .{ .grid = .{ .x = 64, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &dcopy_args);
+
+            try execDirect(s, router, l, x, n, picks, plan, y, xin_ready, y_bf16);
+            o.device_dirty = true;
+            return;
+        }
+
+        // Eager / wave-streaming fallback: sync device-side LRU state back to host first if needed.
+        if (o.device_dirty) try o.syncFromDevice(s);
         const picks_host = try p.ensurePicks(pairs);
 
         // 1. Copy routed expert picks to pinned host buffer and synchronize.
@@ -717,6 +954,7 @@ pub const Layer = struct {
             try execDirect(s, router, l, x, n, picks, plan, y, xin_ready, y_bf16);
             try o.compute_done.record(s);
             o.has_compute_done = true;
+            if (o.dplan_state_dev != null) try o.syncToDevice(s);
             return;
         }
 
@@ -803,6 +1041,7 @@ pub const Layer = struct {
             wave_idx += 1;
             offset = end;
         }
+        if (o.dplan_state_dev != null) try o.syncToDevice(s);
         _ = lay;
     }
 };
@@ -861,9 +1100,14 @@ pub fn loadLayer(
     }
     const line_bytes = ExpertLayout.uniformLineBytes(layouts);
 
-    // 2. Allocate pinned host-RAM backing for all experts in this layer.
-    var host_bank = try cuda.HostBuffer.alloc(u.d, count * line_bytes);
+    // 2. Allocate pinned host-RAM backing for all experts in this layer (device-mapped for Phase 2 fn_fitq_dcopy).
+    const use_dplan = pool.dplanActive();
+    var host_bank = if (use_dplan)
+        try cuda.HostBuffer.allocMapped(u.d, count * line_bytes)
+    else
+        try cuda.HostBuffer.alloc(u.d, count * line_bytes);
     errdefer host_bank.free();
+    const host_bank_dev: u64 = if (use_dplan) try host_bank.device() else 0;
 
     // 3. Repack each expert on GPU (reusing one ~2.5 MiB buffer) and stream DtoH into `host_bank`.
     const ms = try gpa.alloc(fq.Matrix, 2 * count);
@@ -914,14 +1158,22 @@ pub fn loadLayer(
             },
         };
         pool.resolved_cache_slots = cs;
-        const pin_n = pool.cfg.pin_override orelse @min(cs / 2, 32);
-        std.log.info("fitq-offload: sm_120 active (lines={d}/{d} pin={d} scratch={d} line_bytes={d}KiB)", .{
-            cs, count, @min(pin_n, cs), pool.cfg.scratch_slots, line_bytes / 1024,
+        const pin_n = @min(pool.cfg.pin_override orelse @min(cs / 2, 32), cs);
+        pool.resolved_pinned_slots = pin_n;
+        std.log.info("fitq-offload: sm_120 active (lines={d}/{d} pin={d} scratch={d} line_bytes={d}KiB dplan={s} rate_guard={s})", .{
+            cs,
+            count,
+            pin_n,
+            pool.cfg.scratch_slots,
+            line_bytes / 1024,
+            if (use_dplan) "on" else "off",
+            if (pool.cfg.rate_guard_enabled) "on" else "off",
         });
         break :blk cs;
     };
     const scratch_slots = pool.cfg.scratch_slots;
     const pinned_slots: u32 = @min(pool.cfg.pin_override orelse @min(cache_slots / 2, 32), cache_slots);
+    if (pool.resolved_pinned_slots == null) pool.resolved_pinned_slots = pinned_slots;
 
     // 5. Allocate per-layer VRAM cache + fetch_scratch buffer.
     var cache_buf = try cuda.DeviceBuffer.alloc(u.d, (@as(usize, cache_slots) + @as(usize, scratch_slots)) * line_bytes);
@@ -954,6 +1206,15 @@ pub fn loadLayer(
     var compute_done = try cuda.Event.init(u.d, false);
     errdefer compute_done.deinit();
 
+    var dplan_state_dev: ?cuda.DeviceBuffer = null;
+    var dplan_layouts_dev: ?cuda.DeviceBuffer = null;
+    errdefer if (dplan_state_dev) |*b| b.free();
+    errdefer if (dplan_layouts_dev) |*b| b.free();
+    if (use_dplan) {
+        dplan_state_dev = try cuda.DeviceBuffer.alloc(u.d, @sizeOf(DevicePlanState));
+        dplan_layouts_dev = try cuda.DeviceBuffer.alloc(u.d, count * @sizeOf(DeviceLayout));
+    }
+
     const offload_layer = try gpa.create(Layer);
     errdefer gpa.destroy(offload_layer);
     offload_layer.* = .{
@@ -964,8 +1225,11 @@ pub fn loadLayer(
         .line_bytes = line_bytes,
         .layouts = layouts,
         .host_bank = host_bank,
+        .host_bank_dev = host_bank_dev,
         .cache_buf = cache_buf,
         .ws_host = ws_host,
+        .dplan_state_dev = dplan_state_dev,
+        .dplan_layouts_dev = dplan_layouts_dev,
         .compute_done = compute_done,
         .state = CacheState.init(@intCast(count), cache_slots, pinned_slots, scratch_slots, pool.cfg.admit_uses),
     };
@@ -984,6 +1248,14 @@ pub fn loadLayer(
         offload_layer.bindSlot(e, s_idx);
     }
     try u.d.check(u.d.api.cuMemcpyHtoDAsync_v2(owned.buf.ptr, ws_host.bytes.ptr, 2 * count * @sizeOf(moe.W), u.stream.handle), "cuMemcpyHtoDAsync(warm.W)");
+    if (use_dplan) {
+        const dev_layouts = try gpa.alloc(DeviceLayout, count);
+        defer gpa.free(dev_layouts);
+        for (layouts, dev_layouts) |lo, *dl| dl.* = DeviceLayout.fromHost(lo);
+        try u.d.check(u.d.api.cuMemcpyHtoDAsync_v2(dplan_layouts_dev.?.ptr, std.mem.sliceAsBytes(dev_layouts).ptr, count * @sizeOf(DeviceLayout), u.stream.handle), "cuMemcpyHtoDAsync(dplan.layouts)");
+        const init_st = DevicePlanState.fromHost(&offload_layer.state);
+        try u.d.check(u.d.api.cuMemcpyHtoDAsync_v2(dplan_state_dev.?.ptr, std.mem.asBytes(&init_st).ptr, @sizeOf(DevicePlanState), u.stream.handle), "cuMemcpyHtoDAsync(dplan.state)");
+    }
     try u.stream.synchronize();
 
     try pool.layers.append(gpa, offload_layer);
@@ -1088,4 +1360,33 @@ test "fitq offload: LRU respects warm pins, uses non-evicting fetch_scratch on c
     // Pinned experts 0 and 1 remain in slots 0 and 1
     try t.expectEqual(@as(i32, 0), st.slot_of[0]);
     try t.expectEqual(@as(i32, 1), st.slot_of[1]);
+}
+
+test "fitq offload: Phase 2 DevicePlanState round-trip and canDplanCounts bounds" {
+    const t = std.testing;
+    // 112 lines, 32 pin, 8 scratch -> 88 available slots -> supports 1..8 rows (8..64 experts) cleanly, rejects 512-token prefill
+    try t.expect(canDplanCounts(1, 8, 256, 112, 32, 8));
+    try t.expect(canDplanCounts(8, 8, 256, 112, 32, 8));
+    try t.expect(!canDplanCounts(16, 8, 256, 112, 32, 8)); // 128 > 88
+    try t.expect(!canDplanCounts(512, 8, 256, 112, 32, 8)); // 256 > max_dplan_misses (128)
+    try t.expect(!canDplanCounts(0, 8, 256, 112, 32, 8));
+
+    var st = CacheState.init(16, 6, 2, 4, 2);
+    var order: [16]u16 = undefined;
+    for (0..16) |i| order[i] = @intCast(i);
+    st.seedWarm(&order);
+    st.calls = 12;
+    st.hits = 90;
+    st.misses = 6;
+    st.dma_bytes = 123456;
+
+    var dev = DevicePlanState.fromHost(&st);
+    try t.expectEqual(@as(u32, 6), dev.active_lines);
+    try t.expectEqual(@as(u32, 2), dev.pinned_slots);
+    try t.expectEqual(@as(i32, 3), dev.slot_of[3]);
+    dev.hits = 100;
+    dev.evictions = 2;
+    dev.copyToHost(&st);
+    try t.expectEqual(@as(u64, 100), st.hits);
+    try t.expectEqual(@as(u64, 2), st.evictions);
 }

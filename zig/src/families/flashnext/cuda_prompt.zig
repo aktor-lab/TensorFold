@@ -392,9 +392,31 @@ pub const Engine = struct {
     }
 
     /// Graphs at all here: on one GPU, or at two ranks when the step's exchanges are graph nodes (never over NCCL).
+    /// Under FITQ expert offload, graphs are enabled when Phase 2 device-side LRU (`fn_fitq_dplan`) is active.
     pub fn graphable(e: *const Engine) bool {
-        if (e.fitq_offload) return false;
+        if (e.fitq_offload) {
+            const k = e.fitq orelse return false;
+            const pool = k.experts.offload_pool orelse return false;
+            if (!pool.dplanActive()) return false;
+        }
         return !e.ranked() or e.capturable();
+    }
+
+    /// True when a `rows`-token pass is safe to capture in a CUDA graph under FITQ expert offload
+    /// (returns `true` immediately when offload is OFF -> 0% overhead).
+    pub fn offloadCanGraph(e: *const Engine, rows: usize) bool {
+        if (!e.fitq_offload) return true;
+        const k = e.fitq orelse return false;
+        const pool = k.experts.offload_pool orelse return false;
+        return pool.canDplan(rows, k.experts.slots);
+    }
+
+    /// True when #1446 offload draft rate guard is active (always false when offload is OFF -> 0% overhead).
+    pub fn offloadRateGuardEnabled(e: *const Engine) bool {
+        if (!e.fitq_offload) return false;
+        const k = e.fitq orelse return false;
+        const pool = k.experts.offload_pool orelse return false;
+        return pool.cfg.rate_guard_enabled;
     }
 
     /// The ranks' frame out before this pass's first launch (rank 0; a no-op elsewhere and once sent): rank 1's
@@ -404,7 +426,11 @@ pub const Engine = struct {
 
     /// Step graphs on undrafted rounds (cuda_round_graph.zig): no pockets; at two ranks only over a capturable exchange
     pub fn roundGraphs(e: *const Engine) bool {
-        if (e.fitq_offload) return false;
+        if (e.fitq_offload) {
+            const k = e.fitq orelse return false;
+            const pool = k.experts.offload_pool orelse return false;
+            if (!pool.dplanActive()) return false;
+        }
         return e.pockets.mask() == 0 and (e.layers[0].dense_cut == null or e.capturable()) and round_graph.on(if (e.ranked()) 2 else 1, e.capturable());
     }
 

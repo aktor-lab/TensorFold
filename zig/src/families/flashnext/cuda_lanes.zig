@@ -182,6 +182,12 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             acc_ema: f32 = 3.0,
             /// Realized DFlash2 proposed chain length EMA for suffix-vs-DFlash2 arbitration.
             df_proposed_ema: f32 = 5.0,
+            /// Per-stream empirical tok/ms draft rate guard (#1446; inactive when offload is OFF -> 0% overhead).
+            rate_guard: lanes.rate_guard.RateGuard = .{},
+            /// Draft count proposed on this stream's previous round (0 = plain, used by rate_guard).
+            last_drafted_k: usize = 0,
+            /// Monotonic timestamp (ns) of this stream's previous draft() call for end-to-end round timing.
+            last_round_ns: u64 = 0,
             /// Strictly per-request in-RAM suffix matcher (null when TF_DFLASH2_SUFFIX=0, freed on dropLane).
             suffix: ?@import("drafts.zig").SuffixIndex = null,
             suffix_policy: @import("drafts.zig").SuffixPolicy = .{},

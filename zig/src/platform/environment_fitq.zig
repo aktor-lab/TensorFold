@@ -21,6 +21,8 @@ pub const rules = [_]env.Rule{
     .{ .name = "TF_FITQ_EXPERT_PROFILE_SAVE", .scope = .cuda, .kind = .path, .forms = "output path to save the learned Basalt-compatible expert profile on close" },
     .{ .name = "TF_FITQ_EXPERT_PIN", .scope = .cuda, .kind = .u32, .forms = "pinned warm-expert slots per layer (default min(lines/2, 32))" },
     .{ .name = "TF_FITQ_EXPERT_SCRATCH", .scope = .cuda, .kind = .u32, .min = 1, .max = 32, .forms = "non-evicting fetch_scratch slots per layer from 1 to 32 (default 8)" },
+    .{ .name = "TF_FITQ_EXPERT_DPLAN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when offload is on; 1 enables Phase 2 device-side LRU fn_fitq_dplan + intact CUDA graphs)" },
+    .{ .name = "TF_FITQ_OFFLOAD_RATE_GUARD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when offload is on; 1 enables #1446 per-stream tok/ms draft rate guard)" },
     .{ .name = "TF_FITQ_EXPERT_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 logs per-layer FITQ expert offload hit/miss/DMA-ms breakdown on close)" },
 };
 
@@ -63,6 +65,10 @@ pub const valid = [_]Case{
     .{ .name = "TF_FITQ_EXPERT_PROFILE_SAVE", .raw = "/fixture/learned.prof", .n = 0 },
     .{ .name = "TF_FITQ_EXPERT_PIN", .raw = "32", .n = 32 },
     .{ .name = "TF_FITQ_EXPERT_SCRATCH", .raw = "8", .n = 8 },
+    .{ .name = "TF_FITQ_EXPERT_DPLAN", .raw = "0", .n = 0 },
+    .{ .name = "TF_FITQ_EXPERT_DPLAN", .raw = "1", .n = 1 },
+    .{ .name = "TF_FITQ_OFFLOAD_RATE_GUARD", .raw = "0", .n = 0 },
+    .{ .name = "TF_FITQ_OFFLOAD_RATE_GUARD", .raw = "1", .n = 1 },
     .{ .name = "TF_FITQ_EXPERT_LOG", .raw = "0", .n = 0 },
     .{ .name = "TF_FITQ_EXPERT_LOG", .raw = "1", .n = 1 },
 };

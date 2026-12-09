@@ -119,6 +119,12 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
     for (requests) |r| positions += r.position;
     const plain = dr.plain.holds(requests.len, positions);
     const suffix_on = suffixEnabled();
+    const rate_guard_on = self.engine.offloadRateGuardEnabled();
+    if (rate_guard_on and dr.policy.total_obs == 0) {
+        for (&dr.policy.tables) |*tbl| {
+            if (tbl.init_rc < 0.12) tbl.init_rc = 0.12;
+        }
+    }
     const row_cost = dr.explicit_row_cost orelse rowCostFor(requests.len);
     const skip_plain = plain and dr.skip_ingest;
     const check_adaptive = !plain and dr.skip_ingest and dr.plain_acc_min > 0.0 and
@@ -183,6 +189,14 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                 l.df_proposed_ema = 0.7 * l.df_proposed_ema + 0.3 * prop_f;
                 if (!l.chain.is_tree) dr.policy.observeChances(l.chain.probs[0..l.chain.n], accepted);
             }
+            if (rate_guard_on) {
+                l.rate_guard.enable();
+                if (l.last_round_ns > 0 and draft_t0 > l.last_round_ns) {
+                    const round_ms = @as(f64, @floatFromInt(draft_t0 - l.last_round_ns)) / 1_000_000.0;
+                    l.rate_guard.observe(kept, l.last_drafted_k, round_ms);
+                }
+                l.last_round_ns = draft_t0;
+            }
         } else {
             all_had_rows = false;
             if (d.open and !together) {
@@ -196,6 +210,12 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
             l.df_proposed_ema = 5.0;
             l.suffix_last_match = 0;
             l.suffix_last_proposed = 0;
+            if (rate_guard_on) {
+                l.rate_guard.enable();
+                l.rate_guard.reset();
+                l.last_drafted_k = 0;
+                l.last_round_ns = draft_t0;
+            }
         }
         if (r.position != fed + 1) return error.PositionMismatch;
         acc_sum += @as(f64, l.acc_ema);
@@ -215,6 +235,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         const room = l.seq.cap - fed - 1;
         var base_k = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), @min(room, df.BLOCK - 1));
         if (dr.max_draft_c4 > 0 and requests.len >= 4) base_k = @min(base_k, dr.max_draft_c4);
+        if (rate_guard_on) base_k = l.rate_guard.maxDraftCap(base_k);
         const base_stop = lanes_draft.stopFor(self, rule, r.stream.sampling);
         const eff: DraftCap = if (dr.use_legacy_stop and !plain and base_k > 2 and base_stop < 0 and !mtp.isSampled(r.stream.sampling))
             adaptiveCap(l.acc_ema, base_k, base_stop, requests.len)
@@ -452,9 +473,12 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
     }
     dr.last_verify_ms = 0.0;
     for (reqs, which, counts, stops) |q, ri, count, stop_c| {
-        if (!q.propose) continue;
         const r = requests[ri];
         const l = try self.lane(r.stream);
+        if (!q.propose) {
+            l.last_drafted_k = 0;
+            continue;
+        }
         if (q.tree_nodes > 0) if (q.tree_out) |tout| {
             const tn: usize = q.tree_nodes;
             var jprobs: [tree_mod.max_tree_nodes]f64 = undefined;
@@ -469,6 +493,7 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
             }
             l.chain.n = keep_n;
             l.chain.is_tree = keep_n > 0;
+            l.last_drafted_k = @intCast(@min(keep_n, 255));
             continue;
         };
         if (dr.use_legacy_stop) {
@@ -481,6 +506,7 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
                 l.chain.n += 1;
                 if (!t.more) break;
             }
+            l.last_drafted_k = l.chain.n;
             continue;
         }
         const keep_n = if (dr.explicit_row_cost) |rc|
@@ -495,6 +521,7 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
             l.chain.probs[l.chain.n] = q.probs[j];
             l.chain.n += 1;
         }
+        l.last_drafted_k = l.chain.n;
     }
 }
 
