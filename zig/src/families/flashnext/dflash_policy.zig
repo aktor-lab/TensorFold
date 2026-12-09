@@ -75,7 +75,13 @@ pub fn smInitRowCost(sm_major: u32, sm_minor: u32, sms: u32, bucket: usize) f64 
 /// Static SM-aware row_cost for `rowcost` mode (smooth monotonic linear scaling with batch_lanes).
 pub fn smRowCostFor(sm_major: u32, sm_minor: u32, sms: u32, batch_lanes: usize) f64 {
     const extra: f64 = @floatFromInt(if (batch_lanes > 1) batch_lanes - 1 else 0);
-    if ((sm_major == 12 and sm_minor == 1) or (sms > 0 and sms <= 64)) {
+    if (sm_major == 12 and sm_minor == 1) {
+        // GB10 sm_121 (48 SMs, 246 GB/s LPDDR5X): preserve c=1 0.035 default_row_cost for
+        // c0f8922cb tree-verify, and apply calibrated monotonic row_cost for c>=2 (c=4: 0.188, c=8: 0.332).
+        if (batch_lanes <= 1) return 0.035;
+        return 0.080 * (1.0 + 0.45 * extra);
+    }
+    if (sms > 0 and sms <= 64) {
         return 0.080 * (1.0 + 0.06 * extra);
     }
     if (sms > 0 and sms <= 112) {
@@ -93,6 +99,7 @@ pub fn smRowCostFor(sm_major: u32, sm_minor: u32, sms: u32, batch_lanes: usize) 
 /// - Lower-SM sm_120 (e.g. 82-SM RTX PRO 4500), sm_121 (48-SM GB10), and others stay on `.legacy`.
 pub fn smDefaultPolicyMode(sm_major: u32, sm_minor: u32, sms: u32) Mode {
     if (sm_major == 12 and sm_minor == 0 and sms > 112) return .rowcost;
+    if (sm_major == 12 and sm_minor == 1) return .rowcost;
     return .legacy;
 }
 
@@ -100,7 +107,7 @@ pub fn smDefaultPolicyMode(sm_major: u32, sm_minor: u32, sms: u32) Mode {
 /// Enabled only on high-SM sm_120 (RTX 5090 170-SM / PRO 6000 188-SM, sms > 112);
 /// <=112-SM sm_120 (e.g. 82-SM RTX PRO 4500) and sm_121 (48-SM GB10) keep `false`.
 pub fn smDefaultSkipIngest(sm_major: u32, sm_minor: u32, sms: u32) bool {
-    return sm_major == 12 and sm_minor == 0 and sms > 112;
+    return (sm_major == 12 and sm_minor == 0 and sms > 112) or (sm_major == 12 and sm_minor == 1);
 }
 
 /// Default plain_streams crossover per SM family (when TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS is unset):
@@ -108,6 +115,7 @@ pub fn smDefaultSkipIngest(sm_major: u32, sm_minor: u32, sms: u32) bool {
 /// so plain-mode + skip-ingest crossover moves to c>=9; other GPUs keep `fallback` (5).
 pub fn smDefaultPlainStreams(sm_major: u32, sm_minor: u32, sms: u32, fallback: usize) usize {
     if (sm_major == 12 and sm_minor == 0 and sms > 112) return 9;
+    if (sm_major == 12 and sm_minor == 1) return 9;
     return fallback;
 }
 
@@ -118,6 +126,7 @@ pub fn smDefaultPlainStreams(sm_major: u32, sm_minor: u32, sms: u32, fallback: u
 /// disabled (`0.0`) on RTX 5090 (`170` SMs), PRO 4500 (`82` SMs), and GB10 `sm_121`.
 pub fn smDefaultPlainAccMin(sm_major: u32, sm_minor: u32, sms: u32) f64 {
     if (sm_major == 12 and sm_minor == 0 and sms > 176) return 0.75;
+    if (sm_major == 12 and sm_minor == 1) return 1.25;
     return 0.0;
 }
 
@@ -386,19 +395,22 @@ test "High-SM sm_120 row_cost, plain_streams crossover, and costMs monotonicity"
     try std.testing.expectEqual(Mode.rowcost, smDefaultPolicyMode(12, 0, 170));
     try std.testing.expectEqual(Mode.rowcost, smDefaultPolicyMode(12, 0, 188));
     try std.testing.expectEqual(Mode.legacy, smDefaultPolicyMode(12, 0, 82));
-    try std.testing.expectEqual(Mode.legacy, smDefaultPolicyMode(12, 1, 48));
+    try std.testing.expectEqual(Mode.rowcost, smDefaultPolicyMode(12, 1, 48));
     try std.testing.expectEqual(true, smDefaultSkipIngest(12, 0, 170));
     try std.testing.expectEqual(true, smDefaultSkipIngest(12, 0, 188));
     try std.testing.expectEqual(false, smDefaultSkipIngest(12, 0, 82));
-    try std.testing.expectEqual(false, smDefaultSkipIngest(12, 1, 48));
+    try std.testing.expectEqual(true, smDefaultSkipIngest(12, 1, 48));
     try std.testing.expectEqual(@as(usize, 9), smDefaultPlainStreams(12, 0, 170, 5));
     try std.testing.expectEqual(@as(usize, 9), smDefaultPlainStreams(12, 0, 188, 5));
     try std.testing.expectEqual(@as(usize, 5), smDefaultPlainStreams(12, 0, 82, 5));
-    try std.testing.expectEqual(@as(usize, 5), smDefaultPlainStreams(12, 1, 48, 5));
+    try std.testing.expectEqual(@as(usize, 9), smDefaultPlainStreams(12, 1, 48, 5));
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), smDefaultPlainAccMin(12, 0, 170), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), smDefaultPlainAccMin(12, 0, 188), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), smDefaultPlainAccMin(12, 0, 82), 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), smDefaultPlainAccMin(12, 1, 48), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), smDefaultPlainAccMin(12, 1, 48), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.035), smRowCostFor(12, 1, 48, 1), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.188), smRowCostFor(12, 1, 48, 4), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.332), smRowCostFor(12, 1, 48, 8), 1e-6);
     var p = DraftPolicy.init(12, 0, 170);
     for (0..8) |_| {
         p.observeTime(1, 3, 6.5);

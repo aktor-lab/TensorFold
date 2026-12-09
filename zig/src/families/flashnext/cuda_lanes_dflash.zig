@@ -246,14 +246,18 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                     var suf_buf: [mtp.base_rows - 1]u32 = undefined;
                     const prop = sx.propose(suf_buf[0..max_suf]);
                     if (prop.count >= 2) {
-                        const rc = row_cost orelse default_row_cost;
-                        const suf_k = l.suffix_policy.chooseSuffixLen(
+                        const is_gb10_multi = (dr.sm_major == 12 and dr.sm_minor == 1 and requests.len > 1);
+                        const rc = if (dr.explicit_row_cost) |erc| erc else (row_cost orelse default_row_cost);
+                        const suf_ratio = if (is_gb10_multi) drafts.SuffixPolicy.GB10_DRAFT_COST_RATIO else drafts.SuffixPolicy.BASE_DRAFT_COST_RATIO;
+                        const suf_k = l.suffix_policy.chooseSuffixLenFor(
                             prop.match_len,
                             prop.count,
                             rc,
                             l.acc_ema,
                             l.df_proposed_ema,
                             requests.len,
+                            suf_ratio,
+                            is_gb10_multi,
                         );
                         if (suf_k >= 2) {
                             const q = l.suffix_policy.lookupRate(prop.match_len);

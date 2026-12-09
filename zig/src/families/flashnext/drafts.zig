@@ -308,7 +308,7 @@ pub const SuffixPolicy = struct {
     const PRIOR_N: f64 = 4.0;
     const DECAY: f64 = 0.97;
     const MARGIN: f64 = 0.03;
-    const BASE_DRAFT_COST_RATIO: f64 = 0.18;
+    pub const BASE_DRAFT_COST_RATIO: f64 = 0.18;
 
     ok: [BUCKETS]f64 = @splat(0.0),
     bad: [BUCKETS]f64 = @splat(0.0),
@@ -337,6 +337,8 @@ pub const SuffixPolicy = struct {
 
     /// Choose suffix draft count `k in 0..avail_k` if expected suffix `E[tok]/verify_cost` beats DFlash2's
     /// `E_df/(verify_cost + draft_cost)` by `MARGIN`, else 0 (fall back to DFlash2).
+    pub const GB10_DRAFT_COST_RATIO: f64 = 0.09;
+
     pub fn chooseSuffixLen(
         self: *const SuffixPolicy,
         match_len: usize,
@@ -345,6 +347,22 @@ pub const SuffixPolicy = struct {
         df_acc_ema: f32,
         df_proposed_ema: f32,
         batch_lanes: usize,
+    ) usize {
+        return self.chooseSuffixLenFor(match_len, avail_k, row_cost, df_acc_ema, df_proposed_ema, batch_lanes, BASE_DRAFT_COST_RATIO, false);
+    }
+
+    /// SM-calibrated suffix horizon & arbitration: supports GB10 draft_cost_ratio (0.09 vs sm_120 0.18)
+    /// and graph-friendly buckets above 7 drafts ({11, 15, 23, 31}) to avoid CUDA graph churn.
+    pub fn chooseSuffixLenFor(
+        self: *const SuffixPolicy,
+        match_len: usize,
+        avail_k: usize,
+        row_cost: f64,
+        df_acc_ema: f32,
+        df_proposed_ema: f32,
+        batch_lanes: usize,
+        base_draft_ratio: f64,
+        bucket_above_7: bool,
     ) usize {
         if (avail_k < 2) return 0;
         const rc = @max(0.0, row_cost);
@@ -356,8 +374,12 @@ pub const SuffixPolicy = struct {
         for (1..avail_k + 1) |k| {
             qi *= q;
             expected += qi;
-            // Above 15 drafts, evaluate graph-friendly buckets (23, 31, and avail_k) to avoid verify graph churn.
-            if (k > 15 and k != 23 and k != 31 and k != avail_k) continue;
+            // Evaluate graph-friendly buckets to avoid verify CUDA-graph capture churn.
+            if (bucket_above_7) {
+                if (k > 7 and k != 11 and k != 15 and k != 23 and k != 31 and k != avail_k) continue;
+            } else {
+                if (k > 15 and k != 23 and k != 31 and k != avail_k) continue;
+            }
             const rate = expected / (1.0 + rc * @as(f64, @floatFromInt(k)));
             if (rate > best_rate) {
                 best_rate = rate;
@@ -367,7 +389,7 @@ pub const SuffixPolicy = struct {
         const df_k: f64 = std.math.clamp(@as(f64, df_proposed_ema), 1.0, 7.0);
         const df_acc: f64 = @max(0.0, @as(f64, df_acc_ema));
         const lanes_f: f64 = @floatFromInt(@max(1, batch_lanes));
-        const draft_ratio = BASE_DRAFT_COST_RATIO / @sqrt(lanes_f);
+        const draft_ratio = @max(0.0, base_draft_ratio) / @sqrt(lanes_f);
         const df_rate = (1.0 + df_acc) / (1.0 + rc * df_k + draft_ratio);
         if (best_k >= 2 and best_rate > df_rate * (1.0 + MARGIN)) return best_k;
         return 0;
