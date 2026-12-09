@@ -235,7 +235,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         const room = l.seq.cap - fed - 1;
         var base_k = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), @min(room, df.BLOCK - 1));
         if (dr.max_draft_c4 > 0 and requests.len >= 4) base_k = @min(base_k, dr.max_draft_c4);
-        if (rate_guard_on) base_k = l.rate_guard.maxDraftCap(base_k);
+        if (rate_guard_on) base_k = @intCast(l.rate_guard.maxDraftCap(base_k));
         const base_stop = lanes_draft.stopFor(self, rule, r.stream.sampling);
         const eff: DraftCap = if (dr.use_legacy_stop and !plain and base_k > 2 and base_stop < 0 and !mtp.isSampled(r.stream.sampling))
             adaptiveCap(l.acc_ema, base_k, base_stop, requests.len)
