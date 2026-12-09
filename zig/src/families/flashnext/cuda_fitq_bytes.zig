@@ -21,6 +21,23 @@ pub fn header(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
     return text;
 }
 
+/// Whether the folder's FITQ header bundles a vision tower (HF `model.visual.` or MLX `vision_tower.`).
+pub fn hasVision(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
+    const text = try header(gpa, io, dir);
+    defer gpa.free(text);
+    return headerHasVision(gpa, text);
+}
+
+pub fn headerHasVision(gpa: std.mem.Allocator, text: []const u8) !bool {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, text, " "), .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadTopLevel;
+    const tensors = parsed.value.object.get("tensors") orelse return error.BadTopLevel;
+    if (tensors != .object) return error.BadFieldType;
+    return tensors.object.contains("model.visual.patch_embed.proj.weight") or
+        tensors.object.contains("vision_tower.patch_embed.proj.weight");
+}
+
 /// Every record the engine uploads, by its parts' bytes (the int8 embedding as stored).
 pub fn deviceBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
     return rankBytes(gpa, io, dir, 1, 0);
@@ -213,4 +230,22 @@ test "FITQ device bytes at two ranks: the shared expert's records follow TF_FLAS
     try std.testing.expectEqual(Share.whole, shareOfMode(layers[1] ++ up, 1, 0, .layers));
     // the router's shared gate and the other records are not the shared expert's
     try std.testing.expectEqual(Share.whole, shareOfMode("model.language_model.layers.0.mlp.shared_expert_gate.weight", 2, 1, .layers));
+}
+
+test "FITQ header vision probe distinguishes bundled vision towers from --vision omit packs" {
+    const omit =
+        \\{"format":"FITQ","meta":{},"tensors":{
+        \\"model.language_model.norm.weight":{"kind":"exact","shape":[2048],"parts":{"data":[0,4096]}}},"version":1}
+    ;
+    const hf =
+        \\{"format":"FITQ","meta":{},"tensors":{
+        \\"model.visual.patch_embed.proj.weight":{"kind":"exact","shape":[1152,3,2,16,16],"parts":{"data":[0,3538944]}}},"version":1}
+    ;
+    const mlx =
+        \\{"format":"FITQ","meta":{},"tensors":{
+        \\"vision_tower.patch_embed.proj.weight":{"kind":"exact","shape":[1152,2,16,16,3],"parts":{"data":[0,3538944]}}},"version":1}
+    ;
+    try std.testing.expect(!try headerHasVision(std.testing.allocator, omit));
+    try std.testing.expect(try headerHasVision(std.testing.allocator, hf));
+    try std.testing.expect(try headerHasVision(std.testing.allocator, mlx));
 }

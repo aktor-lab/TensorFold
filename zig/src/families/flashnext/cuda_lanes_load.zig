@@ -13,7 +13,11 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     try @import("env_validate.zig").startup();
     if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
     // --vision on a checkpoint without a tower refuses by name (core's gate) before a stream or a weight loads
-    if (o.vision != null) _ = try @import("engine_api").visionGate(true, try @import("qwen_vision").Settings.read(gpa, io, dir) != null);
+    if (o.vision != null) {
+        const has_cfg = try @import("qwen_vision").Settings.read(gpa, io, dir) != null;
+        const has_weights = has_cfg and (!try @import("core").fitq.present(io, dir) or try @import("cuda_fitq_bytes.zig").hasVision(gpa, io, dir));
+        _ = try @import("engine_api").visionGate(true, has_weights);
+    }
     var load_cache = @import("core").checkpoint.cache.Load.begin(io, o.tp > 1);
     defer load_cache.deinit();
     const Cuda = F.Cuda;
@@ -106,7 +110,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     const e = own.engine;
     if (o.vision) |limits| {
         if (own.set != null) return error.VisionCapturedSetUnsupported;
-        own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, if (o.kv8) own.glue.f.prep8_media else own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
+        own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, e.heads.hidden(), if (o.kv8) own.glue.f.prep8_media else own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
         own.engine.image_factory = own.vision;
     }
     errdefer if (own.vision) |v| v.deinit();
@@ -135,7 +139,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         const used = cuda.usage(false);
         const pt = try @import("cuda_pages.zig").pageTest();
         const ring_b: u64 = if (o.drafter != null) @import("dflash.zig").ring_bytes else 0;
-        const one_seq: u64 = try prompt.seqBytesPaged(window, pt, e.heads) + ring_b + visionBytes(o);
+        const one_seq: u64 = try prompt.seqBytesPaged(window, pt, e.heads) + ring_b + visionBytes(o, e.heads.hidden());
         const fit_seq: u64 = if (o.one_stream) one_seq else blk: {
             const fit_plan: auto_window.Plan = .{
                 .heads = e.heads,
@@ -144,7 +148,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
                 .dflash = o.drafter != null,
                 .tp2_head = false,
                 .chunk = e.busy_chunk,
-                .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 else 0,
+                .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * e.heads.hidden() * 2 else 0,
                 .image_per_row = if (o.vision != null) 16 else 0,
             };
             const streams_n: u64 = @max(1, @as(u64, o.requested_lanes));
@@ -216,7 +220,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .dflash = own.dflash != null,
         .tp2_head = o.drafts and o.tp == 2,
         .chunk = own.engine.chunk,
-        .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 else 0,
+        .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * own.engine.heads.hidden() * 2 else 0,
         .image_per_row = if (o.vision != null) 16 else 0,
     };
     // contiguous caches without --slide (one rank or two, with or without --vision): each request reserves its own rows
@@ -280,9 +284,9 @@ fn logitsBytes(round_streams: usize) usize {
 }
 
 /// A stream's image rows with --vision (its media state), else none.
-fn visionBytes(o: anytype) usize {
+fn visionBytes(o: anytype, hidden: usize) usize {
     const v = o.vision orelse return 0;
-    return @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+    return @as(usize, v.image_tokens) * hidden * 2 + 16 * o.context;
 }
 
 /// A captured set must provide every launch before it can replace the owned glue.

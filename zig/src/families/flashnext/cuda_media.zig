@@ -56,7 +56,7 @@ pub fn inject(view: ?View, rows: anytype, stream: cuda.Stream, out: u64, pos: us
     } else {
         var row0: usize = 0;
         for (rows) |l| {
-            if (l.seq.media) |m| try m.image.inject(stream, out + row0 * wt.wide * 2, l.pos, l.rows, wt.streams);
+            if (l.seq.media) |m| try m.image.inject(stream, out + row0 * m.image.width * wt.streams * 2, l.pos, l.rows, wt.streams);
             row0 += l.rows;
         }
     }

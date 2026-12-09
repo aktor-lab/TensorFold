@@ -79,5 +79,6 @@ pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32,
     if (rank != 0) return 0;
     const v = @import("qwen_vision");
     const c = ((try v.Settings.read(a, io, dir)) orelse return 0).tower; // no tower: open refuses --vision by name
+    if (try core.fitq.present(io, dir) and !try @import("cuda_fitq_bytes.zig").hasVision(a, io, dir)) return 0;
     return v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, v.max_patches);
 }

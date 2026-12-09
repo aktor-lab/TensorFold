@@ -145,3 +145,32 @@ test "a request's ledger price covers what its stream allocates at every cache s
     try std.testing.expectEqual(@as(u64, 12 * (2 * 1 * 256 * 2 + 128 * 2) + 12 * 128 * 2 / 4), two.layout.token_bytes);
     try std.testing.expectEqual(@as(u32, 0), perRequest(plans[0]).lookahead);
 }
+
+test "Qwen4-35B-A3B auto-window accounts for image_fixed (2048 hidden) and image_per_row with fp8 KV + DFlash2" {
+    const t = std.testing;
+    const wt = @import("cuda_prompt_wt.zig");
+    const saved = with8(true);
+    defer prompt.kv8 = saved.was;
+    const base: Plan = .{ .heads = .qwen4_moe, .chunk = 1536, .head = wt.vocab, .dflash = true };
+    const vis: Plan = .{
+        .heads = .qwen4_moe,
+        .chunk = 1536,
+        .head = wt.vocab,
+        .dflash = true,
+        .image_fixed = 4096 * Heads.qwen4_moe.hidden() * 2,
+        .image_per_row = 16,
+    };
+    const room: u64 = 4 << 30;
+    const w_base = fit(base, 4, room, 262144).?;
+    const w_vis = fit(vis, 4, room, 262144).?;
+    try t.expect(w_vis <= w_base);
+    try t.expect(4 * vis.bytes(w_vis) + margin <= room);
+    try t.expect(w_vis == 262144 or 4 * vis.bytes(w_vis + step) + margin > room);
+    const price = perRequest(vis);
+    for ([_]usize{ 1, 33, 4096, 65536 }) |cap| {
+        const asked = price.layout.fixed_bytes + price.layout.token_bytes * cap;
+        const held = vis.bytesAtCap(cap) + vis.image_fixed + vis.image_per_row * cap;
+        try t.expect(asked >= held);
+        try t.expect(asked - held < 4 * price.layout.token_bytes);
+    }
+}

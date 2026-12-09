@@ -2,6 +2,7 @@
 const std = @import("std");
 
 pub fn steps(b: *std.Build, cuda: *std.Build.Module, flashnext: *std.Build.Module, native: *std.Build.Module) void {
+    b.step("test-flashnext-vision-host", "FITQ vision width, omit gate, media stride and auto-window without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = flashnext, .filters = &.{ "--vision", "Vision.load", "FITQ header vision", "Qwen4-35B-A3B (width 2048)", "Qwen4-35B-A3B auto-window", "an image lane", "image rows reach" } })).step);
     const fitq = b.addTest(.{ .root_module = flashnext, .filters = &.{ "FITQ admission dry run:", "FITQ dense loader:", "FITQ experts:" } });
     b.step("test-flashnext-fitq-host", "FITQ header admission, projection and expert mapping without devices").dependOn(&b.addRunArtifact(fitq).step);
     b.step("test-flashnext-warm-host", "Actual CUDA warm image policy and lane admission without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = flashnext, .filters = &.{ "a reply's warm pass", "four concurrent streams all retain MTP", "eight concurrent streams all retain MTP" } })).step);

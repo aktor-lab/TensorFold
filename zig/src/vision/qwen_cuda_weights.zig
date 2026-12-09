@@ -28,6 +28,10 @@ const Reader = struct {
         if (!hf) {
             core.checkpoint.cache.close(&ck);
             ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, mlx_prefix);
+            if (ck.records != null and !ck.has(mlx_prefix ++ "patch_embed.proj.weight")) {
+                core.checkpoint.cache.close(&ck);
+                return error.NoVisionTower;
+            }
         }
         return .{ .ck = ck, .prefix = if (hf) hf_prefix else mlx_prefix, .hf = hf };
     }

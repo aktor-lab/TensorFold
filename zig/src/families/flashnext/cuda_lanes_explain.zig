@@ -9,6 +9,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
+        error.NoVisionTower, error.BadVisionWidth, error.UnsupportedQwenVision => explain(err),
         error.FlashNextKv8Unsupported => "--kv-cache fp8 (Flash Next's 8-bit caches) runs on one GPU on our own glue, with whole windows and no --slide: leave out --tp, TF_FLASHNEXT_KV_PAGES, TF_FLASHNEXT_PAGE_TEST, TENSORFOLD_CUDA_KERNELS and --slide, or serve without --kv-cache fp8",
         error.FlashNextSoloChunkOverRoom => "TF_FLASHNEXT_CHUNK_SOLO's prompt pass does not fit the card beside one stream at this --context: lower it, or unset it for the widest pass that fits",
         error.FlashNextPassOverRoom => "the prompt pass's scratch at TF_FLASHNEXT_CHUNK's rows does not fit the card after the weights: lower --context or TF_FLASHNEXT_CHUNK, or free device memory",

@@ -84,3 +84,25 @@ test "a paged stream's media rows take the paged launches: the same arguments, i
     try std.testing.expectEqual([7]u32{ 3, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1, 256, 1, 1, 0 }, Capture.configs[0]);
     try std.testing.expectEqual([7]u32{ 8 / wt.index_ratio + 2, 1, 1, 128, 1, 1, 0 }, Capture.configs[1]);
 }
+
+test "Qwen4-35B-A3B (width 2048) multi-lane inject uses 2048*4 row stride and qwen4_moe attention heads" {
+    const Heads = @import("cuda_heads.zig").Heads;
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Capture.launch;
+    const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(99) };
+    Capture.calls = 0;
+    var m0 = view(&d, 1000);
+    m0.image.width = Heads.qwen4_moe.hidden();
+    var m1 = view(&d, 1100);
+    m1.image.width = Heads.qwen4_moe.hidden();
+    const Row = struct { seq: struct { media: ?media.View }, pos: usize, rows: usize = 1 };
+    const rows = [_]Row{ .{ .seq = .{ .media = m0 }, .pos = 2 }, .{ .seq = .{ .media = null }, .pos = 2 }, .{ .seq = .{ .media = m1 }, .pos = 5 } };
+    try media.inject(null, &rows, s, 9000, 0, 3);
+    try std.testing.expectEqualSlices(u64, &.{ 1000, 2000, 9000, 2, 20, 2048, 4 }, Capture.values[0][0..7]);
+    try std.testing.expectEqualSlices(u64, &.{ 1100, 2000, 9000 + 2 * Heads.qwen4_moe.wide() * 2, 5, 20, 2048, 4 }, Capture.values[1][0..7]);
+    try m0.attn(s, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1e-6, 3, .qwen4_moe, .{});
+    const eps: u32 = @bitCast(@as(f32, 1e-6));
+    const delta: u32 = @bitCast(@as(i32, -2));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, eps, Heads.qwen4_moe.projN(), Heads.qwen4_moe.q, Heads.qwen4_moe.kv, wt.index_heads, wt.index_dim, wt.half, 3000, 20, delta }, Capture.values[2][0..21]);
+    try std.testing.expectEqual([7]u32{ 3, Heads.qwen4_moe.q + Heads.qwen4_moe.kv + wt.index_heads + 1, 1, 256, 1, 1, 0 }, Capture.configs[2]);
+}
