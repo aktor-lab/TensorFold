@@ -120,11 +120,6 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
     const plain = dr.plain.holds(requests.len, positions);
     const suffix_on = suffixEnabled();
     const rate_guard_on = self.engine.offloadRateGuardEnabled();
-    if (rate_guard_on and dr.policy.total_obs == 0) {
-        for (&dr.policy.tables) |*tbl| {
-            if (tbl.init_rc < 0.12) tbl.init_rc = 0.12;
-        }
-    }
     const row_cost = dr.explicit_row_cost orelse rowCostFor(requests.len);
     const skip_plain = plain and dr.skip_ingest;
     const check_adaptive = !plain and dr.skip_ingest and dr.plain_acc_min > 0.0 and

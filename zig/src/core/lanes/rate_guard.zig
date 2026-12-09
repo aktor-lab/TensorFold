@@ -23,8 +23,13 @@ pub const RateGuard = struct {
     /// Refresh plain baseline every N rounds so `plain_rate` tracks cache-warmth shifts.
     plain_probe_interval: u32 = 40,
 
+    /// Only probe plain baseline when committed tokens/round EMA is below this threshold
+    /// (streams already committing >= 2.8 tok/round clearly beat plain and avoid wasted plain probes).
+    probe_commit_threshold: f64 = 2.8,
+
     plain_rate: f64 = 0.0,
     draft_rate: f64 = 0.0,
+    commit_ema: f64 = 3.0,
     plain_obs: u32 = 0,
     draft_obs: u32 = 0,
     cooldown_left: u32 = 0,
@@ -61,10 +66,13 @@ pub const RateGuard = struct {
             self.plain_obs +|= 1;
             self.since_plain_probe = 0;
         } else {
+            const c_f: f64 = @floatFromInt(committed_tokens);
             if (self.draft_obs == 0) {
                 self.draft_rate = rate;
+                self.commit_ema = c_f;
             } else {
                 self.draft_rate = (1.0 - self.alpha) * self.draft_rate + self.alpha * rate;
+                self.commit_ema = (1.0 - self.alpha) * self.commit_ema + self.alpha * c_f;
             }
             self.draft_obs +|= 1;
             self.since_plain_probe +|= 1;
@@ -92,9 +100,11 @@ pub const RateGuard = struct {
             return base_k;
         }
 
-        // Take a single plain baseline probe after initial drafted warmup, or periodically to track cache warmth.
-        if ((self.plain_obs == 0 and self.draft_obs >= self.min_draft_obs) or
-            (self.plain_obs > 0 and self.since_plain_probe >= self.plain_probe_interval))
+        // Take a single plain baseline probe only when acceptance is marginal (commit_ema < threshold),
+        // avoiding wasted plain rounds on high-acceptance code/structured streams.
+        if (self.commit_ema < self.probe_commit_threshold and
+            ((self.plain_obs == 0 and self.draft_obs >= self.min_draft_obs) or
+                (self.plain_obs > 0 and self.since_plain_probe >= self.plain_probe_interval)))
         {
             self.plain_probes += 1;
             self.since_plain_probe = 0;
@@ -166,14 +176,11 @@ test "rate_guard: high-acceptance drafting stays unthrottled at full depth" {
         try t.expectEqual(@as(usize, 7), g.maxDraftCap(7));
         g.observe(5, 7, 25.0); // 0.200 tok/ms (200 tok/s)
     }
-    // Baseline plain probe
-    try t.expectEqual(@as(usize, 0), g.maxDraftCap(7));
-    g.observe(1, 0, 10.0); // 0.100 tok/ms (100 tok/s)
-
-    // 200 tok/s >> 100 tok/s -> stays at full depth 7 with 0 throttled rounds
+    // High-acceptance (5 tok/round >= 2.8 threshold) -> skips unnecessary plain probes and stays at full depth 7!
     for (0..10) |_| {
         try t.expectEqual(@as(usize, 7), g.maxDraftCap(7));
         g.observe(5, 7, 25.0);
     }
     try t.expectEqual(@as(u64, 0), g.throttled_rounds);
+    try t.expectEqual(@as(u64, 0), g.plain_probes);
 }

@@ -628,7 +628,7 @@ pub const Pool = struct {
         if (p.flushed) return;
         p.flushed = true;
         for (p.layers.items) |l| {
-            if (l.device_dirty) l.syncTelemetryFromDevice();
+            if (l.dplan_state_dev != null) l.syncTelemetryFromDevice();
         }
         p.logTelemetry();
         if (p.cfg.profile_save_path) |save_path| {
@@ -892,15 +892,16 @@ pub const Layer = struct {
             dcopy_args.add(o.host_bank_dev);
             dcopy_args.add(o.cache_buf.ptr);
             dcopy_args.add(@as(u64, o.line_bytes));
-            try cuda.launch.launch(p.dcopy_fn.?, .{ .grid = .{ .x = 64, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &dcopy_args);
+            try cuda.launch.launch(p.dcopy_fn.?, .{ .grid = .{ .x = 128, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &dcopy_args);
 
             try execDirect(s, router, l, x, n, picks, plan, y, xin_ready, y_bf16);
             o.device_dirty = true;
             return;
         }
 
-        // Eager / wave-streaming fallback: sync device-side LRU state back to host first if needed.
-        if (o.device_dirty) try o.syncFromDevice(s);
+        // Eager / wave-streaming fallback: always sync device-side LRU state back to host first,
+        // because CUDA graph replays mutate `dplan_state_dev` on the GPU without invoking `runWith` on CPU.
+        if (o.dplan_state_dev != null) try o.syncFromDevice(s);
         const picks_host = try p.ensurePicks(pairs);
 
         // 1. Copy routed expert picks to pinned host buffer and synchronize.
