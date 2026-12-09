@@ -68,6 +68,11 @@ pub fn writebackNormBf16(pass: anytype, hc_w: wt.HcW, n: usize, branch: u64) !vo
     return wbn(pass, hc_w, 0, n, branch, s.inj, s.dummy, s.dummy, 0, 5, 1);
 }
 
+pub fn wbnTailOn() bool {
+    const raw = std.c.getenv("TF_FLASHNEXT_HC_WBN_TAIL") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
 /// hcWritebackNorm over rows [r0, r0 + n) in `mode`, carrying the FITQ down's producer when downFeed gives it.
 fn wbn(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, mode: usize, world: usize) !void {
     const s = pass.s;
@@ -76,8 +81,29 @@ fn wbn(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, branch: u64, inj: u64, 
     const h = s.h + r0 * w_k * 2;
     const pss = s.pss + r0 * (w_k / 256) * 4;
     const norm = s.norm + r0 * w_k * 2;
+    pass.wbn_tail_fed = false;
     const feed = if (r0 == 0) @import("cuda_fitq_pass.zig").downFeed(pass, hc_w) else null;
-    if (feed) |f| return pass.tri.own.?.hcWritebackNormFeed(pass.stream, h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, d, streams, mode, s.slots - 1, s.slots, world, f);
+    if (feed) |f| {
+        const gf = @import("cuda_glue_feed.zig");
+        if (wbnTailOn() and d == 2048 and streams == 4 and n >= gf.rows_from and gf.rowsOn() and
+            (mode == 0 or mode == 5 or mode == 6 or mode == 7))
+        {
+            if (hc_w.down.fitq) |fq_dn| {
+                if (fq_dn.tail) |tw| {
+                    if (tw.mode == .bf16 and tw.n == 4 and tw.k == 8192 and tw.scale == 1.0 and tw.codes != 0) {
+                        if (pass.k.fitq) |kit| {
+                            if (kit.tail != 0) {
+                                try pass.tri.own.?.hcWritebackNormFeedTail(pass.stream, h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, tw.codes, kit.tail, eps, n, mode, s.slots - 1, s.slots, f);
+                                pass.wbn_tail_fed = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return pass.tri.own.?.hcWritebackNormFeed(pass.stream, h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, d, streams, mode, s.slots - 1, s.slots, world, f);
+    }
     try pass.tri.hcWritebackNorm(h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, d, streams, mode, s.slots - 1, s.slots, world);
 }
 

@@ -463,6 +463,7 @@ pub const Glue = struct {
     }
 
     pub const hcWritebackNormFeed = feed_.hcWritebackNormFeed;
+    pub const hcWritebackNormFeedTail = feed_.hcWritebackNormFeedTail;
     pub const hcReduceActFitq = feed_.hcReduceActFitq;
     pub const hcRotDown = feed_.hcRotDown;
     pub const spread_rows = feed_.spread_rows;

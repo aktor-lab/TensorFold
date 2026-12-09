@@ -39,12 +39,19 @@ __device__ __forceinline__ float hcr_subwarp_sum(const float (&q)[8]) {
     return __fadd_rn(__fadd_rn(c0, c2), __fadd_rn(c1, c3));  // offsets 4, 2, 1
 }
 
-template <int MODE, bool FEED, int D = HCR_D, int BS = HCR_BS, bool HALF_SMEM = false>
+__device__ __forceinline__ float hcr_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+template <int MODE, bool FEED, int D = HCR_D, int BS = HCR_BS, bool HALF_SMEM = false, bool FUSE_TAIL = false>
 __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
                                             const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
                                             const float* __restrict__ Y, const float* __restrict__ WTS,
                                             const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORM, long long RS,
-                                            float eps, int TOPK, int SLOTS, int WORLD, const HcFeed& f) {
+                                            float eps, int TOPK, int SLOTS, int WORLD, const HcFeed& f,
+                                            const unsigned char* __restrict__ W_TAIL = nullptr, float* __restrict__ TAIL_OUT = nullptr) {
     using namespace tf_fitq;
     constexpr int S = HCR_S, NC = D / 256, NT = D / 8, WIDE = D * S;
     constexpr int SLICES = BS / 256, ITEMS = WIDE / SLICES / NT;
@@ -142,6 +149,7 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
         }
     }
     __syncthreads();
+    __nv_bfloat16* s_norm = reinterpret_cast<__nv_bfloat16*>(xs);
 #pragma unroll
     for (int s = 0; s < S; ++s) {
         float all = 0.0f;
@@ -153,6 +161,47 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
 #pragma unroll
         for (int j = 0; j < 8; ++j) hv[s][j] = rbf(__fmul_rn(__fmul_rn(hv[s][j], rinv), sc[j]));
         hcr_store8(NORM + static_cast<long long>(r) * S * D + s * D + d0, hv[s]);
+        if constexpr (FUSE_TAIL) {
+            hcr_store8(s_norm + s * D + d0, hv[s]);
+        }
+    }
+    if constexpr (FUSE_TAIL) {
+        static_assert(D == HCR_D2048 && S == 4 && NC == 8, "FUSE_TAIL geometry");
+        // Bit-exact match to tf_qmmf_bf16_narrow8_bm64 (SK=8, mma.sync.m16n8k16): warp w computes slice w (16 k64 groups).
+        __syncthreads();
+        constexpr int TILE_BYTES = 64 * 64 * 2;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int g0 = warp * 16;
+        const uint32_t* s_norm_u32 = reinterpret_cast<const uint32_t*>(s_norm);
+        const bool is_row0 = (lane < 4);
+#pragma unroll 1
+        for (int it = 0; it < 16; ++it) {
+            const int g = g0 + it;
+            const uint2* pw2 = reinterpret_cast<const uint2*>(W_TAIL + static_cast<size_t>(g) * TILE_BYTES);
+#pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                const int k0 = (g * 64 + kt * 16) >> 1; // in bf16x2 (uint32_t) units
+                uint32_t a[4] = {0u, 0u, 0u, 0u};
+                if (is_row0) {
+                    a[0] = s_norm_u32[k0 + lane];
+                    a[2] = s_norm_u32[k0 + 4 + lane];
+                }
+                const uint2 wv = __ldg(pw2 + kt * 32 + lane);
+                qmm_frag::mma(acc, a, wv.x, wv.y);
+            }
+        }
+        if (lane < 2) {
+            pss_s[warp][2 * lane]     = acc[0];
+            pss_s[warp][2 * lane + 1] = acc[1];
+        }
+        __syncthreads();
+        if (t < 4) {
+            float tot = pss_s[0][t];
+#pragma unroll
+            for (int s = 1; s < 8; ++s) tot = __fadd_rn(tot, pss_s[s][t]);
+            TAIL_OUT[static_cast<long long>(r) * 4 + t] = tot;
+        }
+        __syncthreads();
     }
     if constexpr (!FEED) return;
     else {
@@ -331,4 +380,31 @@ extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_moe_bf16
     const __nv_bfloat16* INJ, const __nv_bfloat16* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS, HcFeed f) {
     if (f.xq) hc_wbn_rows<7, true, HCR_D2048, HCR_BS4096, true>(H, HOUT, PSS, SHARED, INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
     else hc_wbn_rows<7, false, HCR_D2048, HCR_BS4096, false>(H, HOUT, PSS, SHARED, INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows0_tail_d2048(
+    const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM,
+    const unsigned char* W_TAIL, float* TAIL_OUT, float eps, HcFeed f) {
+    hc_wbn_rows<0, true, HCR_D2048, HCR_BS4096, false, true>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f, W_TAIL, TAIL_OUT);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_bf16_tail_d2048(
+    const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* BR,
+    const __nv_bfloat16* INJ, const float* SCALE, __nv_bfloat16* NORM,
+    const unsigned char* W_TAIL, float* TAIL_OUT, float eps, HcFeed f) {
+    hc_wbn_rows<5, true, HCR_D2048, HCR_BS4096, false, true>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f, W_TAIL, TAIL_OUT);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_moe_bf16_tail_d2048(
+    const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* SHARED,
+    const __nv_bfloat16* INJ, const __nv_bfloat16* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM,
+    const unsigned char* W_TAIL, float* TAIL_OUT, float eps, int TOPK, int SLOTS, HcFeed f) {
+    hc_wbn_rows<6, true, HCR_D2048, HCR_BS4096, false, true>(H, HOUT, PSS, reinterpret_cast<const float*>(SHARED), INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f, W_TAIL, TAIL_OUT);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_moe_bf16_shf32_tail_d2048(
+    const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* SHARED,
+    const __nv_bfloat16* INJ, const __nv_bfloat16* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM,
+    const unsigned char* W_TAIL, float* TAIL_OUT, float eps, int TOPK, int SLOTS, HcFeed f) {
+    hc_wbn_rows<7, true, HCR_D2048, HCR_BS4096, false, true>(H, HOUT, PSS, SHARED, INJ, reinterpret_cast<const float*>(Y), WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f, W_TAIL, TAIL_OUT);
 }

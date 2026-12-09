@@ -108,6 +108,7 @@ pub fn Pass(comptime Tri: type) type {
         moe_y_bf16: bool = false,
         /// The pending MoE write-back sits in BF16 routed slots of s.y + optional direct shared BF16 buffer.
         pending_y_bf16: bool = false,
+        wbn_tail_fed: bool = false,
         pending_shared_bf16: u64 = 0,
         pending_shared_f32: bool = false,
         /// `tp_mailbox_moe_wb` already wrote the last MoE branch into s.h and updated s.pss for all rows (skip next wri
@@ -364,6 +365,7 @@ pub fn Pass(comptime Tri: type) type {
             self.pending_f32 = false;
             self.moe_y_bf16 = false;
             self.pending_y_bf16 = false;
+            self.wbn_tail_fed = false;
             self.pending_shared_bf16 = 0;
             self.pending_shared_f32 = false;
             self.pss_ready = false;
@@ -621,6 +623,7 @@ pub fn Pass(comptime Tri: type) type {
             self.pending_f32 = false;
             self.moe_y_bf16 = false;
             self.pending_y_bf16 = false;
+            self.wbn_tail_fed = false;
             self.pending_shared_bf16 = 0;
             self.pending_shared_f32 = false;
             self.pss_ready = false;

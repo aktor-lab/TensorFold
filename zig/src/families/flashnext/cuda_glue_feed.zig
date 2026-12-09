@@ -142,6 +142,38 @@ pub fn wbnRowsDims(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, 
     }
 }
 
+
+/// Prompt rows writeback + normalize + FITQ down producer + fused N=4 BF16 inject tail (D=2048, S=4).
+pub fn hcWritebackNormFeedTail(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, w_tail: u64, tail_out: u64, eps: f32, rows: usize, mode: usize, topk: usize, slots: usize, feed: HcFeed) !void {
+    if (topk >= slots) return error.RowShape;
+    var a: cuda.Args = .{};
+    const grid: [3]usize = .{ rows, 1, 1 };
+    const threads: u32 = rows_threads_d2048;
+    const shared: u32 = rows_shared_d2048;
+    switch (mode) {
+        0 => {
+            ptrs(&a, &.{ h, pss, scale, norm, w_tail, tail_out });
+            a.add(eps);
+            a.add(feed);
+            try go(g.f.wbn_rows0_tail_d2048, s, grid, threads, shared, &a);
+        },
+        5 => {
+            ptrs(&a, &.{ h, hout, pss, branch, inj, scale, norm, w_tail, tail_out });
+            a.add(eps);
+            a.add(feed);
+            try go(g.f.wbn_rows_bf16_tail_d2048, s, grid, threads, shared, &a);
+        },
+        6, 7 => {
+            ptrs(&a, &.{ h, hout, pss, branch, inj, y, wts, scale, norm, w_tail, tail_out });
+            a.add(eps);
+            ints(&a, &.{ topk, slots });
+            a.add(feed);
+            try go(if (mode == 7) g.f.wbn_rows_moe_bf16_shf32_tail_d2048 else g.f.wbn_rows_moe_bf16_tail_d2048, s, grid, threads, shared, &a);
+        },
+        else => return error.RowShape,
+    }
+}
+
 /// fn_hc_reduce_act for a FITQ read-out: bf16 rows below `tcol`, the exact tail's K slices after, then `feed`.
 pub fn hcReduceActFitq(g: *const Glue, s: cuda.Stream, ybf: u64, ldy: usize, tcol: usize, tail: u64, tsk: usize, t: usize, act: u64, xs: u64, inj: u64, rows: usize, streams: usize, low: usize, has_inj: usize, feed: ?HcFeed) !void {
     const cols = low + has_inj * streams;

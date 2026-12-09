@@ -213,20 +213,29 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
     const hc_wide: usize = fg_dn.d;
     const hc_low: usize = fg_up.d;
     const hc_dims: usize = hc_wide / streams;
-    const side = if (tailSideOn() and fused == null) s.side else null;
+    const tail_fed = fed and fused == null and pass.wbn_tail_fed;
+    pass.wbn_tail_fed = false;
+    const side = if (tailSideOn() and fused == null and !tail_fed) s.side else null;
     if (f.tail) |tw| {
-        const ts = if (side) |x| x.stream else pass.stream;
-        if (side) |x| {
-            try x.fork.record(pass.stream);
-            try x.stream.wait(x.fork);
+        if (tail_fed) {
+            tail = kit.tail;
+            tsk = 1;
+            tn = tw.n;
+            tcol = f.tail_col;
+        } else {
+            const ts = if (side) |x| x.stream else pass.stream;
+            if (side) |x| {
+                try x.fork.record(pass.stream);
+                try x.stream.wait(x.fork);
+            }
+            // prompt rows: the tail's K slices on their own blocks (sk times the fused plan's few), summed by the reduce
+            tsk = if (tailSpreadOn()) try pass.k.native_lane.matmulSlicesSpread(ts, s.norm, hc_wide, n, tw, kit.tail, s.native_part) else try pass.k.nativeSlices(ts, s.norm, hc_wide, n, tw, kit.tail, s.native_part);
+            if (tsk > 1) tail = s.native_part;
+            tn = tw.n;
+            tcol = f.tail_col;
+            if (fused != null and hc_w.has_inj == 1) try g.hcInject(ts, tail, tsk, tn, s.inj, n, streams);
+            if (side) |x| try x.join.record(x.stream);
         }
-        // prompt rows: the tail's K slices on their own blocks (sk times the fused plan's few), summed by the reduce
-        tsk = if (tailSpreadOn()) try pass.k.native_lane.matmulSlicesSpread(ts, s.norm, hc_wide, n, tw, kit.tail, s.native_part) else try pass.k.nativeSlices(ts, s.norm, hc_wide, n, tw, kit.tail, s.native_part);
-        if (tsk > 1) tail = s.native_part;
-        tn = tw.n;
-        tcol = f.tail_col;
-        if (fused != null and hc_w.has_inj == 1) try g.hcInject(ts, tail, tsk, tn, s.inj, n, streams);
-        if (side) |x| try x.join.record(x.stream);
     }
     if (fused) |a| {
         try g.hcReadout(pass.stream, dt.l[0].code, a);
@@ -248,7 +257,7 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
             }
         } else try kit.runFed(pass.stream, l, n);
     } else if (fed) return error.UnexpectedTensor else try kit.run(pass.stream, dt, s.norm, n);
-    if (f.tail != null) if (side) |x| try pass.stream.wait(x.join);
+    if (f.tail != null and !tail_fed) if (side) |x| try pass.stream.wait(x.join);
     // the up's producer rows from the reduce when its geometry is feed_up's
     const ul = Kit.fedLaunch(ut, fg_up.d, fg_up.rot_in);
     const feed: ?g_feed.HcFeed = if (ul) |l| .{ .isign = l.isign, .xq = kit.x.xq, .ldq = @intCast(kit.x.ldx), .xamax = kit.x.amax, .xsum = kit.x.sum } else null;
