@@ -28,6 +28,7 @@ pub const RateGuard = struct {
     plain_obs: u32 = 0,
     draft_obs: u32 = 0,
     cooldown_left: u32 = 0,
+    probe_left: u32 = 0,
     current_cooldown: u32 = 8,
     since_plain_probe: u32 = 0,
     throttled_rounds: u64 = 0,
@@ -77,11 +78,18 @@ pub const RateGuard = struct {
     pub fn maxDraftCap(self: *RateGuard, base_k: usize) usize {
         if (!self.enabled or base_k == 0) return base_k;
 
-        // If currently in plain cooldown, stay plain until cooldown expires (then re-probe drafting).
+        // If currently in plain cooldown, stay plain until cooldown expires (then grant 2 draft re-probe rounds).
         if (self.cooldown_left > 0) {
             self.cooldown_left -= 1;
+            if (self.cooldown_left == 0) self.probe_left = 2;
             self.throttled_rounds += 1;
             return 0;
+        }
+
+        // Re-probe drafting after cooldown so recovery can observe improved acceptance before re-evaluating.
+        if (self.probe_left > 0) {
+            self.probe_left -= 1;
+            return base_k;
         }
 
         // Take a single plain baseline probe after initial drafted warmup, or periodically to track cache warmth.
@@ -97,6 +105,7 @@ pub const RateGuard = struct {
         if (self.plain_obs > 0 and self.draft_obs >= self.min_draft_obs) {
             if (self.draft_rate < self.plain_rate * self.throttle_margin) {
                 self.cooldown_left = if (self.current_cooldown > 0) self.current_cooldown - 1 else 0;
+                if (self.cooldown_left == 0) self.probe_left = 2;
                 self.current_cooldown = @min(self.current_cooldown * 2, self.max_cooldown);
                 self.throttled_rounds += 1;
                 return 0;

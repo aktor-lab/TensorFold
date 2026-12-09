@@ -1042,7 +1042,6 @@ pub const Layer = struct {
             offset = end;
         }
         if (o.dplan_state_dev != null) try o.syncToDevice(s);
-        _ = lay;
     }
 };
 
