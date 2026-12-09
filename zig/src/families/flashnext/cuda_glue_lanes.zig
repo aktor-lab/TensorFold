@@ -84,6 +84,8 @@ pub fn allowShared(f: anytype) !void {
     try f.chunks_pairs8.allowDynamicShared(shapes.pairsSmem(shapes.tile_heads));
     try f.chunks_one8.allowDynamicShared(shapes.oneSmem());
     try f.fused8.allowDynamicShared(shapes.oneSmem());
+    try f.fused8_g8_pipe.allowDynamicShared(shapes.fused8G8PipeSmem());
+    try f.fused8_g8_rows2.allowDynamicShared(shapes.fused8G8Rows2Smem());
     try f.chunks_pairs8_lanes.allowDynamicShared(shapes.pairsSmem(shapes.tile_heads));
     for (f.scores_tile[0..3], f.scores_lanes[0..3]) |one, lanes| {
         try one.allowDynamicShared(shapes.scores_staged);

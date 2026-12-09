@@ -399,10 +399,10 @@ pub const Tri = struct {
         return g.attnFused2(t.s, q, kc, vc, pos, out, ids, nk, sparse, rows, h);
     }
 
-    /// Whether dense prompt rows may take attnFused2: our glue, bf16 caches in one window, TF_FLASHNEXT_ATTN_ROWS2 on.
+    /// Whether dense prompt rows may take attnFused2: our glue, contiguous window (bf16 or kv8), TF_FLASHNEXT_ATTN_ROWS2 on.
     pub fn rows2Usable(t: Tri, pg: Pg) bool {
-        const g = t.glue("_chunks") orelse return false;
-        return pg.pt == 0 and !g.kv8 and glue_.rows2On();
+        _ = t.glue("_chunks") orelse return false;
+        return pg.pt == 0 and glue_.rows2On();
     }
 
     /// Whether every launch that reads or writes the caches is ours, so a stream's caches may be paged.

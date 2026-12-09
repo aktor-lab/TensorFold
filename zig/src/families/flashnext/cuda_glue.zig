@@ -251,15 +251,29 @@ pub const Glue = struct {
         ints(&a, &.{ wt.index_idw, 1 });
         if (pg.pt != 0) a.add(pg);
         if (g.kv8 and pg.pt != 0) return error.Kv8OnPages;
+        if (g.kv8 and group <= 8 and fns_mod.fused8PipeOn()) {
+            return go(g.f.fused8_g8_pipe, s, .{ rows, kv, 1 }, 128, shapes.fused8G8PipeSmem(), &a);
+        }
         const smem = if (pg.pt != 0 or g.kv8) oneSmem() else chunkSmem(1);
         try go(if (pg.pt != 0) g.f.fused_paged else if (g.kv8) g.f.fused8 else g.f.fused, s, .{ rows, kv, 1 }, 128, smem, &a);
     }
 
-    /// attnFused's bytes for dense rows (keys 0 .. pos, no QSA selection) two a block (fn_attn_fused2): each pair's
+    /// attnFused's bytes for dense rows (keys 0 .. pos, no QSA selection) two a block (fn_attn_fused2 / fn_attn_fused8_g8_rows2).
     pub fn attnFused2(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads) !void {
         const kv: usize = h.kv;
         const group = h.q / kv;
-        if (group > tile_heads or g.kv8) return error.RowShape;
+        if (group > tile_heads) return error.RowShape;
+        if (g.kv8) {
+            if (group <= 8 and fns_mod.fused8DenseOn()) {
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
+                ints(&a, &.{ rows, h.q, kv, group, 512 });
+                a.add(@as(f32, 0.0625));
+                ints(&a, &.{ wt.index_idw, 1 });
+                return go(g.f.fused8_g8_rows2, s, .{ cdiv(rows, 2), kv, 1 }, 128, shapes.fused8G8Rows2Smem(), &a);
+            }
+            return g.attnFused(s, q, kc, vc, pos, out, ids, nk, sparse, rows, h, .{});
+        }
         var a: cuda.Args = .{};
         ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
         ints(&a, &.{ rows, h.q, kv, group, 512 });

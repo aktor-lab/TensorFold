@@ -494,6 +494,8 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_fused8(const __nv_bflo
                                             OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
 }
 
+#include "flashnext_attn_fused8.cuh"
+
 extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one8(const __nv_bfloat16* __restrict__ Q, const uint8_t* __restrict__ KC,
                                                                       const uint8_t* __restrict__ VC, const int* __restrict__ POS0,
                                                                       float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,

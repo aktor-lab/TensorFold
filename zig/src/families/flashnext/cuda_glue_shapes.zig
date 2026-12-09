@@ -26,6 +26,15 @@ pub fn pairsSmem(group: usize) u32 {
     return @intCast((group + 1) * (tile_head_dim + 8) * 2 + 2 * 2 * 2 * 32 * (tile_head_dim + tile_head_dim / 32 * 2) + 2 * tile_heads * (32 + 8) * 2 + 512 * 4);
 }
 
+/// flashnext_attn_fused8.cuh's compact Row8 dynamic shared memory sizes for G <= 8 kv8 prompt attention.
+pub const kv8_row_bytes: u32 = tile_head_dim + tile_head_dim / 32 * 2;
+pub fn fused8G8PipeSmem() u32 {
+    return 8 * (tile_head_dim + 8) * 2 + 2 * 32 * kv8_row_bytes + 8 * (32 + 8) * 2;
+}
+pub fn fused8G8Rows2Smem() u32 {
+    return tile_heads * (tile_head_dim + 8) * 2 + 2 * 32 * kv8_row_bytes + tile_heads * (32 + 8) * 2;
+}
+
 /// The indexer scores' rows a CTA (1, 2, 4, 8) for `rows` rows, as an index into the glue's 1-, 2-, 4- and 8-row forms.
 pub fn scoreTile(rows: usize) u2 {
     return if (rows <= 1) 0 else if (rows <= 2) 1 else if (rows <= 4) 2 else 3;

@@ -109,6 +109,8 @@ pub const Fns = struct {
     chunks_pairs8: cuda.Function, // the four-warp kv8 decode chunks' sums on eight warps, two tiles at a time
     chunks_one8: cuda.Function,
     fused8: cuda.Function,
+    fused8_g8_pipe: cuda.Function,
+    fused8_g8_rows2: cuda.Function,
     prep8_lanes: cuda.Function,
     chunks_pairs8_lanes: cuda.Function,
 };
@@ -157,6 +159,16 @@ pub fn qsaTcOn() bool {
 /// TF_FLASHNEXT_GDN_KHEAD (default 1): shared-K-head GDN chunk scan (`0` uses strict bit-exact `v4_2w`).
 pub fn gdnKheadOn() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_KHEAD", true) catch true;
+}
+
+/// TF_FLASHNEXT_FUSED8_PIPE (default 1): G <= 8 exact kv8 fused prompt attention (`0` falls back to base `fn_attn_fused8`).
+pub fn fused8PipeOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_FUSED8_PIPE", true) catch true;
+}
+
+/// TF_FLASHNEXT_FUSED8_DENSE (default 1): G <= 8 exact kv8 2-row packed dense prompt attention (`0` disables dense packing).
+pub fn fused8DenseOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_FUSED8_DENSE", true) catch true;
 }
 
 pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
@@ -259,6 +271,8 @@ pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
         .chunks_pairs8 = try attn.function("fn_attn_chunks_pairs8"),
         .chunks_one8 = try attn.function("fn_attn_chunks_one8"),
         .fused8 = try attn.function("fn_attn_fused8"),
+        .fused8_g8_pipe = try attn.function("fn_attn_fused8_g8_pipe"),
+        .fused8_g8_rows2 = try attn.function("fn_attn_fused8_g8_rows2"),
         .prep8_lanes = try attn.function("fn_attn_prep8_lanes"),
         .chunks_pairs8_lanes = try attn.function("fn_attn_chunks_pairs8_lanes"),
     };
