@@ -13,6 +13,23 @@ pub fn eligible(l: q.Lane, m: usize, w: q.Weight, ldx: usize, ldy: usize) bool {
 
 pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, ldy: usize) !void {
     if (!eligible(l, m, w, ldx, ldy)) return error.StridedLaneNotSupported;
+    if (l.prompt != null) if (l.shared_down_k32) |sh128| if (m >= q.prompt_rows and w.n >= 128 and w.npad % 128 == 0 and
+        2 * q.promptBlocks(m, w.n) > l.prompt_sms)
+    {
+        const rows128 = (m + 127) / 128;
+        const band128 = @max(1, @min(rows128, (12 << 20) / (128 * w.k * 2)));
+        var a128: launch.Args = .{};
+        a128.add(x);
+        a128.add(w.codes);
+        a128.add(w.scale);
+        a128.add(y);
+        for ([_]usize{ m, w.n, w.k, w.npad, if (m == 1) w.k else ldx, band128, ldy }) |v| a128.add(@as(i32, @intCast(v)));
+        return launch.launch(sh128, .{
+            .grid = .{ .x = @intCast(rows128 * ((w.n + 127) / 128)) },
+            .block = .{ .x = 256 },
+            .shared = q.prompt_k32_shared,
+        }, s, &a128);
+    };
     const bm: usize = q.bucket(m);
     const rows = (m + bm - 1) / bm;
     if (l.shared_down32_half) |sh32h| if (bm >= 32 and m <= 64 and ((m + 31) / 32) * ((w.n + 63) / 64) < l.half_below) {
@@ -69,6 +86,10 @@ test "shared down stride: geometry, output address and stride match the contiguo
     l.clusters = true;
     l.pdl = false;
     l.half_below = 96;
+    l.prompt = null;
+    l.shared_down32_half = null;
+    l.shared_down_k32 = null;
+    l.prompt_sms = 0;
     for (&l.shared_down, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(101 + i) };
     const s: Stream = .{ .d = &d, .handle = null };
     const w: q.Weight = .{ .mode = .bf16, .codes = 11, .scales = 0, .n = 2560, .k = 640, .npad = 2560 };

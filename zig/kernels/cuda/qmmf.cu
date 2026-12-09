@@ -454,3 +454,4 @@ extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restri
 #endif
 
 #include "qmmf_bf16_tails.cuh"
+#include "qmmf_sm120_prefill.cuh"
