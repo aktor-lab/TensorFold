@@ -141,9 +141,9 @@ pub const LinesSetting = union(enum) {
 /// Runtime offload configuration parsed from environment variables.
 pub const Config = struct {
     enabled: bool = false,
-    dplan_enabled: bool = true,
+    dplan_enabled: bool = false,
     dplan_explicit: bool = false,
-    rate_guard_enabled: bool = true,
+    rate_guard_enabled: bool = false,
     rate_guard_explicit: bool = false,
     lines: LinesSetting = .fit,
     pin_override: ?u32 = null,
@@ -182,9 +182,9 @@ pub fn readConfig() !Config {
     const scratch_raw = try sys.environment.read(u32, "TF_FITQ_EXPERT_SCRATCH", default_scratch_slots);
     const scratch = std.math.clamp(scratch_raw, 1, max_scratch_slots);
     const dplan_explicit = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_DPLAN")) != null;
-    const dplan_on = try sys.environment.read(bool, "TF_FITQ_EXPERT_DPLAN", true);
+    const dplan_on = try sys.environment.read(bool, "TF_FITQ_EXPERT_DPLAN", false);
     const rate_guard_explicit = trimNonEmpty(sys.environment.rawText("TF_FITQ_OFFLOAD_RATE_GUARD")) != null;
-    const rate_guard_on = try sys.environment.read(bool, "TF_FITQ_OFFLOAD_RATE_GUARD", true);
+    const rate_guard_on = try sys.environment.read(bool, "TF_FITQ_OFFLOAD_RATE_GUARD", false);
     const log_layers = try sys.environment.read(bool, "TF_FITQ_EXPERT_LOG", false);
     const prof = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_PROFILE"));
     const prof_save = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_PROFILE_SAVE"));
@@ -640,7 +640,7 @@ pub const Pool = struct {
         if (p.flushed) return;
         p.flushed = true;
         for (p.layers.items) |l| {
-            if (l.dplan_state_dev != null) l.syncTelemetryFromDevice();
+            if (p.dplanActive() and l.dplan_state_dev != null) l.syncTelemetryFromDevice();
         }
         p.logTelemetry();
         if (p.cfg.profile_save_path) |save_path| {
@@ -920,7 +920,7 @@ pub const Layer = struct {
 
         // Eager / wave-streaming fallback: always sync device-side LRU state back to host first,
         // because CUDA graph replays mutate `dplan_state_dev` on the GPU without invoking `runWith` on CPU.
-        if (o.dplan_state_dev != null) try o.syncFromDevice(s);
+        if (p.dplanActive() and o.dplan_state_dev != null) try o.syncFromDevice(s);
         const picks_host = try p.ensurePicks(pairs);
 
         // 1. Copy routed expert picks to pinned host buffer and synchronize.
@@ -974,7 +974,7 @@ pub const Layer = struct {
             try execDirect(s, router, l, x, n, picks, plan, y, xin_ready, y_bf16);
             try o.compute_done.record(s);
             o.has_compute_done = true;
-            if (o.dplan_state_dev != null) try o.syncToDevice(s);
+            if (p.dplanActive() and o.dplan_state_dev != null) try o.syncToDevice(s);
             return;
         }
 
@@ -1061,7 +1061,7 @@ pub const Layer = struct {
             wave_idx += 1;
             offset = end;
         }
-        if (o.dplan_state_dev != null) try o.syncToDevice(s);
+        if (p.dplanActive() and o.dplan_state_dev != null) try o.syncToDevice(s);
     }
 };
 
