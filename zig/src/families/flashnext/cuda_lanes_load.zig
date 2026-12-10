@@ -197,6 +197,11 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         own.depth_greedy = @min(own.depth_greedy, @import("dflash.zig").BLOCK - 1);
     }
     errdefer if (own.dflash) |dr| dr.deinit();
+    if (own.engine.fitq) |k| {
+        if (k.experts.offload_pool) |pool| {
+            pool.applyDrafterGate(own.dflash != null or own.head != null);
+        }
+    }
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
     const reserve_rows = @max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0);
     _ = try own.engine.reserve(reserve_rows);

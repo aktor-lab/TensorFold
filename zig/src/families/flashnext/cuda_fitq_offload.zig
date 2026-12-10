@@ -142,7 +142,9 @@ pub const LinesSetting = union(enum) {
 pub const Config = struct {
     enabled: bool = false,
     dplan_enabled: bool = true,
+    dplan_explicit: bool = false,
     rate_guard_enabled: bool = true,
+    rate_guard_explicit: bool = false,
     lines: LinesSetting = .fit,
     pin_override: ?u32 = null,
     scratch_slots: u32 = default_scratch_slots,
@@ -179,7 +181,9 @@ pub fn readConfig() !Config {
     } else null;
     const scratch_raw = try sys.environment.read(u32, "TF_FITQ_EXPERT_SCRATCH", default_scratch_slots);
     const scratch = std.math.clamp(scratch_raw, 1, max_scratch_slots);
+    const dplan_explicit = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_DPLAN")) != null;
     const dplan_on = try sys.environment.read(bool, "TF_FITQ_EXPERT_DPLAN", true);
+    const rate_guard_explicit = trimNonEmpty(sys.environment.rawText("TF_FITQ_OFFLOAD_RATE_GUARD")) != null;
     const rate_guard_on = try sys.environment.read(bool, "TF_FITQ_OFFLOAD_RATE_GUARD", true);
     const log_layers = try sys.environment.read(bool, "TF_FITQ_EXPERT_LOG", false);
     const prof = trimNonEmpty(sys.environment.rawText("TF_FITQ_EXPERT_PROFILE"));
@@ -187,7 +191,9 @@ pub fn readConfig() !Config {
     return .{
         .enabled = true,
         .dplan_enabled = dplan_on,
+        .dplan_explicit = dplan_explicit,
         .rate_guard_enabled = rate_guard_on,
+        .rate_guard_explicit = rate_guard_explicit,
         .lines = lines,
         .pin_override = pin_override,
         .scratch_slots = scratch,
@@ -615,6 +621,12 @@ pub const Pool = struct {
         return p.cfg.dplan_enabled and p.dplan_fn != null and p.dcopy_fn != null;
     }
 
+    /// Gate Phase 2 dplan and rate_guard to plain-only by default when DFlash2/drafting is active,
+    /// preserving exact Phase 1 behavior for default DFlash2 offload presets unless explicitly opted in.
+    pub fn applyDrafterGate(p: *Pool, drafting_active: bool) void {
+        applyDrafterGateConfig(&p.cfg, drafting_active);
+    }
+
     /// Free load-time temporary repack buffer after all layers finish loading.
     pub fn finishLoad(p: *Pool) void {
         if (p.repack_dev) |*b| {
@@ -765,6 +777,13 @@ pub const Pool = struct {
 
 /// Pure host-testable check for whether `fn_fitq_dplan` can plan all unique experts of `rows` tokens
 /// without overflowing `max_dplan_misses` or `(cache_slots - pinned_slots) + scratch_slots`.
+/// Apply the plain-only default gate to a Config when DFlash2/drafting is active.
+pub fn applyDrafterGateConfig(cfg: *Config, drafting_active: bool) void {
+    if (!drafting_active) return;
+    if (!cfg.dplan_explicit) cfg.dplan_enabled = false;
+    if (!cfg.rate_guard_explicit) cfg.rate_guard_enabled = false;
+}
+
 pub fn canDplanCounts(rows: usize, topk: usize, count: u32, cache_slots: u32, pinned_slots: u32, scratch_slots: u32) bool {
     if (rows == 0 or topk == 0) return false;
     const max_unique = @min(@as(usize, count), rows * topk);
@@ -1389,4 +1408,25 @@ test "fitq offload: Phase 2 DevicePlanState round-trip and canDplanCounts bounds
     dev.copyToHost(&st);
     try t.expectEqual(@as(u64, 100), st.hits);
     try t.expectEqual(@as(u64, 2), st.evictions);
+}
+
+test "fitq offload: Phase 2 plain-only drafter gate defaults OFF under drafting unless explicit" {
+    const t = std.testing;
+    // Plain mode: both stay ON by default.
+    var plain: Config = .{ .enabled = true, .dplan_enabled = true, .dplan_explicit = false, .rate_guard_enabled = true, .rate_guard_explicit = false };
+    applyDrafterGateConfig(&plain, false);
+    try t.expect(plain.dplan_enabled);
+    try t.expect(plain.rate_guard_enabled);
+
+    // Drafting mode without explicit opt-in: both gated OFF (preserves Phase 1 DFlash2 offload).
+    var drafted: Config = .{ .enabled = true, .dplan_enabled = true, .dplan_explicit = false, .rate_guard_enabled = true, .rate_guard_explicit = false };
+    applyDrafterGateConfig(&drafted, true);
+    try t.expect(!drafted.dplan_enabled);
+    try t.expect(!drafted.rate_guard_enabled);
+
+    // Drafting mode with explicit env opt-in: respected.
+    var explicit_on: Config = .{ .enabled = true, .dplan_enabled = true, .dplan_explicit = true, .rate_guard_enabled = true, .rate_guard_explicit = true };
+    applyDrafterGateConfig(&explicit_on, true);
+    try t.expect(explicit_on.dplan_enabled);
+    try t.expect(explicit_on.rate_guard_enabled);
 }
