@@ -187,6 +187,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                 l.suffix_last_match = 0;
                 l.suffix_last_proposed = 0;
             } else if (l.chain.n > 0) {
+                l.suffix_policy.resetWideStreak();
                 const accepted = path.len - 1;
                 const acc_f: f32 = @floatFromInt(accepted);
                 l.acc_ema = 0.7 * l.acc_ema + 0.3 * acc_f;
@@ -473,7 +474,7 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
     } else {
         try dr.draft(@TypeOf(self.tri()), self.engine, self.tri(), reqs);
     }
-    if (can_time and dr.last_verify_ms > 0.0 and dr.last_verify_round == dr.rounds and dr.last_verify_streams == requests.len and !dr.last_verify_had_plain_only) {
+    if (can_time and dr.last_verify_ms > 0.0 and dr.last_verify_round == dr.rounds and dr.last_verify_streams == requests.len and !dr.last_verify_had_plain_only and dr.last_verify_rows <= df.BLOCK * requests.len) {
         const draft_ms = @as(f64, @floatFromInt(pipe_time.nowNs() -| draft_t0)) / 1_000_000.0;
         const round_ms = dr.last_verify_ms + draft_ms;
         const t_avg = @max(@as(usize, 1), @min(df.BLOCK, (dr.last_verify_rows + requests.len / 2) / requests.len));

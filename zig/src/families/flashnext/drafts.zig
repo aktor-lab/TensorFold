@@ -312,6 +312,8 @@ pub const SuffixPolicy = struct {
 
     ok: [BUCKETS]f64 = @splat(0.0),
     bad: [BUCKETS]f64 = @splat(0.0),
+    /// Consecutive confirmed full 31+ token suffix copy rounds; reset on miss or non-suffix round.
+    full_copy_streak: u8 = 0,
 
     pub fn bucket(match_len: usize) usize {
         if (match_len < 6) return 0;
@@ -333,6 +335,15 @@ pub const SuffixPolicy = struct {
         const acc_clamped = @min(accepted, proposed);
         self.ok[b] = DECAY * self.ok[b] + @as(f64, @floatFromInt(acc_clamped));
         self.bad[b] = DECAY * self.bad[b] + (if (acc_clamped < proposed) @as(f64, 1.0) else @as(f64, 0.0));
+        if (proposed >= 31 and acc_clamped >= 31) {
+            self.full_copy_streak = @min(self.full_copy_streak +| 1, 8);
+        } else if (acc_clamped < proposed) {
+            self.full_copy_streak = 0;
+        }
+    }
+
+    pub fn resetWideStreak(self: *SuffixPolicy) void {
+        self.full_copy_streak = 0;
     }
 
     /// Choose suffix draft count `k in 0..avail_k` if expected suffix `E[tok]/verify_cost` beats DFlash2's
@@ -398,12 +409,14 @@ pub const SuffixPolicy = struct {
     /// A lone wide card's copy of `k` drafts run on past 31, to at most four times the tokens that matched already: the
     /// fixed width (few verify graphs) of the best expected tokens per verify time at `row_cost`. A shorter copy stays.
     pub fn widenCopy(self: *const SuffixPolicy, k: usize, match_len: usize, avail: usize, row_cost: f64) usize {
-        if (k != 31) return k;
+        // Require at least one confirmed full-31 copy round before widening past 31 to avoid
+        // cold wide-graph capture and verify overshoot on short thinking-on prompt quotes.
+        if (k != 31 or self.full_copy_streak == 0) return k;
         const q = self.lookupRate(match_len);
         const limit = 4.0 * @as(f64, @floatFromInt(match_len));
         var best_k = k;
         var best_rate: f64 = 0.0;
-        for ([_]usize{ 31, 47, 63, 95, 127 }) |w| {
+        for ([_]usize{ 31, 63, 127 }) |w| {
             const wf: f64 = @floatFromInt(w);
             if (w > avail or (w > 31 and wf > limit)) break;
             const expected = if (q < 1.0) (1.0 - std.math.pow(f64, q, wf + 1.0)) / (1.0 - q) else wf + 1.0;
@@ -483,11 +496,18 @@ test "SuffixPolicy: strong matches beat DFlash2, repeated misses adapt bucket do
 
 test "SuffixPolicy: a copy granted in full runs on only past a long match, and a shorter grant stays" {
     var pol: SuffixPolicy = .{};
+    // Unconfirmed first copy (e.g. short prompt quote during thinking) stays at 31.
+    try std.testing.expectEqual(@as(usize, 31), pol.widenCopy(31, 128, 400, 0.024));
     for (0..40) |_| pol.observe(128, 31, 31);
     try std.testing.expectEqual(@as(usize, 127), pol.widenCopy(31, 128, 400, 0.024));
     try std.testing.expectEqual(@as(usize, 63), pol.widenCopy(31, 128, 90, 0.024));
     try std.testing.expectEqual(@as(usize, 31), pol.widenCopy(31, 8, 400, 0.024));
     try std.testing.expectEqual(@as(usize, 12), pol.widenCopy(12, 128, 400, 0.024));
+    // Returning to non-suffix decoding resets the confirmed copy streak.
+    pol.resetWideStreak();
+    try std.testing.expectEqual(@as(usize, 31), pol.widenCopy(31, 128, 400, 0.024));
+    pol.observe(128, 31, 31);
+    try std.testing.expectEqual(@as(usize, 127), pol.widenCopy(31, 128, 400, 0.024));
     for (0..40) |_| pol.observe(128, 31, 2);
     try std.testing.expectEqual(@as(usize, 31), pol.widenCopy(31, 128, 400, 0.024));
 }
