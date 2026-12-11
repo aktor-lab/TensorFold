@@ -167,10 +167,14 @@ TF_FITQ_DEC_SK(plain8_p3_2, T8, 2, 3)
 // Half-tile software-pipelined plain8 at 9..16 rows (T8Pipe, NT=2, MB=2, zero extra registers).
 TF_FITQ_DEC(plain8_hp, T8Pipe, 2, 2)
 
-// Compact 1-row (1u) plain8 (6 warps, 3 KiB SMEM, 0 spills, fitq_t8_u1.cuh).
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_dec_plain8_u1(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
-    tf_fitq::t8_u1_body<6, tf_fitq::V_FULL>(segs, nseg);
+// Compact 1-row (1u) plain8 (8 warps, 128 regs, 4 KiB SMEM, 0 spills, PDL 2-half prefetch, fitq_t8_u1.cuh).
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_plain8_u1(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
+    tf_fitq::t8_u1_body<8, tf_fitq::V_FULL>(segs, nseg);
 }
-extern "C" __global__ void __launch_bounds__(192, 2) tf_fitq_dec_plain8_u1_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
-    tf_fitq::t8_u1_body<6, tf_fitq::V_ACC>(segs, nseg);
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_plain8_u1_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
+    tf_fitq::t8_u1_body<8, tf_fitq::V_ACC>(segs, nseg);
+}
+// 32-row quarter-block 1-row plain8 (4 warps, 87 regs, 512 B SMEM, 0 spills, 0 atomics, 4x CTAs for SM wave-fill).
+extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_dec_plain8_u1_qtr(const __grid_constant__ tf_fitq::SegTab segs, int nseg) {
+    tf_fitq::t8_u1_qtr_body<4>(segs, nseg);
 }
