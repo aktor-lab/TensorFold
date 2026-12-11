@@ -64,7 +64,7 @@ fn run(o: *Owner, rows: []const usize, cap: usize) !void {
     var out: [4]be.Verified = undefined;
     var sampled: [4][mtp.max_rows]u32 = undefined;
     var drafted: [4]usize = undefined;
-    var row_ids: [4][mtp.max_rows]u32 = undefined;
+    var row_ids: [4][mtp.wide_rows]u32 = undefined;
     for (rows, 0..) |r, i| {
         o.streams[i].sampling = null;
         wins[i] = .{ .stream = &o.streams[i], .pending = 0, .held = @intCast(r - 1), .tokens = &.{}, .parents = null, .positions = &.{} };

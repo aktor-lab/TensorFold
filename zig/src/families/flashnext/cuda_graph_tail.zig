@@ -30,7 +30,7 @@ const PinBest = struct {
         if (buf) |*old| old.free();
         buf = null;
         ctx = null;
-        buf = cuda.HostBuffer.alloc(d, mtp.max_rows * 16) catch return null;
+        buf = cuda.HostBuffer.alloc(d, mtp.wide_rows * 16) catch return null;
         ctx = cur;
         return buf.?.bytes.ptr;
     }
@@ -47,7 +47,7 @@ const PinBest = struct {
 
     pub fn take(best_dev: u64, n_rows: usize) ?[]const f32 {
         defer clear();
-        if (buf == null or dev_ptr != best_dev or rows != n_rows or n_rows == 0 or n_rows > mtp.max_rows) return null;
+        if (buf == null or dev_ptr != best_dev or rows != n_rows or n_rows == 0 or n_rows > mtp.wide_rows) return null;
         const p: [*]const f32 = @ptrCast(@alignCast(buf.?.bytes.ptr));
         return p[0 .. 4 * n_rows];
     }

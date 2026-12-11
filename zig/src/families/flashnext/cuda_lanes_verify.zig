@@ -21,7 +21,7 @@ fn canTopk(self: anytype) bool {
 }
 
 /// The drafted windows verified in shared passes of up to `cap` rows (both ranks' at TP=2), then drawn.
-pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.max_rows]u32, cap: usize) !void {
+pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.wide_rows]u32, cap: usize) !void {
     var seqs: [round_streams]*prompt.Seq = undefined;
     var ds: [round_streams]*mtp.Draft = undefined;
     var idss: [round_streams][]const u32 = undefined;

@@ -87,6 +87,9 @@ test "the stop rule: per draft above zero, the running product below it, every d
 pub const max_rows: usize = batch.late_rows;
 /// The verify window's rows a load serves before the boot check proves more: the width the engine ships.
 pub const base_rows: usize = 32;
+/// A lone greedy stream's widest copy window (its prompt's own text drafted): `wideCopies` grants it at load. Its scores go
+/// to the shared rounds' slab, so a stream's own scores, host rows and the pending-row log keep `base_rows`.
+pub const wide_rows: usize = 128;
 /// The rows a load's window buffers hold: `max_rows` for a load whose boot check runs, else `base_rows`.
 pub var buffer_rows: usize = base_rows;
 /// The window a load serves: the boot check's largest row-exact width past `base_rows`, else `base_rows`.
@@ -108,6 +111,22 @@ pub fn bufferWidth(check_runs: bool) usize {
 /// Sizes every window buffer a load makes from here on, the check's own first: set before any is sized.
 pub fn sizeWindow(check_runs: bool) void {
     buffer_rows = bufferWidth(check_runs);
+}
+
+/// Sizes and serves a lone stream's copy window of `rows` (set before any buffer is sized; `base_rows`: the shipped one).
+pub fn widen(rows: usize) void {
+    buffer_rows = @min(@max(rows, base_rows), wide_rows);
+    served_rows = buffer_rows;
+}
+
+/// The rows a stream's own score buffers hold: never past the pending-row log's.
+pub fn scoreRows(rows: usize) usize {
+    return if (rows > max_rows) base_rows else rows;
+}
+
+/// Whether a load's lone stream copies up to `wide_rows`: one Qwen4 card of sm_120 with 80 SMs or more, one slot, DFlash2.
+pub fn wideCopies(qwen: bool, tp: usize, slots: u32, drafter: bool, capability: u32, sms: u32) bool {
+    return qwen and tp == 1 and slots <= 1 and drafter and capability == 120 and sms >= 80;
 }
 
 /// Sets the window a load serves from the boot check's outcome (null: it did not run, or it failed).

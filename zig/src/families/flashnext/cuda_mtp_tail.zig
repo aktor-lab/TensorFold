@@ -37,7 +37,7 @@ pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hoo
         }
         if (ahead) {
             tail.head = o.h;
-            tail.scores = d.logits.ptr;
+            tail.scores = d.scores();
             tail.vocab = vocab;
             tail.rows = n;
             tail.best = d.best.ptr;

@@ -92,6 +92,8 @@ pub fn Ops(comptime Tri: type) type {
         taps: ?@import("dflash_taps.zig").Taps = null,
         /// Rows available in both shared verify outputs (logits and taps).
         shared_rows: usize = 0,
+        /// The shared rounds' score slab, `mtp.wide_rows` rows of it, for a lone window past a stream's own (0: none).
+        wide_scores: u64 = 0,
 
         const Self = @This();
 
@@ -311,10 +313,11 @@ pub fn Ops(comptime Tri: type) type {
             d.fed0 = seq.fed;
             d.rows = n;
             d.history = seq.history;
+            d.wide_scores = 0;
             @memcpy(d.ids[0..n], ids);
             const hooks: batch.Hooks = .{
                 .logits = .all,
-                .logits_out = d.logits.ptr,
+                .logits_out = d.scores(),
                 .keep = &d.keep,
                 .streams = d.streams.ptr,
                 .taps = o.taps,
@@ -365,6 +368,7 @@ pub fn Ops(comptime Tri: type) type {
             const tp2 = @import("cuda_tp2.zig");
             const n = ids.len;
             if (!mtp.rowsOk(n)) return error.WindowTooWide;
+            if (n > mtp.scoreRows(d.layout.rows) and o.wide_scores == 0) return error.WindowTooWide;
             if (seq.fed + n > seq.cap) return error.PromptTooLong;
             if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads; // its spares swap with the sequence's states
             if (do_pick) {
@@ -379,12 +383,13 @@ pub fn Ops(comptime Tri: type) type {
             d.fed0 = seq.fed;
             d.rows = n;
             d.history = seq.history;
+            d.wide_scores = if (n > mtp.scoreRows(d.layout.rows)) o.wide_scores else 0;
             @memcpy(d.ids[0..n], ids);
             const head_pick: u64 = if (do_pick) try o.e.pickPairs(n) else 0;
             const head_topk_buf: u64 = if (topk_k != 0) try o.e.topkBuf(n, topk_k) else 0;
             const hooks: batch.Hooks = .{
                 .logits = .all,
-                .logits_out = d.logits.ptr,
+                .logits_out = d.scores(),
                 .keep = if (keeps) &d.keep else null,
                 .streams = d.streams.ptr,
                 .taps = o.taps,
@@ -422,7 +427,7 @@ pub fn Ops(comptime Tri: type) type {
             try o.e.joinRollback();
             // every window refused before any stream's state moves
             for (seqs, idss, ds) |seq, ids, d| {
-                if (!mtp.rowsOk(ids.len)) return error.WindowTooWide;
+                if (!mtp.rowsOk(ids.len) or ids.len > mtp.scoreRows(d.layout.rows)) return error.WindowTooWide;
                 if (seq.fed + ids.len > seq.cap) return error.PromptTooLong;
                 if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
             }
@@ -436,6 +441,7 @@ pub fn Ops(comptime Tri: type) type {
                 d.fed0 = seq.fed;
                 d.rows = n;
                 d.history = seq.history;
+                d.wide_scores = 0;
                 @memcpy(d.ids[0..n], ids);
                 if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * o.e.heads.wide() * 2);
                 w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = if (o.taps != null) 0 else d.streams.ptr, .logits = d.logits.ptr };

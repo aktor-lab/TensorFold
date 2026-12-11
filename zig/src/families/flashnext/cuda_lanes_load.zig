@@ -57,6 +57,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (Draft.lateWanted() == true and !late_fits) return error.FlashNextKeepLateUnsupported;
     Draft.late_on = (Draft.lateWanted() orelse true) and late_fits;
     const driver: *cuda.Driver = @constCast(ctx.d);
+    // a lone stream's copies of its own context past the shipped window: one slot of a wide sm_120 card
+    const wide = !o.slide and captured == null and page_tokens == 0 and o.drafts and @import("cuda_lanes_dflash.zig").suffixEnabled() and
+        mtp.wideCopies(qwen, o.tp, o.requested_lanes, o.drafter != null, @intCast(try ctx.capability()), @intCast(try ctx.attribute(.multiprocessor_count)));
+    mtp.widen(if (wide) @import("cuda_lanes_dflash.zig").suffixRows() else mtp.base_rows);
     const own = try gpa.create(Cuda);
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .context = o.context, .engine = undefined, .glue = undefined, .stream = undefined, .logits = undefined, .device = ctx.device, .io = io, .cuda_ctx = ctx };
@@ -269,7 +273,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .vision = own.vision,
         .backend = own.backend(),
         .facts = facts,
-        .rows = if (own.head != null) @intCast(mtp.window()) else 2,
+        .rows = if (own.head != null) @intCast(@min(mtp.window(), mtp.max_rows)) else 2,
         .prompt_rows = @intCast(own.engine.chunk),
         .stream_bytes = stream_bytes,
         .per_request = per_request,

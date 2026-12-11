@@ -17,6 +17,16 @@ pub fn suffixEnabled() bool {
     return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1");
 }
 
+/// TF_DFLASH2_SUFFIX_ROWS: a lone stream's widest copy window where the card takes wide ones (32: the shipped one).
+pub fn suffixRows() usize {
+    const raw = std.c.getenv("TF_DFLASH2_SUFFIX_ROWS") orelse return mtp.wide_rows;
+    const v = std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), 10) catch return mtp.wide_rows;
+    return std.math.clamp(v, mtp.base_rows, mtp.wide_rows);
+}
+
+/// A lone wide card's measured copy verify: a row's cost over a one-row window's.
+pub const wide_suffix_row_cost: f64 = 0.024;
+
 /// Optional per-request suffix telemetry logging on lane close (strictly OFF by default).
 pub fn suffixLogEnabled() bool {
     const raw = std.c.getenv("TF_DFLASH2_SUFFIX_LOG") orelse return false;
@@ -256,18 +266,21 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
             if (!plain and r.depth > 0 and room >= 2) {
                 const draft_room_i = r.stream.draftRoom();
                 const stream_room: usize = if (draft_room_i > 1) @intCast(draft_room_i - 1) else 0;
-                const suffix_cap: usize = if (requests.len == 1) (mtp.base_rows - 1) else mtp.max_chain;
+                // a lone stream's copy may fill the load's window, unless its draws read whole rows on the host (a grammar, or a top_k past the card's)
+                const wide = requests.len == 1 and mtp.window() > mtp.base_rows and (!mtp.isSampled(r.stream.sampling) or @import("cuda_mtp_draw.zig").usable(r.stream.sampling.?)) and r.stream.grammar == null;
+                const suffix_cap: usize = if (wide) mtp.window() - 1 else if (requests.len == 1) (mtp.base_rows - 1) else mtp.max_chain;
                 const max_suf = @min(@min(room, suffix_cap), stream_room);
                 if (max_suf >= 2) {
-                    var suf_buf: [mtp.base_rows - 1]u32 = undefined;
+                    var suf_buf: [mtp.wide_rows - 1]u32 = undefined;
                     const prop = sx.propose(suf_buf[0..max_suf]);
                     if (prop.count >= 2) {
                         const is_gb10_multi = (dr.sm_major == 12 and dr.sm_minor == 1 and requests.len > 1);
                         const rc = if (dr.explicit_row_cost) |erc| erc else (row_cost orelse default_row_cost);
                         const suf_ratio = if (is_gb10_multi) drafts.SuffixPolicy.GB10_DRAFT_COST_RATIO else drafts.SuffixPolicy.BASE_DRAFT_COST_RATIO;
-                        const suf_k = l.suffix_policy.chooseSuffixLenFor(
+                        // the shipped rule decides up to its own widest window; a copy it grants in full may then run on
+                        const own_k = l.suffix_policy.chooseSuffixLenFor(
                             prop.match_len,
-                            prop.count,
+                            if (wide) @min(prop.count, mtp.base_rows - 1) else prop.count,
                             rc,
                             l.acc_ema,
                             l.df_proposed_ema,
@@ -275,6 +288,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                             suf_ratio,
                             is_gb10_multi,
                         );
+                        const suf_k = if (wide) l.suffix_policy.widenCopy(own_k, prop.match_len, prop.count, wide_suffix_row_cost) else own_k;
                         if (suf_k >= 2) {
                             const q = l.suffix_policy.lookupRate(prop.match_len);
                             @memcpy(l.suffix_tokens[0..suf_k], suf_buf[0..suf_k]);
@@ -478,7 +492,7 @@ fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs:
             const tn: usize = q.tree_nodes;
             var jprobs: [tree_mod.max_tree_nodes]f64 = undefined;
             for (0..tn) |j| jprobs[j] = @as(f64, tout[j].joint_prob);
-            const raw_n = tree_mod.chooseTreeCount(jprobs[0..tn], tree_mod.treeRowCost(), tn);
+            const raw_n = tree_mod.chooseTreeCount(jprobs[0..tn], tree_mod.treeRowCost(tree_mod.loneTreeRowCost(dr.sm_major, dr.sm_minor, dr.sms, requests.len)), tn);
             const keep_n = if (tree_mod.treeBucketOn()) tree_mod.bucketTreeNodes(raw_n, tn) else raw_n;
             for (0..keep_n) |j| {
                 l.chain.tokens[j] = tout[j].token;

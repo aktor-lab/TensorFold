@@ -21,7 +21,7 @@ const ple_tail_n = wt.ple_tail_n;
 const Q4 = wt.Q4;
 const HcW = wt.HcW;
 const max_chain = mtp.max_chain;
-const max_rows = mtp.max_rows;
+const max_rows = mtp.wide_rows;
 const topk_max = @import("cuda_mtp_draw.zig").topk_max;
 /// best at `rows` window rows: [rows, 4] fp32 best values, then the candidates (valsAt) and their columns (colsAt).
 pub fn bestBytes(rows: usize) usize {
@@ -113,8 +113,15 @@ pub const Draft = struct {
     best_ahead: bool = false,
     /// TF_FLASHNEXT_GRAPH_TAIL: the verify queued that reduction after its pass, so draws skips its own.
     best_queued: bool = false,
+    /// Where the last window's scores are when not in `logits`: the shared slab, for a window past its rows (0: `logits`).
+    wide_scores: u64 = 0,
     /// It holds the MTP head's cache (kc .. pooled); false: DFlash2 drafts, the windows alone (initWindows).
     has_head: bool = true,
+
+    /// The last window's scores on the device.
+    pub fn scores(d: *const Draft) u64 {
+        return if (d.wide_scores != 0) d.wide_scores else d.logits.ptr;
+    }
 
     /// This draft as the prompt cache's kept states take it: with the head's cache rows, or none to keep (DFlash2).
     pub fn headState(d: *Draft) ?*Draft {
@@ -155,7 +162,7 @@ pub const Draft = struct {
         const l = Layout.of(h);
         const head = 2 * prompt.kvBytes(cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
         const log = if (late()) logBytes() else 0;
-        return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + totalSpareBytes(l) + log;
+        return head + @max(rows, l.rows) * wide * 2 + wide * 2 + mtp.scoreRows(l.rows) * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + totalSpareBytes(l) + log;
     }
 
     /// A spare state's bytes for linear layer `li`: none with the pending-row log (a window kept whole leaves its rows pending).
@@ -249,7 +256,7 @@ pub const Draft = struct {
         errdefer d.streams.free();
         d.out = try cuda.DeviceBuffer.alloc(driver, wide * 2);
         errdefer d.out.free();
-        d.logits = try cuda.DeviceBuffer.alloc(driver, l.rows * vocab * 2);
+        d.logits = try cuda.DeviceBuffer.alloc(driver, mtp.scoreRows(l.rows) * vocab * 2);
         errdefer d.logits.free();
         d.dlogits = try cuda.DeviceBuffer.alloc(driver, draft_n * 2);
         errdefer d.dlogits.free();
@@ -262,7 +269,7 @@ pub const Draft = struct {
         var made: usize = 0;
         errdefer for (d.spare[0..made]) |*b| b.free();
         while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, spareBytesLayer(d.layout, made));
-        d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
+        d.host = try gpa.alloc(u16, @max(mtp.scoreRows(l.rows) * vocab, draft_n));
         errdefer gpa.free(d.host);
         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
         try d.zeroHead(stream);
@@ -276,7 +283,7 @@ pub const Draft = struct {
         const l = Layout.of(h);
         const rows_cap = @max(rows, l.rows);
         var n: usize = 0;
-        for ([_]usize{ rows_cap * wide * 2, wide * 2, l.rows * vocab * 2, draft_n * 2, bestBytes(l.rows), l.saved, if (late()) logBytes() else 0 }) |x| n += a(usize, x, 256);
+        for ([_]usize{ rows_cap * wide * 2, wide * 2, mtp.scoreRows(l.rows) * vocab * 2, draft_n * 2, bestBytes(l.rows), l.saved, if (late()) logBytes() else 0 }) |x| n += a(usize, x, 256);
         return n + totalSpareBytesAligned(l, 256);
     }
 
@@ -301,14 +308,14 @@ pub const Draft = struct {
         var at = block.ptr;
         d.streams = Carve.take(driver, &at, d.rows_cap * wide * 2);
         d.out = Carve.take(driver, &at, wide * 2);
-        d.logits = Carve.take(driver, &at, l.rows * vocab * 2);
+        d.logits = Carve.take(driver, &at, mtp.scoreRows(l.rows) * vocab * 2);
         d.dlogits = Carve.take(driver, &at, draft_n * 2);
         d.best = Carve.take(driver, &at, bestBytes(l.rows));
         d.saved = Carve.take(driver, &at, d.layout.saved);
         if (late()) d.log = Carve.take(driver, &at, logBytes());
         for (&d.spare, 0..) |*b, li| b.* = Carve.take(driver, &at, spareBytesLayer(d.layout, li));
         std.debug.assert(at - block.ptr == bytes_in);
-        d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
+        d.host = try gpa.alloc(u16, @max(mtp.scoreRows(l.rows) * vocab, draft_n));
         errdefer gpa.free(d.host);
         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
         try d.zeroHead(stream);
@@ -362,14 +369,14 @@ pub const Draft = struct {
         var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
         d.streams = Carve.take(driver, &at, d.rows_cap * wide * 2);
         d.out = Carve.take(driver, &at, wide * 2);
-        d.logits = Carve.take(driver, &at, l.rows * vocab * 2);
+        d.logits = Carve.take(driver, &at, mtp.scoreRows(l.rows) * vocab * 2);
         d.dlogits = Carve.take(driver, &at, draft_n * 2);
         d.best = Carve.take(driver, &at, bestBytes(l.rows));
         d.saved = Carve.take(driver, &at, d.layout.saved);
         if (late()) d.log = Carve.take(driver, &at, logBytes());
         for (&d.spare, 0..) |*b, li| b.* = Carve.take(driver, &at, spareBytesLayer(d.layout, li));
         std.debug.assert(at - base <= len);
-        d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
+        d.host = try gpa.alloc(u16, @max(mtp.scoreRows(l.rows) * vocab, draft_n));
         d.point();
         return d;
     }

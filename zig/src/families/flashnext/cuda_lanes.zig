@@ -191,7 +191,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             /// Strictly per-request in-RAM suffix matcher (null when TF_DFLASH2_SUFFIX=0, freed on dropLane).
             suffix: ?@import("drafts.zig").SuffixIndex = null,
             suffix_policy: @import("drafts.zig").SuffixPolicy = .{},
-            suffix_tokens: [mtp.base_rows - 1]u32 = undefined,
+            suffix_tokens: [mtp.wide_rows - 1]u32 = undefined,
             suffix_n: usize = 0,
             suffix_q: f64 = 0.0,
             suffix_last_match: usize = 0,
@@ -252,7 +252,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 const shared_rows = if (self.dflash) |dr|
                     @min(self.logits.len / (prompt.vocabulary * 2), @import("dflash.zig").STEP_ROWS - dr.cursor)
                 else 0;
-                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .shared_rows = shared_rows, .main = if (self.ranks != null) .{
+                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .shared_rows = shared_rows, .wide_scores = if (self.logits.len >= mtp.wide_rows * prompt.vocabulary * 2) self.logits.ptr else 0, .main = if (self.ranks != null) .{
                     .ptr = self,
                     .forward = mainForward,
                     .verify = mainVerify,
@@ -311,7 +311,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             pub fn facts(self: *const Cuda) lanes.Model {
                 const drafting = self.head != null;
                 return .{
-                    .exact_width = if (drafting) @intCast(mtp.window()) else 2,
+                    .exact_width = if (drafting) @intCast(@min(mtp.window(), mtp.max_rows)) else 2,
                     .first_copy_rows = if (drafting) mtp.max_chain + 1 else 0,
                     .gpu_tokens = false,
                     .mtp = drafting,

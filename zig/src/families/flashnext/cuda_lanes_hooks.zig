@@ -24,7 +24,7 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             var seqs_s: [round_streams]*prompt.Seq = undefined;
             var ids_s: [round_streams]u32 = undefined;
             var at_window_s: [round_streams]usize = undefined;
-            var row_ids_s: [round_streams][mtp.max_rows]u32 = undefined;
+            var row_ids_s: [round_streams][mtp.wide_rows]u32 = undefined;
             var drafted_s: [round_streams]usize = undefined;
             const seqs = if (use_stack) seqs_s[0..windows.len] else try self.gpa.alloc(*prompt.Seq, windows.len);
             defer if (!use_stack) self.gpa.free(seqs);
@@ -32,7 +32,7 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             defer if (!use_stack) self.gpa.free(ids);
             const at_window = if (use_stack) at_window_s[0..windows.len] else try self.gpa.alloc(usize, windows.len);
             defer if (!use_stack) self.gpa.free(at_window);
-            const row_ids = if (use_stack) row_ids_s[0..windows.len] else try self.gpa.alloc([mtp.max_rows]u32, windows.len);
+            const row_ids = if (use_stack) row_ids_s[0..windows.len] else try self.gpa.alloc([mtp.wide_rows]u32, windows.len);
             defer if (!use_stack) self.gpa.free(row_ids);
             const drafted = if (use_stack) drafted_s[0..windows.len] else try self.gpa.alloc(usize, windows.len);
             defer if (!use_stack) self.gpa.free(drafted);

@@ -394,6 +394,27 @@ pub const SuffixPolicy = struct {
         if (best_k >= 2 and best_rate > df_rate * (1.0 + MARGIN)) return best_k;
         return 0;
     }
+
+    /// A lone wide card's copy of `k` drafts run on past 31, to at most four times the tokens that matched already: the
+    /// fixed width (few verify graphs) of the best expected tokens per verify time at `row_cost`. A shorter copy stays.
+    pub fn widenCopy(self: *const SuffixPolicy, k: usize, match_len: usize, avail: usize, row_cost: f64) usize {
+        if (k != 31) return k;
+        const q = self.lookupRate(match_len);
+        const limit = 4.0 * @as(f64, @floatFromInt(match_len));
+        var best_k = k;
+        var best_rate: f64 = 0.0;
+        for ([_]usize{ 31, 47, 63, 95, 127 }) |w| {
+            const wf: f64 = @floatFromInt(w);
+            if (w > avail or (w > 31 and wf > limit)) break;
+            const expected = if (q < 1.0) (1.0 - std.math.pow(f64, q, wf + 1.0)) / (1.0 - q) else wf + 1.0;
+            const rate = expected / (1.0 + row_cost * wf);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = w;
+            }
+        }
+        return best_k;
+    }
 };
 
 test "SuffixIndex: dual-table O(1) match prefers longest match and preserves long matches under trigram crowding" {
@@ -458,6 +479,17 @@ test "SuffixPolicy: strong matches beat DFlash2, repeated misses adapt bucket do
     for (0..6) |_| pol.observe(4, 4, 0);
     try std.testing.expect(pol.lookupRate(4) < 0.45);
     try std.testing.expectEqual(@as(usize, 0), pol.chooseSuffixLen(4, 8, 0.035, 2.0, 5.0, 1));
+}
+
+test "SuffixPolicy: a copy granted in full runs on only past a long match, and a shorter grant stays" {
+    var pol: SuffixPolicy = .{};
+    for (0..40) |_| pol.observe(128, 31, 31);
+    try std.testing.expectEqual(@as(usize, 127), pol.widenCopy(31, 128, 400, 0.024));
+    try std.testing.expectEqual(@as(usize, 63), pol.widenCopy(31, 128, 90, 0.024));
+    try std.testing.expectEqual(@as(usize, 31), pol.widenCopy(31, 8, 400, 0.024));
+    try std.testing.expectEqual(@as(usize, 12), pol.widenCopy(12, 128, 400, 0.024));
+    for (0..40) |_| pol.observe(128, 31, 2);
+    try std.testing.expectEqual(@as(usize, 31), pol.widenCopy(31, 128, 400, 0.024));
 }
 
 test "SuffixIndex: 128-token horizon and 16-way slots disambiguate repeated structured blocks" {

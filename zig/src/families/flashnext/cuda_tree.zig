@@ -8,6 +8,12 @@ pub const max_attn_layers: usize = 16;
 pub const max_tree_nodes: usize = 15; // 1 anchor + 15 tree nodes = 16 rows (Blackwell M=16 MMA tile)
 pub const default_auto_tree_nodes: usize = 7; // 1 anchor + 7 tree nodes = 8 rows (stays inside fast rows<=8 FITQ p4_mid/t=0 kernels)
 pub const default_tree_row_cost: f64 = 0.055;
+
+/// A lone stream's row cost: an RTX 5090 (sm_120, 170 SMs) verifies 4 to 8 rows in nearly one time, so its trees keep more.
+pub fn loneTreeRowCost(sm_major: u32, sm_minor: u32, sms: u32, streams: usize) f64 {
+    if (streams == 1 and sm_major == 12 and sm_minor == 0 and sms > 112 and sms <= 176) return 0.025;
+    return default_tree_row_cost;
+}
 pub const default_tree_branch: usize = 4;
 
 /// Matches `fn_tree::Desc` in `flashnext_tree.cuh`.
@@ -289,7 +295,7 @@ pub fn bucketTreeNodes(raw: usize, avail: usize) usize {
 }
 
 /// Marginal per-row verify cost for tree expected-throughput pruning (`TF_DFLASH2_TREE_ROW_COST`).
-pub fn treeRowCost() f64 {
+pub fn treeRowCost(default: f64) f64 {
     if (std.c.getenv("TF_DFLASH2_TREE_ROW_COST")) |raw| {
         const txt = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         if (txt.len > 0) {
@@ -298,7 +304,7 @@ pub fn treeRowCost() f64 {
             } else |_| {}
         }
     }
-    return default_tree_row_cost;
+    return default;
 }
 
 /// Branching factor per expanded node in `df_select_tree` (`TF_DFLASH2_TREE_BRANCH`, 2..8, default 4).
