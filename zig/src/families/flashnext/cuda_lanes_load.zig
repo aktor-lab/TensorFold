@@ -57,10 +57,15 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (Draft.lateWanted() == true and !late_fits) return error.FlashNextKeepLateUnsupported;
     Draft.late_on = (Draft.lateWanted() orelse true) and late_fits;
     const driver: *cuda.Driver = @constCast(ctx.d);
-    // a lone stream's copies of its own context past the shipped window: one slot of a wide sm_120 card
-    const wide = !o.slide and captured == null and page_tokens == 0 and o.drafts and @import("cuda_lanes_dflash.zig").suffixEnabled() and
-        mtp.wideCopies(qwen, o.tp, o.requested_lanes, o.drafter != null, @intCast(try ctx.capability()), @intCast(try ctx.attribute(.multiprocessor_count)));
-    mtp.widen(if (wide) @import("cuda_lanes_dflash.zig").suffixRows() else mtp.base_rows);
+    // a lone stream's copies of its own context past the shipped window: one slot of a wide sm_120 card (per-lane) or GB10 (shared Wide)
+    const cap_sm: u32 = @intCast(try ctx.capability());
+    const sm_count: u32 = @intCast(try ctx.attribute(.multiprocessor_count));
+    const wide_eligible = !o.slide and captured == null and page_tokens == 0 and o.drafts and @import("cuda_lanes_dflash.zig").suffixEnabled();
+    const wide_sm120 = wide_eligible and mtp.wideCopies(qwen, o.tp, o.requested_lanes, o.drafter != null, cap_sm, sm_count);
+    const wide_shared = wide_eligible and !wide_sm120 and mtp.wideCopiesShared(qwen, o.tp, o.drafter != null, cap_sm);
+    const suffix_rows = @import("cuda_lanes_dflash.zig").suffixRows();
+    mtp.widen(if (wide_sm120) suffix_rows else mtp.base_rows);
+    mtp.lone_rows = if (wide_shared) suffix_rows else mtp.base_rows;
     const own = try gpa.create(Cuda);
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .context = o.context, .engine = undefined, .glue = undefined, .stream = undefined, .logits = undefined, .device = ctx.device, .io = io, .cuda_ctx = ctx };

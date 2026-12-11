@@ -24,8 +24,22 @@ pub fn suffixRows() usize {
     return std.math.clamp(v, mtp.base_rows, mtp.wide_rows);
 }
 
-/// A lone wide card's measured copy verify: a row's cost over a one-row window's.
-pub const wide_suffix_row_cost: f64 = 0.024;
+/// A lone card's measured copy verify past 32 rows: a row's cost over a one-row window's (GB10: 32 rows in 43.5 ms, 128 in 77.8).
+pub fn wideRowCost(sm_minor: u32) f64 {
+    return if (sm_minor == 1) 0.011 else 0.024;
+}
+
+/// The rows a lone stream's copy may fill now on a shared-wide load (GB10), once its wide buffers stand and no other stream holds them.
+fn loneRows(self: anytype, l: anytype) usize {
+    if (mtp.lone_rows <= mtp.base_rows or self.wide_refused) return mtp.base_rows;
+    const d = if (l.draft) |*x| x else return mtp.base_rows;
+    if (self.wide) |w| return if (w.lent and d.own == null) mtp.base_rows else mtp.lone_rows;
+    self.wide = mtp.Wide.init(self.engine.driver, d.layout.heads, mtp.lone_rows) catch {
+        self.wide_refused = true; // no room on the card: copies stay at the shipped window
+        return mtp.base_rows;
+    };
+    return mtp.lone_rows;
+}
 
 /// Optional per-request suffix telemetry logging on lane close (strictly OFF by default).
 pub fn suffixLogEnabled() bool {
@@ -268,8 +282,9 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                 const draft_room_i = r.stream.draftRoom();
                 const stream_room: usize = if (draft_room_i > 1) @intCast(draft_room_i - 1) else 0;
                 // a lone stream's copy may fill the load's window, unless its draws read whole rows on the host (a grammar, or a top_k past the card's)
-                const wide = requests.len == 1 and mtp.window() > mtp.base_rows and (!mtp.isSampled(r.stream.sampling) or @import("cuda_mtp_draw.zig").usable(r.stream.sampling.?)) and r.stream.grammar == null;
-                const suffix_cap: usize = if (wide) mtp.window() - 1 else if (requests.len == 1) (mtp.base_rows - 1) else mtp.max_chain;
+                const wide_cap = @max(mtp.window(), mtp.lone_rows);
+                const wide = requests.len == 1 and wide_cap > mtp.base_rows and (!mtp.isSampled(r.stream.sampling) or @import("cuda_mtp_draw.zig").usable(r.stream.sampling.?)) and r.stream.grammar == null;
+                const suffix_cap: usize = if (wide) wide_cap - 1 else if (requests.len == 1) (mtp.base_rows - 1) else mtp.max_chain;
                 const max_suf = @min(@min(room, suffix_cap), stream_room);
                 if (max_suf >= 2) {
                     var suf_buf: [mtp.wide_rows - 1]u32 = undefined;
@@ -289,7 +304,10 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                             suf_ratio,
                             is_gb10_multi,
                         );
-                        const suf_k = if (wide) l.suffix_policy.widenCopy(own_k, prop.match_len, prop.count, wide_suffix_row_cost) else own_k;
+                        const suf_k = if (wide and own_k == mtp.base_rows - 1) blk: {
+                            const avail_cap = if (mtp.window() > mtp.base_rows) prop.count else if (l.suffix_policy.full_copy_streak > 0) @min(prop.count, loneRows(self, l) - 1) else own_k;
+                            break :blk l.suffix_policy.widenCopy(own_k, prop.match_len, avail_cap, wideRowCost(dr.sm_minor));
+                        } else own_k;
                         if (suf_k >= 2) {
                             const q = l.suffix_policy.lookupRate(prop.match_len);
                             @memcpy(l.suffix_tokens[0..suf_k], suf_buf[0..suf_k]);

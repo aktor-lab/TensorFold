@@ -71,7 +71,7 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                 const l = try self.lane(w.stream);
                 const rows = w.rows();
                 if (l.draft != null and !fast_plain_df2) {
-                    if (rows > mtp.window()) return error.WindowTooWide;
+                    if (rows > @max(mtp.window(), mtp.lone_rows)) return error.WindowTooWide;
                     if (w.parents) |parents| {
                         const tree_mod = @import("cuda_tree.zig");
                         if (self.ranks != null or rows > tree_mod.max_rows or parents.len != rows or w.masks.len != 0 or mtp.isSampled(w.stream.sampling)) return error.TreesNotBuilt;

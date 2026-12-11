@@ -115,6 +115,8 @@ pub const Draft = struct {
     best_queued: bool = false,
     /// Where the last window's scores are when not in `logits`: the shared slab, for a window past its rows (0: `logits`).
     wide_scores: u64 = 0,
+    /// Its own buffers while it holds the load's wide ones (cuda_mtp_wide.zig).
+    own: ?@import("cuda_mtp_wide.zig").Own = null,
     /// It holds the MTP head's cache (kc .. pooled); false: DFlash2 drafts, the windows alone (initWindows).
     has_head: bool = true,
 
@@ -144,7 +146,10 @@ pub const Draft = struct {
         state: usize,
 
         pub fn of(h: Heads) Layout {
-            const rows = mtp.bufferRows();
+            return ofRows(h, mtp.bufferRows());
+        }
+
+        pub fn ofRows(h: Heads, rows: usize) Layout {
             const conv = sizes.convBytes(h);
             const proj = h.projWidth() * 2;
             const proj_at = linear_n * conv;
@@ -325,7 +330,7 @@ pub const Draft = struct {
     }
 
     /// The keep's history and projection rows in `saved`, and the end states into the spares.
-    fn point(d: *Draft) void {
+    pub fn point(d: *Draft) void {
         var li: usize = 0;
         for (&d.keep.layers, 0..) |*lk, layer| {
             if (!wt.linearLayer(layer)) continue;
@@ -402,6 +407,7 @@ pub const Draft = struct {
 
     pub fn deinit(d: *Draft) void {
         if (d.stream) |stream| cuda.completion.drain(stream.d, stream, "Flash Next draft work did not drain before release");
+        @import("cuda_mtp_wide.zig").giveBack(d);
         d.gpa.free(d.host);
         for (&d.spare) |*b| b.free();
         if (d.log) |*b| b.free();

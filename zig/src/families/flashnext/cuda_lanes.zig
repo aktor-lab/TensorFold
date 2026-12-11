@@ -228,6 +228,9 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             parts: Parts = .{},
             /// A round's scores, every row [round_streams, vocab] bf16.
             logits: cuda.DeviceBuffer,
+            /// A lone stream's wide-window buffers on shared-wide loads (GB10), made at the first copy that asks for them (cuda_lanes_dflash.zig).
+            wide: ?mtp.Wide = null,
+            wide_refused: bool = false,
             drawn: [ring]u32 = undefined,
             next: u64 = 0,
             /// --slide: the pocket's layout, from config.json at load.
@@ -252,7 +255,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 const shared_rows = if (self.dflash) |dr|
                     @min(self.logits.len / (prompt.vocabulary * 2), @import("dflash.zig").STEP_ROWS - dr.cursor)
                 else 0;
-                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .shared_rows = shared_rows, .wide_scores = if (self.logits.len >= mtp.wide_rows * prompt.vocabulary * 2) self.logits.ptr else 0, .main = if (self.ranks != null) .{
+                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .shared_rows = shared_rows, .wide_scores = if (self.logits.len >= mtp.wide_rows * prompt.vocabulary * 2) self.logits.ptr else 0, .wide = if (self.wide) |*w| w else null, .main = if (self.ranks != null) .{
                     .ptr = self,
                     .forward = mainForward,
                     .verify = mainVerify,
@@ -495,6 +498,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
             own.logits.free();
+            if (own.wide) |*w| w.deinit();
             if (own.head) |h| h.deinit();
             if (own.dflash) |dr| dr.deinit();
             if (own.vision) |v| v.deinit();

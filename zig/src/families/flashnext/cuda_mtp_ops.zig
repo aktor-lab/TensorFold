@@ -94,6 +94,8 @@ pub fn Ops(comptime Tri: type) type {
         shared_rows: usize = 0,
         /// The shared rounds' score slab, `mtp.wide_rows` rows of it, for a lone window past a stream's own (0: none).
         wide_scores: u64 = 0,
+        /// The load's wide-window buffers (cuda_mtp_wide.zig), for a lone window past the served one on shared-wide loads (GB10).
+        wide: ?*mtp.Wide = null,
 
         const Self = @This();
 
@@ -309,6 +311,7 @@ pub fn Ops(comptime Tri: type) type {
             if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
             if (d.tree_open) return error.CannotRewind;
             d.settle(seq);
+            try o.lendWide(d, false);
             if (d.log != null and d.pending > 0) try o.flushLate(seq, d);
             d.fed0 = seq.fed;
             d.rows = n;
@@ -367,8 +370,9 @@ pub fn Ops(comptime Tri: type) type {
             if (!do_pick and topk_k == 0) if (o.main) |m| return m.verify(m.ptr, seq, d, ids);
             const tp2 = @import("cuda_tp2.zig");
             const n = ids.len;
-            if (!mtp.rowsOk(n)) return error.WindowTooWide;
-            if (n > mtp.scoreRows(d.layout.rows) and o.wide_scores == 0) return error.WindowTooWide;
+            const lone = n > mtp.window(); // a lone stream's copy on a shared-wide load (GB10): lend the load's wide buffers
+            if (if (lone) n > mtp.lone_rows or o.wide_scores == 0 or o.wide == null else !mtp.rowsOk(n)) return error.WindowTooWide;
+            if (!lone and n > mtp.scoreRows(d.layout.rows) and o.wide_scores == 0) return error.WindowTooWide;
             if (seq.fed + n > seq.cap) return error.PromptTooLong;
             if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads; // its spares swap with the sequence's states
             if (do_pick) {
@@ -379,11 +383,12 @@ pub fn Ops(comptime Tri: type) type {
                 if (o.e.tp2 == null or topk_k > tp2.topk_max) return error.UnexpectedTensor;
             }
             d.settle(seq);
+            try o.lendWide(d, lone);
             const keeps = try o.lateBefore(seq, d, n);
             d.fed0 = seq.fed;
             d.rows = n;
             d.history = seq.history;
-            d.wide_scores = if (n > mtp.scoreRows(d.layout.rows)) o.wide_scores else 0;
+            d.wide_scores = if (lone or n > mtp.scoreRows(d.layout.rows)) o.wide_scores else 0;
             @memcpy(d.ids[0..n], ids);
             const head_pick: u64 = if (do_pick) try o.e.pickPairs(n) else 0;
             const head_topk_buf: u64 = if (topk_k != 0) try o.e.topkBuf(n, topk_k) else 0;
@@ -437,6 +442,7 @@ pub fn Ops(comptime Tri: type) type {
             for (seqs, ds, idss, wins) |seq, d, ids, *w| {
                 const n = ids.len;
                 d.settle(seq);
+                try o.lendWide(d, false);
                 const keeps = try o.lateBefore(seq, d, n);
                 d.fed0 = seq.fed;
                 d.rows = n;
@@ -506,6 +512,14 @@ pub fn Ops(comptime Tri: type) type {
                 d.rows = keep;
                 d.open = false;
             }
+        }
+
+        /// Lends or returns the load's shared wide-window buffers on shared-wide loads (no-op when `d.own == null` and `!lone`).
+        fn lendWide(o: Self, d: *Draft, lone: bool) !void {
+            if (lone == (d.own != null)) return;
+            const w = @import("cuda_mtp_wide.zig");
+            try o.e.joinRollback(); // the last window's rollback reads the buffers it ran in
+            if (lone) try w.lend(d, o.wide.?) else w.giveBack(d);
         }
 
         /// Whether an n-row window keeps a rollback; with a log its control word goes to the device (full: flushed).

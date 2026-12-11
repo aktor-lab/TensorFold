@@ -90,6 +90,9 @@ pub const base_rows: usize = 32;
 /// A lone greedy stream's widest copy window (its prompt's own text drafted): `wideCopies` grants it at load. Its scores go
 /// to the shared rounds' slab, so a stream's own scores, host rows and the pending-row log keep `base_rows`.
 pub const wide_rows: usize = 128;
+/// The window a lone stream's copy may fill via shared wide buffers (cuda_mtp_wide.zig) on loads that keep `buffer_rows` at `base_rows` (GB10).
+pub var lone_rows: usize = base_rows;
+pub const Wide = @import("cuda_mtp_wide.zig").Wide;
 /// The rows a load's window buffers hold: `max_rows` for a load whose boot check runs, else `base_rows`.
 pub var buffer_rows: usize = base_rows;
 /// The window a load serves: the boot check's largest row-exact width past `base_rows`, else `base_rows`.
@@ -127,6 +130,11 @@ pub fn scoreRows(rows: usize) usize {
 /// Whether a load's lone stream copies up to `wide_rows`: one Qwen4 card of sm_120 with 80 SMs or more, one slot, DFlash2.
 pub fn wideCopies(qwen: bool, tp: usize, slots: u32, drafter: bool, capability: u32, sms: u32) bool {
     return qwen and tp == 1 and slots <= 1 and drafter and capability == 120 and sms >= 80;
+}
+
+/// Whether a load's lone stream copies up to `wide_rows` using one shared buffer set (cuda_mtp_wide.zig): one Qwen4 GB10 (sm_121) with DFlash2.
+pub fn wideCopiesShared(qwen: bool, tp: usize, drafter: bool, capability: u32) bool {
+    return qwen and tp == 1 and drafter and capability == 121;
 }
 
 /// Sets the window a load serves from the boot check's outcome (null: it did not run, or it failed).

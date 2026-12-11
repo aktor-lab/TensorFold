@@ -32,7 +32,7 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
         var rows: usize = 0;
         while (at + n < drafted.len and n < round_streams) : (n += 1) {
             const w = wins[drafted[at + n]];
-            if (n > 0 and (rows + w.rows() > cap or w.parents != null or wins[drafted[at]].parents != null)) break;
+            if (n > 0 and (rows + w.rows() > cap or w.rows() > mtp.window() or wins[drafted[at]].rows() > mtp.window() or w.parents != null or wins[drafted[at]].parents != null)) break;
             const l = try self.lane(w.stream);
             seqs[n] = &l.seq;
             ds[n] = &l.draft.?;
