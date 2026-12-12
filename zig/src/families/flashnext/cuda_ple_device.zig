@@ -4,6 +4,7 @@ const cuda = @import("cuda");
 const core = @import("core");
 const ple = @import("cuda_ple.zig");
 const ple_fitq = @import("cuda_ple_fitq.zig");
+const ple_shm = @import("cuda_ple_shm.zig");
 const Side = @import("cuda_batch_side.zig").Side;
 
 const Record = core.fitq.Record;
@@ -158,7 +159,7 @@ pub const Table = struct {
             std.log.info("flashnext: n-gram rows gathered on the host: the table is held {s}={t}, the model file's read-only mapping, which the card cannot map ({s})", .{ ple_fitq.hold_env, t.hold, env });
             return null;
         };
-        errdefer if (h.own) std.posix.munmap(h.view);
+        errdefer if (h.own) ple_shm.releaseView(h.view);
         const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
         const abi = cuda.abi;
         // the shared object's pages one process at a time (two ranks at once: one refused with INVALID_VALUE)
@@ -167,7 +168,7 @@ pub const Table = struct {
         if (t.shared) |*s| s.unlockRegister();
         d.check(reg, "cuMemHostRegister") catch |err| {
             std.log.warn("flashnext: n-gram rows gathered on the host: the driver refused to map the table's {d} bytes for the card ({t}; {s})", .{ h.view.len, err, env });
-            if (h.own) std.posix.munmap(h.view);
+            if (h.own) ple_shm.releaseView(h.view);
             return null;
         };
         errdefer _ = d.api.cuMemHostUnregister(h.view.ptr);
@@ -186,7 +187,7 @@ pub const Table = struct {
         t.side.deinit();
         t.tab.free();
         _ = t.d.api.cuMemHostUnregister(t.view.ptr);
-        if (t.own_view) std.posix.munmap(t.view);
+        if (t.own_view) ple_shm.releaseView(t.view);
         t.* = undefined;
     }
 

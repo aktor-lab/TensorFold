@@ -133,7 +133,7 @@ pub const Table = struct {
         }
         errdefer if (t.shared) |*s| s.close();
         if (t.hold == .anon or t.hold == .mlock) t.held = try anonymous(t.heldBytes());
-        errdefer if (t.held) |h| std.posix.munmap(h);
+        errdefer if (t.held) |h| std.heap.page_allocator.free(h);
         t.warm = try std.Thread.spawn(.{}, warmAll, .{t});
         return t;
     }
@@ -222,7 +222,7 @@ pub const Table = struct {
 
     pub fn close(t: *Table) void {
         if (t.warm) |th| th.join();
-        if (t.held) |h| std.posix.munmap(h);
+        if (t.held) |h| std.heap.page_allocator.free(h);
         if (t.shared) |*s| s.close();
         if (t.own) |*f| f.close(t.io);
         t.gpa.destroy(t);
@@ -357,7 +357,7 @@ pub const Table = struct {
 
 /// `len` bytes of private anonymous memory (at least one page), transparent huge pages advised on Linux.
 pub fn anonymous(len: usize) ![]align(std.heap.page_size_min) u8 {
-    const m = try std.posix.mmap(null, @max(len, 1), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    const m = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @max(len, 1));
     if (@import("builtin").os.tag == .linux) std.posix.madvise(m.ptr, m.len, std.posix.MADV.HUGEPAGE) catch |err|
         std.log.warn("flashnext: n-gram table: huge pages not advised ({t})", .{err});
     return m;

@@ -81,6 +81,12 @@ const SharedNone = struct {
     pub fn close(_: *SharedNone) void {}
 };
 
+/// Only the Linux shared hold can own a writable view. Anonymous pages belong to the table.
+pub fn releaseView(view: []align(std.heap.page_size_min) u8) void {
+    if (@import("builtin").os.tag != .linux) unreachable;
+    std.posix.munmap(view);
+}
+
 const SharedLinux = struct {
     const linux = std.os.linux;
     const LOCK = std.posix.LOCK;

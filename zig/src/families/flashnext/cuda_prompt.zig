@@ -259,7 +259,7 @@ pub const Engine = struct {
         for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
         if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
         if (e.fitq) |k| {
-            try ahead.finishUploads(k); // the layers' queued transfers and repacks done (a failure shows here)
+            try ahead.finishUploads(k, io); // the layers' queued transfers and repacks done (a failure shows here)
             if (k.experts.offload_pool) |p| p.finishLoad();
         }
         steps.end();

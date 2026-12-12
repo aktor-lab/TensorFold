@@ -345,5 +345,6 @@ pub fn rowSums(u: *Uploads, m: fq.Matrix) !u64 {
 }
 
 test {
+    _ = pipe_mod;
     _ = @import("cuda_fitq_matrix_test.zig");
 }

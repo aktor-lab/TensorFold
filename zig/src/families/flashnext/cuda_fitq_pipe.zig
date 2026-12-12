@@ -1,6 +1,7 @@
 //! The FITQ upload path's host staging: a record's bytes are copied once, into a ring of pinned buffers, and sent to
 const std = @import("std");
 const cuda = @import("cuda");
+const c = @import("sys").c;
 
 /// Bytes a ring slot holds (a longer record goes through a slot in pieces) and slots in the ring.
 pub const slot_bytes: usize = 32 << 20;
@@ -8,13 +9,20 @@ pub const slots = 4;
 
 /// Monotonic nanoseconds (the load's stage counters).
 pub fn nowNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
-/// A file mapped whole (file offset 0 at `base`): bytes inside it are read from the file with pread, not copied out of
-pub const Source = struct { base: [*]const u8, len: usize, fd: std.Io.File.Handle };
+/// Wall time for the optional draft and verify logs.
+pub fn wallMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+/// A file mapped whole, with byte zero at the start of the mapping.
+pub const Source = struct { memory: []const u8, file: std.Io.File, io: std.Io };
 
 pub const Pipe = struct {
     source: ?Source = null,
@@ -69,22 +77,36 @@ pub const Pipe = struct {
         }
     }
 
-    /// `bytes` into `out` (the same length): from the file by pread when they lie in the mapped source, else a copy.
+    /// `bytes` into `out` (the same length): by positional read when they lie in the mapped source, else a copy.
     fn fill(p: *const Pipe, out: []u8, bytes: []const u8) void {
         if (p.source) |src| {
             const lo = @intFromPtr(bytes.ptr);
-            const base = @intFromPtr(src.base);
-            if (lo >= base and lo - base + bytes.len <= src.len) {
-                var done: usize = 0;
-                while (done < bytes.len) {
-                    const got = std.os.linux.pread(src.fd, out[done..].ptr, bytes.len - done, @intCast(lo - base + done));
-                    if (std.os.linux.errno(got) != .SUCCESS or got == 0) break;
-                    done += got;
-                }
-                @memcpy(out[done..bytes.len], bytes[done..]); // what pread did not bring (an error) comes from the mapp
+            const base = @intFromPtr(src.memory.ptr);
+            if (lo >= base and bytes.len <= src.memory.len and lo - base <= src.memory.len - bytes.len) {
+                // Io.File handles both native Windows handles and POSIX file descriptors.
+                const done = src.file.readPositionalAll(src.io, out[0..bytes.len], lo - base) catch 0;
+                @memcpy(out[done..bytes.len], bytes[done..]); // on short reads or errors use the mapped bytes
                 return;
             }
         }
         @memcpy(out[0..bytes.len], bytes);
     }
 };
+
+test "FITQ upload: positional reads use the file offset and fill a short tail from memory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "source.bin", .data = "012345" });
+    const file = try tmp.dir.openFile(t.io, "source.bin", .{});
+    defer file.close(t.io);
+    const memory = "abcdefgh";
+    const p: Pipe = .{ .source = .{ .memory = memory, .file = file, .io = t.io } };
+    var out: [4]u8 = undefined;
+    p.fill(&out, memory[2..6]);
+    try t.expectEqualStrings("2345", &out);
+    p.fill(&out, memory[4..8]);
+    try t.expectEqualStrings("45gh", &out);
+    p.fill(&out, "else");
+    try t.expectEqualStrings("else", &out);
+}

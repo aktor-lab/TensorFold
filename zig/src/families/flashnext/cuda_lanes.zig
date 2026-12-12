@@ -200,6 +200,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             suffix_req_hits: u64 = 0,
             suffix_req_proposed: u64 = 0,
             suffix_req_accepted: u64 = 0,
+            suffix_req_max_proposed: usize = 0,
         };
 
         const Parts = @import("cuda_lane_parts.zig").Parts;

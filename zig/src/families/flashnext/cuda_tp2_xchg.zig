@@ -46,6 +46,8 @@ const LinkPeers = struct {
 
 /// The mailbox of rank `rank` (0 or 1), on the current context; both ranks call it at the same point of their load.
 pub fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, link: wire.Link, rank: usize, opts: Options) !*Mailbox {
+    // The rank link and its /dev/shm mailbox are Linux-only, even for a host-memory inbox.
+    if (@import("builtin").os.tag != .linux) return error.RankPlatform;
     if (rank > 1) return error.BadRank;
     const cfg = try tp.Config.fromEnvFor(2, @intCast(rank));
     const inbox: tp.config.Inbox = if (@import("sys").environment.Process.get(.{}, "TF_TP_INBOX") == null) .auto else cfg.mailbox_inbox;
@@ -68,6 +70,7 @@ pub fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, link: wire.Link, rank
 
 /// The mailbox closed and freed; every stream that used it synchronised first.
 pub fn close(gpa: std.mem.Allocator, m: *Mailbox) void {
+    if (@import("builtin").os.tag != .linux) unreachable; // open cannot return a mailbox on this target
     m.deinit();
     gpa.destroy(m);
 }

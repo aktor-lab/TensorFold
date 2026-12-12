@@ -242,7 +242,7 @@ pub fn digestOn() !bool {
 }
 
 /// The kit's queued uploads finished (a failure shows here); with the digest on, its line.
-pub fn finishUploads(k: anytype) !void {
+pub fn finishUploads(k: anytype, io: std.Io) !void {
     const t0 = @import("cuda_fitq_pipe.zig").nowNs();
     try k.up.flush();
     const p = &k.up.pipe;
@@ -251,11 +251,10 @@ pub fn finishUploads(k: anytype) !void {
             return @as(f64, @floatFromInt(ns)) / 1e9;
         }
     }.of;
-    var cpu: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.PROCESS_CPUTIME_ID, &cpu);
+    const cpu = std.Io.Clock.cpu_process.now(io).toNanoseconds();
     std.log.info("flashnext: load: {d} records, {d:.1} GiB: {d:.1} s inside upload (host copy {d:.1} s, waits for a slot {d:.1} s), the final flush {d:.1} s; process cpu {d:.1} s so far", .{
-        k.up.records,                           @as(f64, @floatFromInt(p.sent)) / (1 << 30), sec(k.up.upload_ns), sec(p.copy_ns), sec(p.wait_ns),
-        sec(@import("cuda_fitq_pipe.zig").nowNs() - t0), @as(f64, @floatFromInt(cpu.sec)) + @as(f64, @floatFromInt(cpu.nsec)) / 1e9,
+        k.up.records,                                    @as(f64, @floatFromInt(p.sent)) / (1 << 30), sec(k.up.upload_ns), sec(p.copy_ns), sec(p.wait_ns),
+        sec(@import("cuda_fitq_pipe.zig").nowNs() - t0), @as(f64, @floatFromInt(cpu)) / 1e9,
     });
     var n: usize = 0;
     if (try k.up.digest(&n)) |h| std.log.info("flashnext: load digest: {x:0>16} over {d} bytes in {d} regions", .{ h, n, k.up.track.?.items.len });

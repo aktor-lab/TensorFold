@@ -70,26 +70,21 @@ pub fn openSlot(self: anytype, l: anytype) !void {
     l.suffix_req_hits = 0;
     l.suffix_req_proposed = 0;
     l.suffix_req_accepted = 0;
+    l.suffix_req_max_proposed = 0;
 }
 
 pub fn dropSlot(self: anytype, l: anytype) void {
+    if ((l.suffix != null or (self.dflash != null and l.slot != null)) and suffixLogEnabled()) {
+        const total_hits: u64 = if (self.dflash) |dr| dr.suffix_hits else 0;
+        const lost: u64 = if (self.dflash) |dr| dr.lost else 0;
+        std.log.info(
+            "dflash2 suffix close: req_rounds={d} req_hits={d} req_proposed={d} req_accepted={d} total_hits={d} lost={d} req_max_proposed={d}",
+            .{ l.suffix_req_rounds, l.suffix_req_hits, l.suffix_req_proposed, l.suffix_req_accepted, total_hits, lost, l.suffix_req_max_proposed },
+        );
+    }
     if (l.suffix) |*sx| {
-        if (suffixLogEnabled()) {
-            const total_hits: u64 = if (self.dflash) |dr| dr.suffix_hits else 0;
-            const lost: u64 = if (self.dflash) |dr| dr.lost else 0;
-            std.log.info(
-                "dflash2 suffix close: req_rounds={d} req_hits={d} req_proposed={d} req_accepted={d} total_hits={d} lost={d}",
-                .{ l.suffix_req_rounds, l.suffix_req_hits, l.suffix_req_proposed, l.suffix_req_accepted, total_hits, lost },
-            );
-        }
         sx.deinit(self.gpa);
         l.suffix = null;
-    } else if (suffixLogEnabled() and self.dflash != null and l.slot != null) {
-        const dr = self.dflash.?;
-        std.log.info(
-            "dflash2 suffix close: req_rounds={d} req_hits={d} req_proposed={d} req_accepted={d} total_hits={d} lost={d}",
-            .{ l.suffix_req_rounds, l.suffix_req_hits, l.suffix_req_proposed, l.suffix_req_accepted, dr.suffix_hits, dr.lost },
-        );
     }
     l.suffix_policy = .{};
     l.suffix_n = 0;
@@ -100,6 +95,7 @@ pub fn dropSlot(self: anytype, l: anytype) void {
     l.suffix_req_hits = 0;
     l.suffix_req_proposed = 0;
     l.suffix_req_accepted = 0;
+    l.suffix_req_max_proposed = 0;
     if (l.slot) |*sl| {
         if (self.parts.on) self.parts.giveRing(self.gpa, sl.takeRing()) else sl.deinit();
     }
@@ -319,6 +315,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                             dr.suffix_tokens_proposed += suf_k;
                             l.suffix_req_hits += 1;
                             l.suffix_req_proposed += suf_k;
+                            l.suffix_req_max_proposed = @max(l.suffix_req_max_proposed, suf_k);
                             use_suffix = true;
                         }
                     }
@@ -470,9 +467,7 @@ fn keepsTogether(self: anytype, requests: []const be.DraftRequest) !void {
 fn plainLog(dr: *const df.Drafter, streams: usize, positions: u64, plain: bool) void {
     const v = std.c.getenv("TF_FLASHNEXT_DEPTH_LOG") orelse return;
     if (!std.mem.eql(u8, std.mem.span(v), "2")) return;
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    const ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    const ms = pipe_time.wallMs();
     const mean = if (streams > 0) positions / streams else 0;
     std.log.info("dflash2 draft call: t {d} streams {d} mean context {d} plain {d}; plain calls {d} of {d}", .{ ms, streams, mean, @intFromBool(plain), dr.plain_asks, dr.asks });
 }

@@ -6,6 +6,7 @@ const mtp = @import("cuda_mtp.zig");
 const draws = @import("cuda_lanes_draws.zig");
 const be = lanes.backend;
 const fast = @import("cuda_window_fast.zig");
+const pipe_time = @import("cuda_fitq_pipe.zig");
 
 /// Windows a shared pass takes at most (a round's streams).
 const round_streams = 64;
@@ -175,9 +176,7 @@ fn rankExtra(self: anytype, idss: []const []const u32, rows: []u32) @import("cud
 fn passLog(windows_n: usize, rows: usize) void {
     const v = std.c.getenv("TF_FLASHNEXT_DEPTH_LOG") orelse return;
     if (!std.mem.eql(u8, std.mem.span(v), "2")) return;
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    const ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    const ms = pipe_time.wallMs();
     std.log.info("verify pass: t {d} windows {d} rows {d}", .{ ms, windows_n, rows });
 }
 

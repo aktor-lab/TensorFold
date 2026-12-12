@@ -28,7 +28,7 @@ pub fn open(e: anytype, world: usize) !bool {
         e.fitq.?.experts.offload_pool = try fitq_offload.Pool.init(e.gpa, e.driver, e.io, offload_cfg, n_layers, e.fitq.?.experts.count);
         e.fitq_offload = true;
     }
-    e.fitq.?.up.pipe.source = .{ .base = v.memory.ptr, .len = v.memory.len, .fd = v.file.handle };
+    e.fitq.?.up.pipe.source = .{ .memory = v.memory, .file = v.file, .io = e.io };
     if (try @import("cuda_load_ahead.zig").digestOn()) try e.fitq.?.up.trackWrites();
     return true;
 }

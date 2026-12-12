@@ -26,7 +26,7 @@ test "FITQ n-gram table held: a record's empty parts read nothing, wherever thei
     try t.expectError(error.UnexpectedTensor, Table.offsetIn(memory, mem[176..200]));
 }
 
-test "FITQ n-gram table held (TF_FLASHNEXT_PLE_HOLD anon, mlock): the gather reads the anonymous copy, rows byte for byte the mapping's" {
+test "FITQ n-gram table held (single rank): default, anon and mlock copy complete rows into page-aligned memory" {
     const t = std.testing;
     try t.expectEqual(Hold.shm, try holdOf(null));
     try t.expectEqual(Hold.shm, try holdOf("shm"));
@@ -39,9 +39,12 @@ test "FITQ n-gram table held (TF_FLASHNEXT_PLE_HOLD anon, mlock): the gather rea
     const mapped = try f.open(.mapped, .{});
     defer mapped.close();
     try t.expect(mapped.held == null and mapped.shared == null);
-    for ([_]Hold{ .anon, .mlock }) |hold| {
-        const held = try f.open(hold, .{});
+    for ([_]Hold{ .anon, .mlock, .shm }) |hold| {
+        const held = try f.open(hold, .{ .dir = f.tmp.dir.handle });
         defer held.close();
+        try t.expectEqual(if (hold == .shm) Hold.anon else hold, held.hold);
+        try t.expect(held.shared == null);
+        try t.expect(std.mem.isAligned(@intFromPtr(held.held.?.ptr), std.heap.pageSize()));
         try t.expectEqual(mapped.warm_bytes, held.warm_bytes);
         // three parts, three pieces: copied on as many threads as the host gives (at most three)
         try t.expect(held.copy_threads >= 1 and held.copy_threads <= 3);
@@ -329,7 +332,7 @@ test "FITQ n-gram table, a large file and two ranks without room: host anonymous
     tab.fallBack(error.PleShmUnavailable);
     try t.expectEqual(Hold.anon, tab.hold);
     const copy = try anonymous(tab.heldBytes());
-    defer std.posix.munmap(copy);
+    defer std.heap.page_allocator.free(copy);
     try tab.copyHeld(copy);
     try t.expect(rssAnon() >= before + tab.heldBytes() - (16 << 20));
 }
