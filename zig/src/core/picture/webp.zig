@@ -17,7 +17,7 @@ const needs = "WebP images need libwebp " ++ pinned ++ " (libwebpdecoder)";
 pub const missing = @import("sys").optional_libraries.spec(.webp).message;
 pub const wrong_version = needs ++ "; the library has another release, whose pixels can differ; " ++ @import("sys").optional_libraries.spec(.webp).message;
 
-const library = if (builtin.os.tag == .macos) "libwebpdecoder.3.dylib" else "libwebpdecoder.so.3";
+const library = @import("sys").optional_libraries.spec(.webp).names[0];
 
 const Fns = struct {
     WebPGetDecoderVersion: *const fn () callconv(.c) c_int,

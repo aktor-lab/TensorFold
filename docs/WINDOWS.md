@@ -29,6 +29,43 @@ zig build native install -Dsm=89 -Dstrip=true ^
 
 `zig build test` runs the host tests without a GPU.
 
+### Qwen4 FITQ on one RTX 50-series GPU
+
+Use the `qwen4-fitq` tree with the Windows host fixes. In the x64 Native Tools prompt, check the
+toolchain, build for `sm_120` and use the binary from that checkout.
+
+```bat
+zig version
+"%CUDA_PATH%\bin\nvcc.exe" --version
+zig build native -Doptimize=safe -Dsm=120 -Dnvcc="%CUDA_PATH%\bin\nvcc.exe"
+zig-out\native\bin\tensorfold-native.exe --version
+```
+
+This path covers one GPU. Linux shared-memory transport for multiple ranks is unavailable on Windows.
+`zig build compile-native-cuda-windows` checks the Windows host code from any OS with empty kernel
+images. Use the native build above to compile the actual CUDA kernels.
+
+#### JPEG and WebP for vision
+
+These DLLs are optional for text. For JPEG and WebP input, use the exact decoder versions below.
+If you already have the DLLs, set the two environment variables to their full paths before starting
+the server. To build them locally with Git and CMake in the same x64 prompt, use an empty directory.
+
+```bat
+git clone --depth 1 --branch 3.1.4.1 https://github.com/libjpeg-turbo/libjpeg-turbo.git jpeg
+cmake -S jpeg -B jpeg-build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=ON -DWITH_TURBOJPEG=ON
+cmake --build jpeg-build --target turbojpeg
+git clone --depth 1 --branch v1.6.0 https://github.com/webmproject/libwebp.git webp
+cmake -S webp -B webp-build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+cmake --build webp-build --target webpdecoder
+set "TENSORFOLD_LIBTURBOJPEG=%CD%\jpeg-build\turbojpeg.dll"
+set "TENSORFOLD_LIBWEBP=%CD%\webp-build\libwebpdecoder.dll"
+```
+
+Alternatively, place `turbojpeg.dll` and `libwebpdecoder.dll` in `zig-out\native\lib` or beside the
+executable. Keep the environment overrides unset when testing discovery. The server checks the
+decoder versions when it first reads each format.
+
 ### The host tests on a machine with no usable GPU
 
 The host suite needs only Zig: no CUDA toolkit, no MSVC (Zig's own clang builds the C++ host files), nothing elevated.
