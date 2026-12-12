@@ -33,44 +33,58 @@ pub const IngestGraphKey = struct {
     kit_gen: u64 = 0,
 };
 
-/// Fixed-capacity LRU cache of CUDA-graph executables for `dflash_block.ingestPass`.
-pub const IngestGraphCache = struct {
-    pub const cap: usize = 64;
-    const Entry = struct { key: IngestGraphKey, exec: cuda.graph.Exec, used: u64 };
-    entries: [cap]?Entry = @splat(null),
-    tick: u64 = 0,
-    pub fn lookup(c: *IngestGraphCache, key: IngestGraphKey) ?*const cuda.graph.Exec {
-        for (&c.entries) |*slot| if (slot.*) |*e| if (std.meta.eql(e.key, key)) {
-            c.tick += 1;
-            e.used = c.tick;
-            return &e.exec;
-        };
-        return null;
-    }
-    pub fn put(c: *IngestGraphCache, key: IngestGraphKey, exec: cuda.graph.Exec) void {
-        c.tick += 1;
-        var victim: usize = 0;
-        var oldest: u64 = std.math.maxInt(u64);
-        for (&c.entries, 0..) |*slot, i| {
-            if (slot.* == null) {
-                slot.* = .{ .key = key, .exec = exec, .used = c.tick };
-                return;
+/// Fixed-capacity LRU cache of CUDA-graph executables keyed by `K`.
+pub fn GraphCache(comptime K: type) type {
+    return struct {
+        pub const cap: usize = 64;
+        const Self = @This();
+        const Entry = struct { key: K, exec: cuda.graph.Exec, used: u64 };
+        entries: [cap]?Entry = @splat(null),
+        clock: u64 = 0,
+        hits: u64 = 0,
+        misses: u64 = 0,
+
+        pub fn lookup(self: *Self, key: K) ?*const cuda.graph.Exec {
+            for (&self.entries) |*slot| {
+                if (slot.*) |*e| if (std.meta.eql(e.key, key)) {
+                    self.clock += 1;
+                    e.used = self.clock;
+                    self.hits += 1;
+                    return &e.exec;
+                };
             }
-            if (slot.*.?.used < oldest) {
-                oldest = slot.*.?.used;
-                victim = i;
+            self.misses += 1;
+            return null;
+        }
+
+        pub fn put(self: *Self, key: K, exec: cuda.graph.Exec) void {
+            self.clock += 1;
+            var victim: usize = 0;
+            var oldest: u64 = std.math.maxInt(u64);
+            for (&self.entries, 0..) |*slot, i| {
+                if (slot.* == null) {
+                    slot.* = .{ .key = key, .exec = exec, .used = self.clock };
+                    return;
+                }
+                if (slot.*.?.used < oldest) {
+                    oldest = slot.*.?.used;
+                    victim = i;
+                }
+            }
+            if (self.entries[victim]) |*old| old.exec.deinit();
+            self.entries[victim] = .{ .key = key, .exec = exec, .used = self.clock };
+        }
+
+        pub fn clear(self: *Self) void {
+            for (&self.entries) |*slot| {
+                if (slot.*) |*e| e.exec.deinit();
+                slot.* = null;
             }
         }
-        c.entries[victim].?.exec.deinit();
-        c.entries[victim] = .{ .key = key, .exec = exec, .used = c.tick };
-    }
-    pub fn clear(c: *IngestGraphCache) void {
-        for (&c.entries) |*slot| if (slot.*) |*e| {
-            e.exec.deinit();
-            slot.* = null;
-        };
-    }
-};
+    };
+}
+
+pub const IngestGraphCache = GraphCache(IngestGraphKey);
 
 /// Every host value `dflash_block.pass` bakes into a captured CUDA graph: stream count, attention kernel choice,
 pub const BlockGraphKey = struct {
@@ -87,41 +101,4 @@ pub const BlockGraphKey = struct {
     fitq_head: u64 = 0,
 };
 
-/// Fixed-capacity LRU cache of CUDA-graph executables for `dflash_block.pass` (64 slots covers every (S, attn_mode)
-pub const BlockGraphCache = struct {
-    pub const cap: usize = 64;
-    const Entry = struct { key: BlockGraphKey, exec: cuda.graph.Exec, used: u64 };
-    entries: [cap]?Entry = @splat(null),
-    tick: u64 = 0,
-    pub fn lookup(c: *BlockGraphCache, key: BlockGraphKey) ?*const cuda.graph.Exec {
-        for (&c.entries) |*slot| if (slot.*) |*e| if (std.meta.eql(e.key, key)) {
-            c.tick += 1;
-            e.used = c.tick;
-            return &e.exec;
-        };
-        return null;
-    }
-    pub fn put(c: *BlockGraphCache, key: BlockGraphKey, exec: cuda.graph.Exec) void {
-        c.tick += 1;
-        var victim: usize = 0;
-        var oldest: u64 = std.math.maxInt(u64);
-        for (&c.entries, 0..) |*slot, i| {
-            if (slot.* == null) {
-                slot.* = .{ .key = key, .exec = exec, .used = c.tick };
-                return;
-            }
-            if (slot.*.?.used < oldest) {
-                oldest = slot.*.?.used;
-                victim = i;
-            }
-        }
-        c.entries[victim].?.exec.deinit();
-        c.entries[victim] = .{ .key = key, .exec = exec, .used = c.tick };
-    }
-    pub fn clear(c: *BlockGraphCache) void {
-        for (&c.entries) |*slot| if (slot.*) |*e| {
-            e.exec.deinit();
-            slot.* = null;
-        };
-    }
-};
+pub const BlockGraphCache = GraphCache(BlockGraphKey);
