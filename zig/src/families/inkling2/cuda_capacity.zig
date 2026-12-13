@@ -22,6 +22,7 @@ pub const max_streams = engine.max_slots;
 
 const DensePlan = struct {
     sizes: Dense.ScratchBytes = .{},
+    segments: bool = true,
 
     fn grow(self: *DensePlan, requested: Dense.ScratchBytes) void {
         inline for (@typeInfo(Dense.ScratchBytes).@"struct".field_names) |field| {
@@ -38,7 +39,7 @@ const DensePlan = struct {
     }
 
     pub fn reserveSegments(self: *DensePlan, _: cuda.Stream, ws: [4]cuda.exl3.Weight) !void {
-        self.grow(Dense.segmentBytes(ws));
+        if (self.segments) self.grow(Dense.segmentBytes(ws));
     }
 
     pub fn reservePromptPair(self: *DensePlan, _: cuda.Stream, ws: [2]cuda.exl3.Weight) !void {
@@ -87,7 +88,7 @@ pub const Checkpoint = struct {
         defer ck.close();
         const schedule = try native.checkpointPlan(a, &ck, &c);
         const bytes = try weights.checkpointBytes(&ck, c.exl3, false);
-        var dense: DensePlan = .{};
+        var dense: DensePlan = .{ .segments = capability >= 120 };
         if (c.exl3) {
             var doc = try pack.readBits(a, io, dir);
             defer doc.deinit();
@@ -385,29 +386,45 @@ test "Mini capacity: dense scratch is the resident size after single and grouped
             return .{ .k = k, .n = n, .halves = halves, .codebook = .mul1, .trellis = 0, .suh = 0, .svh = 0, .stride_k = 0, .stride_nb = 0 };
         }
     };
+    const Segments = @typeInfo(@FieldType(cuda.exl3.Linear, "segments")).optional.child;
+    const fake_segments: Segments = undefined;
     var driver: cuda.Driver = undefined;
     driver.api.cuMemsetD8Async = Driver.zero;
     const s = cuda.Stream.borrowed(&driver, @ptrFromInt(1));
-    var dense: Dense = .{ .d = &driver, .lin = undefined };
-    defer for ([_]*?cuda.DeviceBuffer{ &dense.xh, &dense.z, &dense.counters }) |b| {
-        if (b.*) |*x| x.free();
-    };
     var r: Record = .{};
     const before = r.start();
     defer cuda.memory.setHook(before);
     const held = cuda.usage(false).device;
-    var planned: DensePlan = .{};
-    for ([_]u32{ 10, 8 }) |halves| {
-        const p: pack.Projections = .{
-            .q = Driver.weight(2304, 3072, halves),
-            .k = Driver.weight(2304, 1024, halves),
-            .v = Driver.weight(2304, 1024, halves),
-            .o = Driver.weight(3072, 2304, halves),
-            .gate = Driver.weight(2304, 3072, halves),
+    var six_bit: [2]usize = undefined;
+    for ([_]bool{ false, true }, 0..) |has_segments, idx| {
+        const lin: cuda.exl3.Linear = .{
+            .mod = undefined,
+            .fns = undefined,
+            .rot_in = undefined,
+            .segments = if (has_segments) fake_segments else null,
         };
-        const kernels = @import("loop_kernels.zig");
-        try kernels.reserveProjections(&dense, s, p);
-        try kernels.reserveProjections(&planned, s, p);
-        try std.testing.expectEqual(planned.bytes(), cuda.usage(false).device - held);
+        var dense: Dense = .{ .d = &driver, .lin = lin };
+        defer for ([_]*?cuda.DeviceBuffer{ &dense.xh, &dense.z, &dense.counters }) |b| {
+            if (b.*) |*x| x.free();
+        };
+        var planned: DensePlan = .{ .segments = has_segments };
+        for ([_]u32{ 12, 10, 8 }) |halves| {
+            const p: pack.Projections = .{
+                .q = Driver.weight(2304, 3072, halves),
+                .k = Driver.weight(2304, 1024, halves),
+                .v = Driver.weight(2304, 1024, halves),
+                .o = Driver.weight(3072, 2304, halves),
+                .gate = Driver.weight(2304, 3072, halves),
+            };
+            const kernels = @import("loop_kernels.zig");
+            try kernels.reserveProjections(&dense, s, p);
+            try kernels.reserveProjections(&planned, s, p);
+            try std.testing.expectEqual(planned.bytes(), cuda.usage(false).device - held);
+            if (halves == 12) six_bit[idx] = planned.bytes();
+        }
     }
+    try std.testing.expectEqual(@as(usize, 7_078_656), six_bit[0]);
+    try std.testing.expectEqual(@as(usize, 9_570_304), six_bit[1]);
+    try std.testing.expectEqual(@as(usize, 2_491_648), six_bit[1] - six_bit[0]);
+    try std.testing.expectEqual(held, cuda.usage(false).device);
 }
