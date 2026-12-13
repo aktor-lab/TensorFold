@@ -76,7 +76,7 @@ const dec4_served = [_]c.Shape{ .{ .rows = 4, .n = 2048, .k = 2048 }, .{ .rows =
 const once_served = [_]c.Shape{ .{ .rows = 64, .n = 2048, .k = 2560 }, .{ .rows = 40, .n = 1024, .k = 4096 }, .{ .rows = 48, .n = 640, .k = 2560 }, .{ .rows = 33, .n = 2048, .k = 512 } };
 const pre8_served = [_]c.Shape{ .{ .rows = 128, .n = 2048, .k = 2048 }, .{ .rows = 192, .n = 2304, .k = 1152 }, .{ .rows = 65, .n = 640, .k = 192 }, .{ .rows = 257, .n = 2304, .k = 2304 } };
 const pre1c_served = [_]c.Shape{ .{ .rows = 128, .n = 1024, .k = 64 }, .{ .rows = 192, .n = 1024, .k = 128 }, .{ .rows = 65, .n = 640, .k = 192 }, .{ .rows = 257, .n = 2304, .k = 2304 } };
-const rot_served = [_]c.Shape{ .{ .rows = 1, .n = 2048, .k = 1 }, .{ .rows = 16, .n = 6144, .k = 1 }, .{ .rows = 136, .n = 2048, .k = 1 }, .{ .rows = 4, .n = 4096, .k = 1 } };
+const rot_served = [_]c.Shape{ .{ .rows = 1, .n = 2048, .k = 1 }, .{ .rows = 16, .n = 6144, .k = 1 }, .{ .rows = 136, .n = 2048, .k = 1 }, .{ .rows = 4, .n = 4096, .k = 1 }, .{ .rows = 1, .n = 8192, .k = 1 } };
 const spread_served = [_]c.Shape{ .{ .rows = 1, .n = 6144, .k = 1 }, .{ .rows = 16, .n = 6144, .k = 1 }, .{ .rows = 8, .n = 8192, .k = 1 } };
 
 pub fn spec(e: Entry) c.Spec {
@@ -296,7 +296,7 @@ pub const Case = struct {
     fn prepareRot(self: *Case, s: c.Shape, fill: g.Fill, seed: u64) !bool {
         const a = self.arena.?.allocator();
         const d: u32 = @intCast(s.n);
-        self.rot_in = @min(2048, d & (~d + 1));
+        self.rot_in = if (!self.entry.spread and d == 8192) 8192 else @min(2048, d & (~d + 1));
         if (self.entry.fault == .half and self.rot_in < 2) return false;
         const bf = try a.alloc(u16, s.rows * d);
         for (bf, 0..) |*v, i| v.* = ref.inVal(seed, i / d, i % d);

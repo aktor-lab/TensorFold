@@ -23,14 +23,17 @@ visible before a real checkpoint existed.
 
 `fitq quantize` follows FORMAT.md section 7.2's converter rule (`rot_in` = largest power of two dividing K). Every
 hyper-connection read-out `*.input_mix_weight_down.weight` has K = 4 streams x 2048 = 8192, so 83 records
-(80 decoder `plain8`, 3 MTP `t4`) carry `rot_in` 8192. The kernels take `rot_in` <= 4096
-(`zig/src/cuda/fitq_plan.zig:80` `max_rot_in`, checked in `families/flashnext/cuda_fitq_matrix.zig:40`). The spec
-requires engines to support blocks up to 4096 and lets them refuse larger ones, so both sides conform and every
-default Qwen4-35B-A3B FITQ file is refused.
+(80 decoder `plain8`, 3 MTP `t4`) carry `rot_in` 8192. The original CUDA kernels stopped at 4096, so the
+checkpoint above could not load without re-encoding. The format allows engines to refuse larger blocks.
 
-Resolution adopted for Item #43: re-encode those records at `rot_in` 4096 as a post-process
-(`qwen4-fitq-recipes/tools/fitq_rot_in_cap.py`), or convert with `--rot-in-max 4096`. Native 8192 support would need
-a new `tf_fitq_rot` block size plus the fused read-out (`flashnext_hc_readout.cuh`) and prompt producers.
+The standalone CUDA producer now handles one full `rot_in = K = 8192` block without re-encoding. The original
+`--rot-in-max 4096` workaround remains compatible. Two independent 4096-point rotations are not equivalent to one
+8192-point rotation: the latter needs a final butterfly between the two halves.
+
+Two CUDA switches are off by default. `TF_FITQ_HC8192=1` folds the full rotation into the single-row plain8 HC
+read-out when the PDL path and inject tail are eligible. Other shapes keep the separate producer.
+`TF_FITQ_ATTN_PLANE=1` expands whole T4/T5/T6 attention matrices to byte codes on upload, preserving their
+centres and scales. This trades device memory for less work per token; it does not change the file or expand experts.
 
 ## Finding 2: `Store.detectNorms` used Flash Next's layer count and HC width (fixed here)
 

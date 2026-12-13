@@ -373,7 +373,7 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
     const ul = ut.l[0];
     if (dl.nseg != 1 or ul.nseg != 1 or dl.code != ul.code) return null;
     const full_rot = dl.rot_in == 8192 and n == 1 and
-        (if (std.c.getenv("TF_FITQ_HC8192")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        (@import("sys").environment.read(bool, "TF_FITQ_HC8192", false) catch false);
     const is_w8192 = dl.k == g_feed.feed_down_w8192.d and (dl.rot_in == g_feed.feed_down_w8192.rot_in or full_rot) and
         ul.k == g_feed.feed_up_w8192.d and ul.rot_in == g_feed.feed_up_w8192.rot_in;
     const is_w10240 = dl.k == wide and dl.rot_in == g_feed.feed_down.rot_in and
