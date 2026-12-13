@@ -233,12 +233,23 @@ pub fn upload(u: *Uploads, store: anytype, name: []const u8, n: usize, k: usize)
     const r = a.r;
     const n32: u32 = @intCast(n);
     const k32: u32 = @intCast(k);
-    const w = try u.alloc(try fq.layout(a.code, n32, k32));
+    // Only hot dense attention weights justify the extra VRAM. The q-plane is exact; its centre is not 128.
+    const expand = @import("cuda_fitq_bytes.zig").attentionPlane(name, a.code.name());
+    const code: fq.Code = if (expand) .plain8 else a.code;
+    const w = try u.alloc(try fq.layout(code, n32, k32));
     const part = filePart(r);
-    const src = try u.stageOf(part.len);
+    const src = try u.stageOf(if (expand) n * k else part.len);
     try u.pipe.send(u.d, u.stream, src, part);
     try u.k.repack(u.stream, a.code, src, n32, k32, w);
-    const m = matrix(a, w, try u.putAsync(r.parts.s_row), if (r.rot_out > 1) try u.putAsync(r.parts.out_signs) else 0);
+    if (expand) {
+        try u.k.qplane(u.stream, a.code, w, n32, k32, src);
+        try u.k.repack(u.stream, .plain8, src, n32, k32, w);
+    }
+    var m = matrix(a, w, try u.putAsync(r.parts.s_row), if (r.rot_out > 1) try u.putAsync(r.parts.out_signs) else 0);
+    if (expand) {
+        m.plane_centre = m.code.centre();
+        m.code = .plain8;
+    }
     return .{ .m = m, .isign = if (a.signs) |sr| try u.signsOf(r.sign_in.?, sr) else 0 };
 }
 

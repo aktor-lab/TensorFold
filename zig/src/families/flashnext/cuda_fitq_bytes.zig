@@ -6,6 +6,13 @@ const plan = @import("cuda_shared_plan.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const offload_mod = @import("cuda_fitq_offload.zig");
 
+pub fn attentionPlane(name: []const u8, code: []const u8) bool {
+    if (!std.mem.eql(u8, code, "t5") and !std.mem.eql(u8, code, "t6") and !std.mem.eql(u8, code, "t4")) return false;
+    if (wt.hostOnly(name) or (std.mem.indexOf(u8, name, ".linear_attn.") == null and std.mem.indexOf(u8, name, ".self_attn.") == null)) return false;
+    const v = std.c.getenv("TF_FITQ_ATTN_PLANE") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
 /// The folder's FITQ header text (the caller frees it).
 pub fn header(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
     const path = (try core.fitq.resolveInDir(gpa, io, dir, null)) orelse return error.FileNotFound;
@@ -125,9 +132,16 @@ pub fn headerRankBytesMode(gpa: std.mem.Allocator, text: []const u8, world: usiz
         const parts = r.get("parts") orelse return error.BadFieldType;
         if (parts != .object) return error.BadFieldType;
         const exp_id = expertOf(e.key_ptr.*);
-        for (parts.object.values()) |p| {
+        const code = r.get("code") orelse std.json.Value.null;
+        const expand = share == .whole and code == .string and attentionPlane(e.key_ptr.*, code.string);
+        for (parts.object.keys(), parts.object.values()) |key, p| {
             if (p != .array or p.array.items.len != 2) return error.BadFieldType;
-            const bytes = try count(p.array.items[1]);
+            var bytes = try count(p.array.items[1]);
+            if (expand and std.mem.eql(u8, key, "streams")) {
+                const shape = r.get("shape") orelse return error.BadFieldType;
+                if (shape != .array or shape.array.items.len != 2) return error.BadFieldType;
+                bytes = try std.math.mul(u64, try count(shape.array.items[0]), try count(shape.array.items[1]));
+            }
             const add_b = if (share == .part) bytes / world else bytes;
             if (exp_id) |eid| {
                 saw_expert = true;
@@ -156,7 +170,11 @@ pub fn recordsBytes(records: []const core.fitq.Record) !u64 {
     var total: u64 = 0;
     for (records) |r| {
         if (wt.hostOnly(r.name)) continue;
-        for (r.refs) |p| total = try std.math.add(u64, total, p.nbytes);
+        const expand = r.code != null and attentionPlane(r.name, r.code.?.name());
+        for (r.refs) |p| {
+            const bytes = if (expand and std.mem.eql(u8, p.name, "streams")) try std.math.mul(u64, r.dim(0), r.dim(1)) else p.nbytes;
+            total = try std.math.add(u64, total, bytes);
+        }
     }
     return total;
 }

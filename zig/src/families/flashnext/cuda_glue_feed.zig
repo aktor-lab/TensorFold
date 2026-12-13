@@ -477,11 +477,12 @@ fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: Readou
     const rows: u32 = @intCast(a.rows);
     const n_tail: u32 = if (a.tail_w != 0) @intCast(a.tail_sk) else 0;
     const dn_fn = if (g.sms <= 64) g.f.w8192_dn8_s8_mid else g.f.w8192_dn8_s8;
-    // Kernel 1: prod2 (2 CTAs/row, 256t, 16 KiB SMEM, 0 bank conflicts, preloaded nscale)
-    try cuda.launch.launch(g.f.w8192_prod2, .{
-        .grid = .{ .x = 2 * rows },
-        .block = .{ .x = 256 },
-        .shared = 16 * 1024,
+    // A full 8192-point rotation requires the last butterfly across both 4096 halves.
+    const full_rot = a.flags & 4 != 0;
+    try cuda.launch.launch(if (full_rot) g.f.w8192_prod1 else g.f.w8192_prod2, .{
+        .grid = .{ .x = if (full_rot) rows else 2 * rows },
+        .block = .{ .x = if (full_rot) 512 else 256 },
+        .shared = if (full_rot) 32 * 1024 else 16 * 1024,
         .pdl = true,
     }, s, args);
     // Kernel 2: dn8 + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail (16 dn CTAs + n_tail, 512t, 64 KiB SMEM)
