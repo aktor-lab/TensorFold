@@ -45,7 +45,7 @@ pub const verify_rows = 8 * host.decode_rows;
 pub const Route = enum { rule, halves, once };
 
 const codes = std.enums.values(Code);
-const rot_blocks = 13; // rot_in 1 .. 4096
+const rot_blocks = 14; // rot_in 1 .. 8192
 const dec_threads = 32 * host.decode_warps;
 const pre_threads = 256;
 pub const prompt_shared = host.prompt_shared;
@@ -244,7 +244,7 @@ pub const Kernels = struct {
         k.rot_static_max = 0;
         inline for (0..rot_blocks) |b| {
             const bs = 1 << b;
-            const es = if (bs == 4096) .{ 32, 128 } else if (bs == 2048) .{ 8, 16, 64, 128 } else .{ 8, 16, 128 };
+            const es = if (bs == 8192) .{16} else if (bs == 4096) .{ 32, 128 } else if (bs == 2048) .{ 8, 16, 64, 128 } else .{ 8, 16, 128 };
             k.rot_fns[b] = .{ null, null, null, null };
             inline for (es) |e| {
                 const f = try k.rot_mod.function(std.fmt.comptimePrint("tf_fitq_rot_{d}_{d}", .{ bs, e }));

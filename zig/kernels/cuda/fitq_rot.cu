@@ -16,6 +16,7 @@ TF_FITQ_ROT_NARROW(32) TF_FITQ_ROT_NARROW(64) TF_FITQ_ROT_NARROW(128) TF_FITQ_RO
 TF_FITQ_ROT_NARROW(1024)
 TF_FITQ_ROT(2048, 8, 1024) TF_FITQ_ROT(2048, 16, 128) TF_FITQ_ROT(2048, 64, 256) TF_FITQ_ROT(2048, 128, 256)
 TF_FITQ_ROT(4096, 32, 128) TF_FITQ_ROT(4096, 128, 256)
+TF_FITQ_ROT(8192, 16, 512)
 
 // The producer of 1-16 rows spread over their Hadamard blocks (rot_spread): CTA r nb + b runs block b of row r, nb a
 #define TF_FITQ_ROT_SPREAD(BS, E)                                                                                     \
