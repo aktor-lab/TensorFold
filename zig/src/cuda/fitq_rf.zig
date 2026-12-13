@@ -411,7 +411,10 @@ pub const Kernels = struct {
             var sg = &tab.s[i];
             const nb: i32 = @intCast(sg.n128 >> 7);
             var nks: i32 = 1;
-            if (sg.nks > 1 and total_nb > 0 and total_nb * 3 <= r.sms) {
+            if (sg.c != Code.plain8.centre() and v == 0 and total_nb == 96 and r.sms >= 160 and sg.kt == 32) {
+                // A single QKV+Z pass otherwise uses only 96 CTAs on the 188-SM card.
+                nks = 2;
+            } else if (sg.nks > 1 and total_nb > 0 and total_nb * 3 <= r.sms) {
                 const want: i32 = @intCast(@min(@as(u32, @intCast(@divTrunc(sg.kt, 12))), r.sms / total_nb));
                 nks = @max(1, @min(sg.nks, want));
             }

@@ -134,6 +134,7 @@ FQ_DEV void t8_u1_body(const SegTab& segs, int nseg) {
                         done = (arrive_acq_rel(seg.cnt + blk, add) + add == unsigned(seg.kt)) ? 1 : 0;
                     }
                     if (__shfl_sync(0xffffffffu, done, 0)) {
+                        __syncwarp();
                         const int4 tot = ld_cg4(pa);
                         st_cg4(pa, make_int4(0, 0, 0, 0));
                         if (lane == 0) seg.cnt[blk] = 0u;

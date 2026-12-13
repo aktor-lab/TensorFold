@@ -372,7 +372,9 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
     const dl = dt.l[0];
     const ul = ut.l[0];
     if (dl.nseg != 1 or ul.nseg != 1 or dl.code != ul.code) return null;
-    const is_w8192 = dl.k == g_feed.feed_down_w8192.d and dl.rot_in == g_feed.feed_down_w8192.rot_in and
+    const full_rot = dl.rot_in == 8192 and n == 1 and
+        (if (std.c.getenv("TF_FITQ_HC8192")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+    const is_w8192 = dl.k == g_feed.feed_down_w8192.d and (dl.rot_in == g_feed.feed_down_w8192.rot_in or full_rot) and
         ul.k == g_feed.feed_up_w8192.d and ul.rot_in == g_feed.feed_up_w8192.rot_in;
     const is_w10240 = dl.k == wide and dl.rot_in == g_feed.feed_down.rot_in and
         ul.k == low and ul.rot_in == g_feed.feed_up.rot_in;
@@ -389,6 +391,7 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
             tail_sk = @intCast(sk);
         }
     };
+    if (full_rot and (!g_feed.pdlW8192Eligible(g.pdl, dl.code, n, tail_w != 0, @intCast(tail_sk)) or tail_w == 0)) return null;
     const rp_opt = if (is_w8192) g.readoutPlanW8192Of(dl.code) else g.readoutPlanOf(dl.code);
     const tile_bytes: c_int = if (rp_opt) |rp| blk: {
         if (n >= g_feed.readout.v_from and !rp.v) return null;
@@ -418,7 +421,7 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
         .rows = @intCast(n),
         .tile_bytes = tile_bytes,
         .tail_sk = tail_sk,
-        .flags = roFlags(),
+        .flags = roFlags() | (if (full_rot) @as(c_int, 4) else 0),
     };
 }
 

@@ -195,6 +195,7 @@ pub const Matrix = struct {
     rot_out: u32 = 1,
     unit: f64,
     vsum: u64 = 0,
+    plane_centre: ?f32 = null,
 };
 
 /// Producer output: int8 rows [rows][ldx] (16-byte aligned, ldx >= rowPitch(k)), absmax and sums per row.
@@ -311,7 +312,7 @@ pub fn segment(m: Matrix, x: Rows, o: Out) Error!Seg {
         .osign = m.osign,
         .bo = @intCast(m.rot_out),
         .g = scale(m.unit, m.rot_in, m.rot_out),
-        .c = m.code.centre(),
+        .c = m.plane_centre orelse m.code.centre(),
         .unit0 = 0,
         .units = 0,
         .b0 = 0,

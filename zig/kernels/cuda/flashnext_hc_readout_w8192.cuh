@@ -948,6 +948,7 @@ FQ_DEV void tail_task_w8192_smem(const Args& a, int task, int maxr, const uint2*
     if (lane == 0) old = arrive_acq_rel(tcnt + rt * CS, 1u);
     old = __shfl_sync(0xffffffffu, old, 0);
     if (old != unsigned(sk - 1)) return;
+    __syncwarp();
     if (lane == 0) tcnt[rt * CS] = 0u;
     const float* part_p = pdl_dep(part);
 #pragma unroll
@@ -964,15 +965,16 @@ FQ_DEV void tail_task_w8192_smem(const Args& a, int task, int maxr, const uint2*
 // Kernel 1 (prod2): 2 CTAs/row (256t each = 1 Hadamard 4096-half per SM, 2x L2/compute bandwidth per row).
 // Preloads static nscale before pdl_wait, computes heavy wb_mode=2/4 branch[2048] once per CTA via 0-bank-conflict SMEM,
 // 0-bank-conflict XOR-swizzled FWHT-4096 transpose.
+template <bool Full = false>
 FQ_DEV void pdl_prod2_body(const Args& a) {
-    extern __shared__ __align__(128) float sm_exch[];  // 4096 floats = 16 KiB
-    __shared__ float pss_s[2][8];
-    __shared__ float w_mx[8];
-    __shared__ int w_sum[8];
+    extern __shared__ __align__(128) float sm_exch[];
+    __shared__ float pss_s[Full ? 4 : 2][8];
+    __shared__ float w_mx[Full ? 16 : 8];
+    __shared__ int w_sum[Full ? 16 : 8];
     __shared__ float row_am;
 
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-    const int row = blockIdx.x >> 1, rblk = blockIdx.x & 1;
+    const int row = Full ? blockIdx.x : blockIdx.x >> 1, rblk = Full ? 0 : blockIdx.x & 1;
     const int base = rblk * DN_BS + tid * DN_E;
 
     float4 gs[4];
@@ -992,11 +994,11 @@ FQ_DEV void pdl_prod2_body(const Args& a) {
     } else {
         const uint16_t* h_p = pdl_dep(a.h);
         const int st = base >> 11;    // 0..3
-        const int lst = st & 1;       // 0..1 within CTA
+        const int lst = Full ? st : st & 1;
         const int d0 = base & 2047;   // 0..2032, step 16
         const int c = d0 >> 8;        // 0..7
 
-        if (a.wb_mode == 2 || a.wb_mode == 4) {
+        if ((!Full || tid < 256) && (a.wb_mode == 2 || a.wb_mode == 4)) {
             const void* wb_br_p = pdl_dep(a.wb_br);
             const int d_tid = tid * 8;
             float br8[8];
@@ -1147,7 +1149,7 @@ FQ_DEV void pdl_prod2_body(const Args& a) {
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         a0[k] = sm_exch[(k * 32 + r_lo) * 16 + c_swz];
-        a1[k] = sm_exch[(k * 32 + 16 + r_lo) * 16 + c_swz];
+        a1[k] = sm_exch[(k * 32 + (Full ? 256 : 16) + r_lo) * 16 + c_swz];
     }
 #pragma unroll
     for (int h = 1; h < 8; h <<= 1)
@@ -1157,6 +1159,14 @@ FQ_DEV void pdl_prod2_body(const Args& a) {
                 const float p0 = a0[k], p1 = a0[k + h]; a0[k] = fadd(p0, p1); a0[k + h] = fsub(p0, p1);
                 const float q0 = a1[k], q1 = a1[k + h]; a1[k] = fadd(q0, q1); a1[k + h] = fsub(q0, q1);
             }
+    if constexpr (Full) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float lo = a0[k], hi = a1[k];
+            a0[k] = fadd(lo, hi);
+            a1[k] = fsub(lo, hi);
+        }
+    }
     float m = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -1173,14 +1183,19 @@ FQ_DEV void pdl_prod2_body(const Args& a) {
     if (tid == 0) {
         float bm = w_mx[0];
 #pragma unroll
-        for (int i = 1; i < 8; ++i) bm = fmaxf(bm, w_mx[i]);
+        for (int i = 1; i < (Full ? 16 : 8); ++i) bm = fmaxf(bm, w_mx[i]);
         asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(bmax + row * 8 + rblk), "f"(bm) : "memory");
-        if (rblk == 0) asm volatile("st.global.cg.s32 [%0], %1;" :: "l"(xsum + row), "r"(0) : "memory");
-        unsigned old = arrive_acq_rel(cnt + (C_PSS + row) * CS, 1u);
-        if (old == 0u) {
-            while (ld_acq(cnt + (C_PSS + row) * CS) < 2u) {}
+        if constexpr (Full) {
+            bmax[row * 8 + 1] = 0.f;
+            row_am = bm;
+        } else {
+            if (rblk == 0) asm volatile("st.global.cg.s32 [%0], %1;" :: "l"(xsum + row), "r"(0) : "memory");
+            unsigned old = arrive_acq_rel(cnt + (C_PSS + row) * CS, 1u);
+            if (old == 0u) {
+                while (ld_acq(cnt + (C_PSS + row) * CS) < 2u) {}
+            }
+            row_am = fmaxf(__ldcg(bmax + row * 8), __ldcg(bmax + row * 8 + 1));
         }
-        row_am = fmaxf(__ldcg(bmax + row * 8), __ldcg(bmax + row * 8 + 1));
     }
     __syncthreads();
     const float amax = row_am;
@@ -1193,7 +1208,7 @@ FQ_DEV void pdl_prod2_body(const Args& a) {
         const uint32_t r0 = f2u(fadd(fmul(bad ? 0.f : a0[k], s), 12582912.f));
         const uint32_t r1 = f2u(fadd(fmul(bad ? 0.f : a1[k], s), 12582912.f));
         dst[k * 512] = int8_t(r0 & 255u);
-        dst[k * 512 + 256] = int8_t(r1 & 255u);
+        dst[k * 512 + (Full ? 4096 : 256)] = int8_t(r1 & 255u);
         sum += int(int8_t(r0 & 255u)) + int(int8_t(r1 & 255u));
     }
     sum = warp_isum(sum);
@@ -1202,7 +1217,8 @@ FQ_DEV void pdl_prod2_body(const Args& a) {
     if (tid == 0) {
         int tot = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) tot += w_sum[i];
+        for (int i = 0; i < (Full ? 16 : 8); ++i) tot += w_sum[i];
+        if constexpr (Full) { xsum[row] = tot; return; }
         atomicAdd(xsum + row, tot);
         if (arrive_acq_rel(cnt + (C_PSS + row) * CS, 1u) == 3u) cnt[(C_PSS + row) * CS] = 0u;
     }
@@ -1599,6 +1615,9 @@ extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_
 extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_v_plain8_w8192(fn_hro::Args a) {
     fn_hro_w8192::readout_v<tf_fitq::T8>(a);
 }
+extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_prod1(fn_hro::Args a) {
+    fn_hro_w8192::pdl_prod2_body<true>(a);
+}
 extern "C" __global__ void __launch_bounds__(256, 2) fn_hc_w8192_prod2(fn_hro::Args a) {
     fn_hro_w8192::pdl_prod2_body(a);
 }
@@ -1614,6 +1633,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_up8(fn_hro::Arg
 #else
 extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_plain8_w8192(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_v_plain8_w8192(fn_hro::Args a) { (void)a; }
+extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_prod1(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(256, 2) fn_hc_w8192_prod2(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8_mid(fn_hro::Args a) { (void)a; }
