@@ -97,6 +97,7 @@ pub const Fused = struct {
         const threads = host.rotThreads(d, e);
         const shared = host.rotShared(d, rot_in, e);
         const b = std.math.log2_int(u32, rot_in);
+        if (b >= rot_blocks) return null;
         return switch (site) {
             .norm => if (d % 256 != 0 or d > norm_widest or threads > norm_threads or shared + f.norm_static_max > f.smem_optin) null else f.norm_fns[b][slot(e)],
             .act => if (d % 64 != 0 or threads > 1024 or shared + f.act_static_max > f.smem_optin) null else f.act_fns[b][slot(e)],

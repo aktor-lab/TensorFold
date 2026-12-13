@@ -76,8 +76,8 @@ pub const Code = enum(u8) {
 pub const decode_rows = 16;
 /// Largest K: the decode path's zero row for empty token slots holds 32768 bytes.
 pub const max_k = 32768;
-/// Largest input Hadamard block (powers of two up to 4096).
-pub const max_rot_in = 4096;
+/// Largest input Hadamard block (powers of two up to 8192).
+pub const max_rot_in = 8192;
 /// Largest output Hadamard block (epilogue holds 128 rows per warp).
 pub const max_rot_out = 128;
 /// Warps per decode CTA (4 warps for all FITQ 1.0 codes).
@@ -469,6 +469,7 @@ pub fn planNarrowSplits(segs: []Seg, f: u32) Plan {
 /// Producer values per thread for fused row kernels (fitq_fuse).
 pub fn perThread(rot_in: u32, d: u32) Error!u32 {
     if (!pow2(rot_in) or rot_in > max_rot_in or d == 0 or d % 16 != 0 or d % rot_in != 0 or d > max_k) return error.FitqShape;
+    if (rot_in == 8192) return if (d == 8192) 16 else return error.FitqShape;
     if (rot_in == 4096) return if (d == 4096) 32 else 128;
     if (rot_in == 2048 and d == 2048) return 16;
     if (rot_in < 2048 and d <= 8192) return 8;
@@ -489,7 +490,7 @@ pub fn widest(e: u32) u32 {
 /// Standalone producer (tf_fitq_rot) values per thread for (rot_in, D).
 pub fn rotValues(rot_in: u32, d: u32) Error!u32 {
     const e = try perThread(rot_in, d);
-    if (rot_in == 4096 or (rot_in == 2048 and d == 2048)) return e;
+    if (rot_in == 8192 or rot_in == 4096 or (rot_in == 2048 and d == 2048)) return e;
     if (d <= 8192 and (rot_in == 2048 or d < 4096)) return 8;
     if (rot_in < 2048 and d <= 16384) return 16;
     return e;
@@ -497,6 +498,7 @@ pub fn rotValues(rot_in: u32, d: u32) Error!u32 {
 
 /// Widest D served by standalone tf_fitq_rot for `e` values per thread at block `bs`.
 pub fn rotWidest(e: u32, bs: u32) u32 {
+    if (bs == 8192 and e == 16) return 8192;
     return if (e == 16 and bs < 2048) 16384 else widest(e);
 }
 
