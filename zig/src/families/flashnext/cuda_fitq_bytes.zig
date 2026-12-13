@@ -9,8 +9,7 @@ const offload_mod = @import("cuda_fitq_offload.zig");
 pub fn attentionPlane(name: []const u8, code: []const u8) bool {
     if (!std.mem.eql(u8, code, "t5") and !std.mem.eql(u8, code, "t6") and !std.mem.eql(u8, code, "t4")) return false;
     if (wt.hostOnly(name) or (std.mem.indexOf(u8, name, ".linear_attn.") == null and std.mem.indexOf(u8, name, ".self_attn.") == null)) return false;
-    const v = std.c.getenv("TF_FITQ_ATTN_PLANE") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+    return @import("sys").environment.read(bool, "TF_FITQ_ATTN_PLANE", false) catch false;
 }
 
 /// The folder's FITQ header text (the caller frees it).

@@ -125,6 +125,25 @@ test "fitq plan: narrow splits keep short matrices whole and split narrow long o
     try std.testing.expect(p.units >= 40);
 }
 
+test "fitq plan: a full-width 8192 rotation uses one block and rejects multiple blocks" {
+    const e = try host.rotValues(8192, 8192);
+    try std.testing.expectEqual(512, host.rotThreads(8192, e));
+    try std.testing.expectEqual(32768, host.rotShared(8192, 8192, e));
+    try std.testing.expectError(error.FitqShape, host.rotValues(8192, 16384));
+}
+
+test "fitq plan: unpacking to plain8 keeps the original affine transform" {
+    const x: host.Rows = .{ .xq = 256, .ldx = 512, .amax = 256, .sum = 256 };
+    const o: host.Out = .{ .y = 256, .ldo = 256, .acc = 256, .cnt = 256 };
+    for ([_]Code{ .t4, .t5, .t6 }) |code| {
+        var m: host.Matrix = .{ .code = code, .w = 256, .n = 256, .k = 512, .srow = 256, .rot_in = 512, .unit = 0.5 };
+        const packed_seg = try host.segment(m, x, o);
+        m.plane_centre = code.centre();
+        m.code = .plain8;
+        try std.testing.expectEqual(packed_seg, try host.segment(m, x, o));
+    }
+}
+
 test "fitq plan: segment validates vsum against code capability and checks alignment" {
     const m: host.Matrix = .{ .code = .t4, .w = 256, .n = 256, .k = 512, .srow = 256, .rot_in = 512, .unit = 0.5, .vsum = 512 };
     const x: host.Rows = .{ .xq = 256, .ldx = 512, .amax = 256, .sum = 256 };

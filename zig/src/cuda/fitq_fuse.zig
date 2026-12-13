@@ -184,6 +184,15 @@ pub const Fused = struct {
     }
 };
 
+test "fitq fuse: a standalone 8192-point rotation cannot use the fused activation tables" {
+    var f: Fused = undefined;
+    f.smem_optin = 48 * 1024;
+    f.act_static_max = 0;
+    try std.testing.expectEqual(16, try host.rotValues(8192, 8192));
+    try std.testing.expect(f.function(.act, 8192, 8192) == null);
+    try std.testing.expect(f.moeFunction(8192, 8192) == null);
+}
+
 test "fitq fuse: norm instances match every producer choice fitting 256 threads" {
     var d: u32 = 256;
     while (d <= norm_widest) : (d += 256) {

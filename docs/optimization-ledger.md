@@ -78,7 +78,7 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 27. Profiles | done [#1944] | done [#1944] | done [#1959] | done [#1944] | done [#2061] |
 | 28. Scale index | ? | done M[#2760] M[#2805] | ? | ? | ? |
 | 29. DSpine | done C[#2633] | no (no drafter) | no (no drafter) | no (no drafter) | no (no drafter) |
-| 30. Small-kernel fusion | ? | failed H[#1603] | ? | ? | ? |
+| 30. Small-kernel fusion | ? | failed H[#1603]; open C (Qwen4 FITQ, `TF_FITQ_HC8192=1`) | ? | ? | ? |
 | 31. Stream-tile prefetch | ? | failed H[#1603] | ? | ? | ? |
 | 32. Filled-item prompt grid | ? | failed H[#1603] | ? | ? | ? |
 | 33. Dependent launches | ? | ? | done¹ [#3652] | ? | ? |

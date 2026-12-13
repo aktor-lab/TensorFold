@@ -3,6 +3,8 @@ const std = @import("std");
 const env = @import("environment.zig");
 
 pub const rules = [_]env.Rule{
+    .{ .name = "TF_FITQ_ATTN_PLANE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 expands T4/T5/T6 attention codes at load time)" },
+    .{ .name = "TF_FITQ_HC8192", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 fuses a single 8192-point HC rotation for eligible one-row PDL launches)" },
     .{ .name = "TF_FITQ_LLAMA_FUSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables fused norm/SwiGLU FITQ producers in Llama/Nanbeige)" },
     .{ .name = "TF_INKLING2_DECODE_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables CUDA step graphs in Inkling-2-Mini)" },
     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .cuda, .kind = .u32, .only = &.{ 512, 1024, 2048 }, .forms = "512, 1024 or 2048 (default auto: 512 on <= 32 GiB GPUs, 2048 above 32 GiB)" },
@@ -28,6 +30,10 @@ pub const rules = [_]env.Rule{
 
 pub const Case = @import("environment_valid_cases.zig").Case;
 pub const valid = [_]Case{
+    .{ .name = "TF_FITQ_ATTN_PLANE", .raw = "0", .n = 0 },
+    .{ .name = "TF_FITQ_ATTN_PLANE", .raw = "1", .n = 1 },
+    .{ .name = "TF_FITQ_HC8192", .raw = "0", .n = 0 },
+    .{ .name = "TF_FITQ_HC8192", .raw = "1", .n = 1 },
     .{ .name = "TENSORFOLD_PREFILL_TOGETHER", .raw = " 1\t", .n = 1 },
     .{ .name = "TENSORFOLD_FITQ_CHECK_THREADS", .raw = "8", .n = 8 },
     .{ .name = "TENSORFOLD_FITQ_RECHECK", .raw = "1", .n = 1 },
