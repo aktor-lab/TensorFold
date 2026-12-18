@@ -1999,11 +1999,13 @@ df2q_conf_cond(const bf16* __restrict__ hc_h, const float* __restrict__ conf_w, 
     }
 }
 
-// 16b. Fused HC 3-way residual add + confidence head + Expected-Rate Blackwell Conditional IF clipping.
-//      Reads dynamic `*cum_clip_dev` and `*max_k_dev` from device DraftMeta so the c=1 conditional graph
-//      captures ONCE (cap_k=7) and adapts cum_clip & max_k per round with ZERO recapture thrash & ZERO host sync.
+// 16b. Fused HC 3-way residual add + confidence head + Correlated-Survival Expected-Rate Conditional IF clipping.
+//      Reads dynamic `*cum_clip_dev`, `*max_k_dev`, and `*surv_alpha_dev` from device DraftMeta so the c=1
+//      conditional graph captures ONCE (cap_k=7) and adapts per round with ZERO recapture thrash & ZERO host sync.
+//      Correlated Markov prefix survival (`surv_alpha >= 0`):
+//        S_0 = p_0;  for j >= 1: p_cond_j = p_j + surv_alpha * (1 - p_j) * p_{j-1};  S_j = S_{j-1} * p_cond_j.
 //      Supports flat threshold (`threshold > 0`), cumulative threshold (`cum_clip > 0`), and expected-rate
-//      optimal stopping (`cum_clip < 0`: `rc = -cum_clip; cum_j >= rc * exp_prev / (1 + rc * step_idx)`).
+//      optimal stopping (`cum_clip < 0`: `rc = -cum_clip; S_j >= rc * exp_prev / (1 + rc * step_idx)`).
 //      Grid: (1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256)
 df2q_hc_add3_conf_cond(const bf16* __restrict__ hidden_pre, const bf16* __restrict__ down_out,
@@ -2012,6 +2014,7 @@ df2q_hc_add3_conf_cond(const bf16* __restrict__ hidden_pre, const bf16* __restri
                        float* __restrict__ conf_base, int out_stride, int step_idx,
                        float threshold, const float* __restrict__ cum_clip_dev,
                        const unsigned int* __restrict__ max_k_dev,
+                       const float* __restrict__ surv_alpha_dev,
                        unsigned long long lm_handle, unsigned long long next_step_handle, int has_next) {
     __shared__ float smem[8];
     const int tid = threadIdx.x;
@@ -2030,15 +2033,22 @@ df2q_hc_add3_conf_cond(const bf16* __restrict__ hidden_pre, const bf16* __restri
         conf_base[step_idx * out_stride] = prob;
         const float cum_clip = *cum_clip_dev;
         const int max_k = static_cast<int>(*max_k_dev);
+        const float alpha = *surv_alpha_dev;
         float cum = prob;
         float exp_prev = 1.0f;
         if (step_idx > 0) {
-            float p_acc = 1.0f;
-            for (int i = 0; i < step_idx; ++i) {
-                p_acc *= conf_base[i * out_stride];
-                exp_prev += p_acc;
+            float p_prev = conf_base[0];
+            float s_acc = p_prev;
+            exp_prev += s_acc;
+            for (int i = 1; i < step_idx; ++i) {
+                const float pi = conf_base[i * out_stride];
+                const float p_cond = pi + alpha * (1.0f - pi) * p_prev;
+                s_acc *= p_cond;
+                exp_prev += s_acc;
+                p_prev = pi;
             }
-            cum = p_acc * prob;
+            const float p_cond_cur = prob + alpha * (1.0f - prob) * p_prev;
+            cum = s_acc * p_cond_cur;
         }
         bool cum_ok = true;
         if (cum_clip > 0.0f) {
@@ -2088,11 +2098,12 @@ df2q_hc_add3_conf_sigmoid(const bf16* __restrict__ hidden_pre, const bf16* __res
 //     Rescores top candidates against exact W4A16 `head.bin` weights for ~100% exact top-1 and ZERO tau loss.
 namespace scr {
 
-constexpr int kPer = 4;       // candidates per 32-row tile
-constexpr int kMaxCand = 64;  // exact rescored rows
-constexpr float kDelta = 5.0f;
-constexpr int kNw4 = H / 64;  // 32 uint4 weight words per row
-constexpr int kNB = H / 32;   // 64 groups of 32 weights
+constexpr int kPer = 4;        // candidates per 32-row tile
+constexpr int kWarpTop = 6;    // deterministic top-6 per warp x 16 warps = 96 screen candidates (0 atomics)
+constexpr int kMaxExtra = 64;  // per-stream exact-rescore high-ID + special tokens
+constexpr int kMaxCand = 16 * kWarpTop + kMaxExtra;  // 160 exact rescored rows max
+constexpr int kNw4 = H / 64;   // 32 uint4 weight words per row
+constexpr int kNB = H / 32;    // 64 groups of 32 weights
 
 struct __align__(16) X81 {
     int8_t qs[32];  // 16-byte aligned for 2x int4 128-bit L1 uniform-broadcast loads
@@ -2465,32 +2476,160 @@ __device__ __forceinline__ void int4_screen_score_batch_body(const uint4* __rest
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4)
+// Single-pass 256-thread 2-tile-per-CTA union-SMEM streaming 2-bit dp4a proxy (MAX_B=4 or 8; 57 regs, 66.7% occ, 0 spills).
+// Amortizes compact SMEM X81 staging (10/20 KiB) across 2 consecutive 32-row tiles, streams 1 weight pair at a time
+// (256-bit v8.b32), hoists 2-bit nibble unpacking + FP16 scale decode ONCE across MAX_B, and pre-scales -1.5*sum_d.
+// Grid: ((n_tiles + 1) / 2), Block: 256.
+template <int MAX_B, bool CACHE_L2>
+__device__ __forceinline__ void int4_screen_score_batch_2tile_body(
+    const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
+    const X81* __restrict__ x_batch, int B, int n_rows, int n_tiles,
+    float2* __restrict__ cand_batch) {
+    constexpr int NP = kNw4 / 8;  // 4 pairs per warp (= 8 w4s = 16 groups)
+    constexpr int TILES_PER_CTA = 2;
+    constexpr int NT = 128 * TILES_PER_CTA;
+    union Smem {
+        struct {
+            __align__(16) int xi[MAX_B][H / 4];
+            float2 xds[MAX_B][kNB];
+        } x;
+        float red[TILES_PER_CTA][MAX_B][4][32];
+    };
+    __shared__ Smem sm;
+
+    const int tid = threadIdx.x;
+    const int sub_tile = tid >> 7;
+    const int local_tid = tid & 127;
+    const int warp = local_tid >> 5;
+    const int lane = local_tid & 31;
+    const int tile = blockIdx.x * TILES_PER_CTA + sub_tile;
+    const int nb = (B < MAX_B) ? B : MAX_B;
+
+    uint32_t s[8];
+    if (tile < n_tiles) {
+        const size_t sc_base = (static_cast<size_t>(tile) * 4 + warp) * 32 + lane;
+        ld_global_256_screen_u32<CACHE_L2>(sc + sc_base * 8, s);
+    }
+
+    const int total_i4 = nb * kNB * 2;
+    for (int idx = tid; idx < total_i4; idx += NT) {
+        const int half = idx & 1;
+        const int bg = idx >> 1;
+        const int b = bg / kNB;
+        const int g = bg % kNB;
+        const int4 v = __ldg(reinterpret_cast<const int4*>(&x_batch[bg].qs[half * 16]));
+        *reinterpret_cast<int4*>(&sm.x.xi[b][g * 8 + half * 4]) = v;
+    }
+    const int total_g = nb * kNB;
+    for (int idx = tid; idx < total_g; idx += NT) {
+        const int b = idx / kNB;
+        const int g = idx % kNB;
+        const float2 ds = __ldg(reinterpret_cast<const float2*>(&x_batch[idx].d));
+        sm.x.xds[b][g] = make_float2(ds.x, -1.5f * ds.y);
+    }
+    __syncthreads();
+
+    float acc[MAX_B];
+#pragma unroll
+    for (int bi = 0; bi < MAX_B; ++bi) acc[bi] = 0.0f;
+
+    if (tile < n_tiles) {
+        auto do_group = [&](uint32_t wa, uint32_t wb, float sg, int g) {
+            const int q0 = static_cast<int>(wa & 0x03030303u);
+            const int q1 = static_cast<int>((wa >> 2) & 0x03030303u);
+            const int q2 = static_cast<int>((wa >> 4) & 0x03030303u);
+            const int q3 = static_cast<int>((wa >> 6) & 0x03030303u);
+            const int q4 = static_cast<int>(wb & 0x03030303u);
+            const int q5 = static_cast<int>((wb >> 2) & 0x03030303u);
+            const int q6 = static_cast<int>((wb >> 4) & 0x03030303u);
+            const int q7 = static_cast<int>((wb >> 6) & 0x03030303u);
+#pragma unroll
+            for (int bi = 0; bi < MAX_B; ++bi) {
+                if (bi < nb) {
+                    const int4 x0 = *reinterpret_cast<const int4*>(&sm.x.xi[bi][g * 8 + 0]);
+                    const int4 x1 = *reinterpret_cast<const int4*>(&sm.x.xi[bi][g * 8 + 4]);
+                    const float2 ds = sm.x.xds[bi][g];
+                    int P = 0;
+                    P = __dp4a(q0, x0.x, P); P = __dp4a(q1, x0.y, P);
+                    P = __dp4a(q2, x0.z, P); P = __dp4a(q3, x0.w, P);
+                    P = __dp4a(q4, x1.x, P); P = __dp4a(q5, x1.y, P);
+                    P = __dp4a(q6, x1.z, P); P = __dp4a(q7, x1.w, P);
+                    acc[bi] = fmaf(sg, fmaf(ds.x, static_cast<float>(P), ds.y), acc[bi]);
+                }
+            }
+        };
+
+#pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            const size_t pair_idx = static_cast<size_t>(tile) * (kNw4 / 2) + warp * NP + p;
+            uint4 w0, w1;
+            ld_global_256_screen<CACHE_L2>(wq + (pair_idx * 32 + lane) * 2, w0, w1);
+            const int g0 = (warp * (2 * NP) + 2 * p) * 2;
+            const uint32_t sa = s[2 * p], sb = s[2 * p + 1];
+            do_group(w0.x, w0.y, __half2float(__ushort_as_half(static_cast<unsigned short>(sa & 0xffffu))), g0 + 0);
+            do_group(w0.z, w0.w, __half2float(__ushort_as_half(static_cast<unsigned short>(sa >> 16))), g0 + 1);
+            do_group(w1.x, w1.y, __half2float(__ushort_as_half(static_cast<unsigned short>(sb & 0xffffu))), g0 + 2);
+            do_group(w1.z, w1.w, __half2float(__ushort_as_half(static_cast<unsigned short>(sb >> 16))), g0 + 3);
+        }
+    }
+
+    __syncthreads();
+    if (tile < n_tiles) {
+#pragma unroll
+        for (int bi = 0; bi < MAX_B; ++bi) {
+            if (bi < nb) sm.red[sub_tile][bi][warp][lane] = acc[bi];
+        }
+    }
+    __syncthreads();
+
+    if (tile < n_tiles) {
+        const int row = tile * 32 + lane;
+        for (int b = warp; b < nb; b += 4) {
+            float v = (row < n_rows) ? (sm.red[sub_tile][b][0][lane] + sm.red[sub_tile][b][1][lane] + sm.red[sub_tile][b][2][lane] + sm.red[sub_tile][b][3][lane]) : -INFINITY;
+            float2* cand = cand_batch + static_cast<size_t>(b) * n_tiles * kPer;
+#pragma unroll
+            for (int k = 0; k < kPer; ++k) {
+                float bv = v;
+                int bi = lane;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) cand[tile * kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+                if (lane == bi) v = -INFINITY;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
 df2q_int4_screen_score_b4_cs(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                              const X81* __restrict__ x_batch, int B, int n_rows, int n_tiles,
                              float2* __restrict__ cand_batch) {
-    int4_screen_score_batch_body<4, false>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
+    int4_screen_score_batch_2tile_body<4, false>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4)
+extern "C" __global__ void __launch_bounds__(256, 4)
 df2q_int4_screen_score_b4_l2(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                              const X81* __restrict__ x_batch, int B, int n_rows, int n_tiles,
                              float2* __restrict__ cand_batch) {
-    int4_screen_score_batch_body<4, true>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
+    int4_screen_score_batch_2tile_body<4, true>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4)
+extern "C" __global__ void __launch_bounds__(256, 4)
 df2q_int4_screen_score_b8_cs(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                              const X81* __restrict__ x_batch, int B, int n_rows, int n_tiles,
                              float2* __restrict__ cand_batch) {
-    int4_screen_score_batch_body<8, false>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
+    int4_screen_score_batch_2tile_body<8, false>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4)
+extern "C" __global__ void __launch_bounds__(256, 4)
 df2q_int4_screen_score_b8_l2(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                              const X81* __restrict__ x_batch, int B, int n_rows, int n_tiles,
                              float2* __restrict__ cand_batch) {
-    int4_screen_score_batch_body<8, true>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
+    int4_screen_score_batch_2tile_body<8, true>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 3)
@@ -2507,62 +2646,86 @@ df2q_int4_screen_score_b16_l2(const uint4* __restrict__ wq, const uint32_t* __re
     int4_screen_score_batch_body<16, true>(wq, sc, x_batch, B, n_rows, n_tiles, cand_batch);
 }
 
-// Per-stream CTA exact W4A16 rescore of top candidates from `cand`, outputting exact argmax token ID[b].
+// Per-stream CTA exact W4A16 rescore of deterministic scale-invariant top-96 2-bit screen candidates
+// PLUS up to 64 per-stream high-ID / special tokens (`extra_rows`), outputting exact argmax token ID[b].
+// Zero atomics, 100% deterministic, zero kDelta overflow cliffs, 0 spills.
 // Grid: (B), Block: 512 (16 warps).
 extern "C" __global__ void __launch_bounds__(512)
 df2q_int4_screen_final(const uint32_t* __restrict__ w_int4, const uint16_t* __restrict__ s_int4,
                        const bf16* __restrict__ hc_h, int n_tiles, const float2* __restrict__ cand,
+                       const unsigned int* __restrict__ extra_rows, const unsigned int* __restrict__ extra_cnt,
                        unsigned int* __restrict__ out_id) {
     __shared__ float x_f[H];
-    __shared__ float sm_max[16];
     __shared__ int list[kMaxCand];
     __shared__ float ex[kMaxCand];
-    __shared__ int cnt;
 
     const int b = blockIdx.x;
     const bf16* xb = hc_h + static_cast<long long>(b) * H;
     const float2* cb = cand + static_cast<size_t>(b) * n_tiles * kPer;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     for (int i = tid; i < H; i += 512) x_f[i] = bf(xb[i]);
-    if (tid == 0) cnt = 0;
 
-    // 1. Find global max approximate score across all `n_tiles * kPer` candidates.
+    // 1. Scale-invariant deterministic Top-3 per thread across strided slice of `n_cand` (0 atomics).
     const int n_cand = n_tiles * kPer;
-    float lmax = -INFINITY;
-    for (int i = tid; i < n_cand; i += 512) lmax = fmaxf(lmax, cb[i].x);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
-    if (lane == 0) sm_max[warp] = lmax;
-    __syncthreads();
-    if (warp == 0) {
-        float m = (lane < 16) ? sm_max[lane] : -INFINITY;
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) sm_max[0] = m;
-    }
-    __syncthreads();
-    const float thr = sm_max[0] - kDelta;
-
-    // 2. Collect candidates with score >= thr (up to kMaxCand = 64).
+    float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
+    int r0 = -1, r1 = -1, r2 = -1;
     for (int i = tid; i < n_cand; i += 512) {
         const float2 cv = cb[i];
-        if (cv.x >= thr) {
-            const int pos = atomicAdd(&cnt, 1);
-            if (pos < kMaxCand) list[pos] = __float_as_int(cv.y);
+        const float sv = cv.x;
+        const int sr = __float_as_int(cv.y);
+        if (sv > v0 || (sv == v0 && sr < r0)) {
+            v2 = v1; r2 = r1;
+            v1 = v0; r1 = r0;
+            v0 = sv; r0 = sr;
+        } else if (sv > v1 || (sv == v1 && sr < r1)) {
+            v2 = v1; r2 = r1;
+            v1 = sv; r1 = sr;
+        } else if (sv > v2 || (sv == v2 && sr < r2)) {
+            v2 = sv; r2 = sr;
         }
     }
-    __syncthreads();
-    const int n = min(cnt, kMaxCand);
-    if (n == 0) {
-        if (tid == 0) out_id[b] = 0u;
-        return;
+
+    // 2. Deterministic Top-6 per warp (16 warps * 6 = 96 screen candidates) with tie-break toward lower row id.
+#pragma unroll
+    for (int k = 0; k < kWarpTop; ++k) {
+        float bv = v0;
+        int br = r0;
+        int bl = lane;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int orow = __shfl_xor_sync(0xffffffffu, br, o);
+            const int ol = __shfl_xor_sync(0xffffffffu, bl, o);
+            if (ov > bv || (ov == bv && orow < br)) {
+                bv = ov; br = orow; bl = ol;
+            }
+        }
+        if (lane == 0) list[warp * kWarpTop + k] = br;
+        if (lane == bl) {
+            v0 = v1; r0 = r1;
+            v1 = v2; r1 = r2;
+            v2 = -INFINITY; r2 = -1;
+        }
     }
+
+    // 2b. Append per-stream extra high-ID / special tokens (`extra_rows[b][0..n_extra)`).
+    const int raw_extra = (extra_rows && extra_cnt) ? static_cast<int>(extra_cnt[b]) : 0;
+    const int n_extra = (raw_extra < 0) ? 0 : ((raw_extra > kMaxExtra) ? kMaxExtra : raw_extra);
+    if (tid < n_extra) {
+        list[16 * kWarpTop + tid] = static_cast<int>(extra_rows[static_cast<size_t>(b) * kMaxExtra + tid]);
+    }
+    __syncthreads();
+    const int n = 16 * kWarpTop + n_extra;
 
     // 3. Exact W4A16 dot product per candidate row (1 warp per row; each lane handles 2 GPTQ groups of 32 inputs).
     const int t = lane & 3;         // 0..3 (8-input sub-chunk within 32-input block)
     const int kg0 = lane >> 2;      // 0..7
     for (int idx = warp; idx < n; idx += 16) {
         const int row = list[idx];
+        if (row < 0) {
+            if (lane == 0) ex[idx] = -INFINITY;
+            continue;
+        }
         const int nt = row >> 3;
         const int c = row & 7;
         const int wlane = c * 4 + t;
@@ -2600,7 +2763,7 @@ df2q_int4_screen_final(const uint32_t* __restrict__ w_int4, const uint16_t* __re
         for (int i = lane; i < n; i += 32) {
             const float v = ex[i];
             const int r = list[i];
-            if (v > bv || (v == bv && r < bi)) { bv = v; bi = r; }
+            if (r >= 0 && (v > bv || (v == bv && r < bi))) { bv = v; bi = r; }
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -2608,7 +2771,7 @@ df2q_int4_screen_final(const uint32_t* __restrict__ w_int4, const uint16_t* __re
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) out_id[b] = static_cast<unsigned int>(bi);
+        if (lane == 0) out_id[b] = (bi == 0x7fffffff) ? 0u : static_cast<unsigned int>(bi);
     }
 }
 

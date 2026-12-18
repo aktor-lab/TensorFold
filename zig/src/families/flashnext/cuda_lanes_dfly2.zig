@@ -118,6 +118,9 @@ pub fn prefillChunk(
         .marks = marks,
         .dfly2 = hook,
     });
+    if (l.dfly2_slot) |*sl| {
+        sl.recordHighIds(ids[at..stop], dr.screenRows(), dfly2.VOCAB);
+    }
     if (last) {
         if (l.dfly2_slot) |*sl| {
             try dr.commitRow(self.stream, sl, 1, 0, ids.len);
@@ -265,10 +268,14 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
 
             // Record realized acceptance telemetry for the round that just verified.
             if (l.dfly2_slot) |*sl| {
+                sl.recordHighIds(r.follow[0..path.len], dr.screenRows(), dfly2.VOCAB);
                 const proposed_k = l.chain.n;
                 if (cap.recordVerifiedRound(&sl.stats, &dr.stats, proposed_k, path.len - 1, l.dfly2_last_clipped)) |round_idx| {
                     sl.observeTau(proposed_k, path.len);
                     if (dr.accept_log_path) |apath| {
+                        var sp_f32: [dfly2.NUM_PROPOSALS]f32 = @splat(1.0);
+                        const np = @min(proposed_k, dfly2.NUM_PROPOSALS);
+                        for (0..np) |pi| sp_f32[pi] = @floatCast(l.chain.probs[pi]);
                         try cap.appendAcceptRound(
                             dr.io,
                             apath,
@@ -277,6 +284,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
                             round_idx,
                             proposed_k,
                             path.len,
+                            sp_f32[0..np],
                             l.dfly2_last_clipped,
                             false,
                         );
@@ -336,6 +344,7 @@ pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
         // so the next 1-row target verify pass cleanly populates `prev_hidden` and `qsa_indices`.
         const sl = if (l.dfly2_slot) |*x| x else continue;
         if (!sl.valid) continue;
+        sl.recordHighIds(&.{anchor}, dr.screenRows(), dfly2.VOCAB);
 
         const room = l.seq.cap -| (fed + 1);
         const max_k = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), @min(room, dfly2.NUM_PROPOSALS));

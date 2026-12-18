@@ -801,7 +801,10 @@ test "dfly2_t6_graph: dfly2SharedGraphBlockReason fails closed and cross-arch sp
     try t.expectEqual(@as(usize, 11), dfly2_qsa.splitCountForSms(16, 8, 188, true));
     try t.expectEqual(@as(usize, 94), dfly2_qsa.splitCountForSms(1, 1, 188, true));
     try t.expect(!dfly2_qsa.s1AsyncDefaultForSms(48, true));
-    try t.expect(dfly2_qsa.s1AsyncDefaultForSms(80, true));
+    try t.expect(!dfly2_qsa.s1AsyncDefaultForSms(80, true));
+    try t.expect(!dfly2_qsa.hcForkDefaultForSms(82));
+    try t.expect(dfly2_qsa.hcForkDefaultForSms(188));
+    try t.expect(dfly2_qsa.hcForkDefaultForSms(0));
     try t.expect(!dfly2_qsa.s1AsyncDefaultForSms(188, true));
     try t.expect(dfly2_qsa.s1AsyncDefaultForSms(188, false));
     for ([_]u32{ 0, 48, 80, 128, 188 }) |sm| {
@@ -834,23 +837,44 @@ test "dfly2_t6_graph: zero-flag defaults, RegimePolicy decisions, and saturation
     try t.expectEqual(@as(usize, 4), pol.batchCapK(8));
     try t.expectEqual(@as(usize, 4), pol.batchCapK(16));
 
-    // Low-tau c=1 stays tighter (k=5); high-tau c=1 opens up (k=7, looser clip); long-ctx low-tau boosts clip.
+    // Calibrated correlated survival opens low-tau c=1 to k=7 while keeping high-tau looser and long-ctx tighter.
     const d_low = pol.decide(1, 8192, 1.8);
     const d_long_low = pol.decide(1, 32768, 1.8);
     const d_hi = pol.decide(1, 8192, 4.4);
-    try t.expectEqual(@as(usize, 5), d_low.max_k);
+    try t.expectEqual(@as(usize, 7), d_low.max_k);
     try t.expectEqual(@as(usize, 7), d_hi.max_k);
+    try t.expectApproxEqAbs(@as(f32, 0.40), d_low.surv_alpha, 1e-6);
     try t.expect(d_hi.cum_clip > d_low.cum_clip); // less negative => looser clip at high tau
     try t.expect(d_long_low.cum_clip < d_low.cum_clip); // more negative => tighter clip at long ctx + low tau
 
-    // High concurrency c=8 / c=16 clamp depth without triggering recapture.
+    // Correlated Markov survival lifts coherent-tail stopping vs naive independent product.
+    const probs = [_]f32{ 0.80, 0.60, 0.50, 0.42, 0.35, 0.30, 0.28 };
+    const indep_dec = cap_mod.decideD0cProposalsCorr(&probs, 7, null, -0.078, 0.0);
+    const corr_dec = cap_mod.decideD0cProposalsCorr(&probs, 7, null, -0.078, 0.40);
+    try t.expect(corr_dec.count > indep_dec.count);
+
+    // High concurrency c=8 / c=16 clamp depth without triggering recapture; SM-aware defaults cap mid-SM GPUs.
     const d_c8 = pol.decide(8, 8192, 2.5);
     const d_c16 = pol.decide(16, 8192, 2.5);
     try t.expectEqual(@as(usize, 4), d_c8.max_k);
     try t.expectEqual(@as(usize, 4), d_c16.max_k);
+    try t.expectApproxEqAbs(@as(f32, 0.15), d_c16.surv_alpha, 1e-6);
+    const pol_mid = cfg_mod.RegimePolicy.defaultsForSms(82);
+    const pol_wide = cfg_mod.RegimePolicy.defaultsForSms(188);
+    try t.expectEqual(@as(usize, 4), pol_mid.batchCapK(4));
+    try t.expectEqual(@as(usize, 3), pol_mid.batchCapK(8));
+    try t.expectEqual(@as(usize, 3), pol_mid.batchCapK(16));
+    try t.expectEqual(@as(usize, 4), pol_wide.batchCapK(8));
+    try t.expectEqual(@as(usize, 4), pol_wide.batchCapK(16));
 
-    // Online saturation-aware Slot.observeTau tracks acceptance and resets on invalidate().
+    // Online saturation-aware Slot.observeTau and per-stream high-ID exact-rescore tracking.
     var slot: cap_mod.Slot = .{ .buf = undefined };
+    slot.resetHighIds();
+    try t.expectEqual(@as(u32, @intCast(cap_mod.qwen4_special_high_ids.len)), slot.extra_high_n);
+    slot.recordHighIds(&.{ 42, 98303, 159029, 248069, 159029, 220497, 248320 }, 98304, 248320);
+    try t.expectEqual(@as(u32, @intCast(cap_mod.qwen4_special_high_ids.len + 2)), slot.extra_high_n);
+    try t.expectEqual(@as(u32, 159029), slot.extra_high_ids[cap_mod.qwen4_special_high_ids.len]);
+    try t.expectEqual(@as(u32, 220497), slot.extra_high_ids[cap_mod.qwen4_special_high_ids.len + 1]);
     try t.expectApproxEqAbs(@as(f32, 3.2), slot.tau_ema, 1e-5);
     slot.observeTau(5, 2); // offered=5, kept=2 (1 accepted) pulls EMA down
     try t.expect(slot.tau_ema < 3.2);
@@ -858,5 +882,6 @@ test "dfly2_t6_graph: zero-flag defaults, RegimePolicy decisions, and saturation
     slot.observeTau(5, 6); // offered=5, kept=6 (saturated!) pushes EMA upward with +1 bonus
     try t.expect(slot.tau_ema > after_low);
     slot.invalidate();
+    try t.expectEqual(@as(u32, @intCast(cap_mod.qwen4_special_high_ids.len)), slot.extra_high_n);
     try t.expectApproxEqAbs(@as(f32, 3.2), slot.tau_ema, 1e-5);
 }

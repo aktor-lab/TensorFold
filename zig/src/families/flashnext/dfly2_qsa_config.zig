@@ -319,6 +319,22 @@ pub fn cumClipFromEnv() Refusal!?f32 {
     return parseCumClip(std.mem.span(raw));
 }
 
+/// Optional Markov correlated-survival lift `alpha` in `[0, 1]` (`TF_DFLY2_SURV_ALPHA`).
+/// `p_cond_j = p_j + alpha * (1 - p_j) * p_{j-1}` for `j >= 1`.
+pub fn parseSurvAlpha(raw: ?[]const u8) Refusal!?f32 {
+    const text = raw orelse return null;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "off") or std.ascii.eqlIgnoreCase(trimmed, "false")) return null;
+    const v = std.fmt.parseFloat(f64, trimmed) catch return error.DFly2QSAClipThreshold;
+    if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return error.DFly2QSAClipThreshold;
+    return @floatCast(v);
+}
+
+pub fn survAlphaFromEnv() Refusal!?f32 {
+    const raw = std.c.getenv("TF_DFLY2_SURV_ALPHA") orelse return null;
+    return parseSurvAlpha(std.mem.span(raw));
+}
+
 /// FITQ 1.0 DFly2-QSA checkpoint mode (`TF_DFLY2_FITQ`, default AUTO: loads `.fitq` when present,
 /// BF16 `.safetensors` otherwise; explicit `1`/`on`/`true` requires FITQ, `0`/`off`/`false` requires BF16).
 pub fn parseFitqMode(raw: ?[]const u8) Refusal!?bool {
@@ -460,10 +476,11 @@ pub fn draftGraphMode() Refusal!?bool {
 pub const AdaptiveDecision = struct {
     cum_clip: f32,
     max_k: usize,
+    surv_alpha: f32,
 };
 
 pub const RegimePolicy = struct {
-    rc_c1_lo: f32 = 0.065,
+    rc_c1_lo: f32 = 0.078,
     rc_c1_hi: f32 = 0.025,
     ctx_boost: f32 = 0.030,
     rc_c4_lo: f32 = 0.095,
@@ -475,13 +492,15 @@ pub const RegimePolicy = struct {
     rc_c16_lo: f32 = 0.120,
     rc_c16_hi: f32 = 0.065,
     k_c16: usize = 4,
-    k_c1_lo: usize = 5,
+    k_c1_lo: usize = 7,
     k_c1_hi: usize = 7,
+    surv_alpha_c1: f32 = 0.40,
+    surv_alpha_batch: f32 = 0.15,
 
     fn envF32(name: [*:0]const u8, def: f32) f32 {
         const raw = std.c.getenv(name) orelse return def;
         const v = std.fmt.parseFloat(f32, std.mem.trim(u8, std.mem.span(raw), " \t\r\n")) catch return def;
-        return if (std.math.isFinite(v) and v >= 0.0 and v < 0.99) v else def;
+        return if (std.math.isFinite(v) and v >= 0.0 and v <= 1.0) v else def;
     }
 
     fn envK(name: [*:0]const u8, def: usize) usize {
@@ -490,8 +509,24 @@ pub const RegimePolicy = struct {
         return @max(@as(usize, 1), @min(v, 7));
     }
 
-    pub fn fromEnv() RegimePolicy {
-        const d: RegimePolicy = .{};
+    /// SM-aware defaults: wide-SM GPUs (`sms == 0` or `sms > 96`, e.g. PRO 6000 / 5090) keep
+    /// wide-SM concurrency caps (`k_c8=4, k_c16=4`); narrow/mid-SM GPUs (`0 < sms <= 96`, e.g.
+    /// 82-SM PRO 4500 / GB10) cap `k_c8=3, k_c16=3` to cut target MoE verify cost at high concurrency.
+    pub fn defaultsForSms(sms: u32) RegimePolicy {
+        if (sms > 0 and sms <= 96) {
+            return .{
+                .k_c8 = 3,
+                .k_c16 = 3,
+            };
+        }
+        return .{};
+    }
+
+    pub fn fromEnvForSms(sms: u32) RegimePolicy {
+        const d = defaultsForSms(sms);
+        const global_alpha = envF32("TF_DFLY2_SURV_ALPHA", -1.0);
+        const def_c1_a = if (global_alpha >= 0.0) global_alpha else d.surv_alpha_c1;
+        const def_b_a = if (global_alpha >= 0.0) global_alpha else d.surv_alpha_batch;
         return .{
             .rc_c1_lo = envF32("TF_DFLY2_ADAPT_RC_C1_LO", d.rc_c1_lo),
             .rc_c1_hi = envF32("TF_DFLY2_ADAPT_RC_C1_HI", d.rc_c1_hi),
@@ -507,7 +542,13 @@ pub const RegimePolicy = struct {
             .k_c16 = envK("TF_DFLY2_ADAPT_K_C16", d.k_c16),
             .k_c1_lo = envK("TF_DFLY2_ADAPT_K_C1_LO", d.k_c1_lo),
             .k_c1_hi = envK("TF_DFLY2_ADAPT_K_C1_HI", d.k_c1_hi),
+            .surv_alpha_c1 = envF32("TF_DFLY2_ADAPT_SURV_ALPHA", def_c1_a),
+            .surv_alpha_batch = envF32("TF_DFLY2_ADAPT_SURV_ALPHA_BATCH", def_b_a),
         };
+    }
+
+    pub fn fromEnv() RegimePolicy {
+        return fromEnvForSms(0);
     }
 
     /// Concurrency-only graph capture depth for `B > 1` so each batch size captures exactly once.
@@ -518,7 +559,8 @@ pub const RegimePolicy = struct {
         return p.k_c16;
     }
 
-    /// Compute expected-rate `cum_clip` (`-rc`) and proposal depth `max_k` from `(B, pos, tau_ema)`.
+    /// Compute expected-rate `cum_clip` (`-rc`), proposal depth `max_k`, and Markov correlated-survival
+    /// lift `surv_alpha` from `(B, pos, tau_ema)`.
     pub fn decide(p: RegimePolicy, B: usize, pos: usize, tau_ema: f32) AdaptiveDecision {
         const tau_clamped: f32 = if (std.math.isFinite(tau_ema)) tau_ema else 3.2;
         const t: f32 = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (tau_clamped - 2.2) / 2.2));
@@ -526,18 +568,18 @@ pub const RegimePolicy = struct {
             var rc = p.rc_c1_lo + t * (p.rc_c1_hi - p.rc_c1_lo);
             if (pos >= 16384 and tau_clamped < 2.65) rc += p.ctx_boost;
             const k: usize = if (tau_clamped >= 3.2) p.k_c1_hi else if (tau_clamped >= 2.4) @min(p.k_c1_hi, @max(p.k_c1_lo, 6)) else p.k_c1_lo;
-            return .{ .cum_clip = -rc, .max_k = k };
+            return .{ .cum_clip = -rc, .max_k = k, .surv_alpha = p.surv_alpha_c1 };
         }
         if (B <= 4) {
             const rc = p.rc_c4_lo + t * (p.rc_c4_hi - p.rc_c4_lo);
-            return .{ .cum_clip = -rc, .max_k = p.k_c4 };
+            return .{ .cum_clip = -rc, .max_k = p.k_c4, .surv_alpha = p.surv_alpha_batch };
         }
         if (B <= 8) {
             const rc = p.rc_c8_lo + t * (p.rc_c8_hi - p.rc_c8_lo);
-            return .{ .cum_clip = -rc, .max_k = p.k_c8 };
+            return .{ .cum_clip = -rc, .max_k = p.k_c8, .surv_alpha = p.surv_alpha_batch };
         }
         const rc = p.rc_c16_lo + t * (p.rc_c16_hi - p.rc_c16_lo);
-        return .{ .cum_clip = -rc, .max_k = p.k_c16 };
+        return .{ .cum_clip = -rc, .max_k = p.k_c16, .surv_alpha = p.surv_alpha_batch };
     }
 };
 
@@ -650,25 +692,36 @@ test "dfly2_qsa_config: TF_DFLY2_FITQ defaults auto and refuses invalid tokens f
     }
 }
 
-test "dfly2_qsa_config: RegimePolicy adapts cum_clip and max_k across concurrency, context, and tau_ema" {
+test "dfly2_qsa_config: RegimePolicy adapts cum_clip, max_k, and surv_alpha across concurrency, context, tau_ema, and sm_count" {
     const t = std.testing;
     const p: RegimePolicy = .{};
-    // Low-tau short c=1 (e.g. 8K code): tight clip, k=5
+    // Low-tau short c=1 (e.g. 8K code): calibrated correlated survival allows k=7 without truncating coherent tails
     const lo = p.decide(1, 8192, 1.8);
-    try t.expectApproxEqAbs(@as(f32, -0.095), lo.cum_clip, 1e-6);
-    try t.expectEqual(@as(usize, 5), lo.max_k);
+    try t.expectApproxEqAbs(@as(f32, -0.078), lo.cum_clip, 1e-6);
+    try t.expectEqual(@as(usize, 7), lo.max_k);
+    try t.expectApproxEqAbs(@as(f32, 0.40), lo.surv_alpha, 1e-6);
     // Low-tau long context c=1 (e.g. 128K prose): ctx_boost applied
     const long_lo = p.decide(1, 131072, 2.2);
-    try t.expectApproxEqAbs(@as(f32, -0.125), long_lo.cum_clip, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, -0.108), long_lo.cum_clip, 1e-6);
     // High-tau retrieval c=1 (e.g. 14K/29K code retrieval): loose clip, full k=7 (no ctx_boost)
     const ret_hi = p.decide(1, 29000, 4.8);
-    try t.expectApproxEqAbs(@as(f32, -0.035), ret_hi.cum_clip, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, -0.025), ret_hi.cum_clip, 1e-6);
     try t.expectEqual(@as(usize, 7), ret_hi.max_k);
-    // Concurrency buckets c=4, c=8, c=16
-    try t.expectEqual(@as(usize, 4), p.batchCapK(4));
-    try t.expectEqual(@as(usize, 4), p.batchCapK(8));
-    try t.expectEqual(@as(usize, 3), p.batchCapK(16));
-    const c16 = p.decide(16, 8192, 2.0);
-    try t.expectApproxEqAbs(@as(f32, -0.140), c16.cum_clip, 1e-6);
-    try t.expectEqual(@as(usize, 3), c16.max_k);
+    // Wide-SM (> 96 SMs) vs narrow-SM (<= 96 SMs) concurrency buckets
+    const p_wide = RegimePolicy.defaultsForSms(188);
+    const p_mid = RegimePolicy.defaultsForSms(82);
+    try t.expectEqual(@as(usize, 4), p_wide.batchCapK(4));
+    try t.expectEqual(@as(usize, 4), p_wide.batchCapK(8));
+    try t.expectEqual(@as(usize, 4), p_wide.batchCapK(16));
+    const c16 = p_wide.decide(16, 8192, 2.0);
+    try t.expectApproxEqAbs(@as(f32, -0.120), c16.cum_clip, 1e-6);
+    try t.expectEqual(@as(usize, 4), c16.max_k);
+    try t.expectApproxEqAbs(@as(f32, 0.15), c16.surv_alpha, 1e-6);
+    try t.expectEqual(@as(usize, 4), p_mid.batchCapK(4));
+    try t.expectEqual(@as(usize, 3), p_mid.batchCapK(8));
+    try t.expectEqual(@as(usize, 3), p_mid.batchCapK(16));
+    const c8_mid = p_mid.decide(8, 8192, 2.0);
+    try t.expectApproxEqAbs(@as(f32, -0.085), c8_mid.cum_clip, 1e-6);
+    try t.expectEqual(@as(usize, 3), c8_mid.max_k);
+    try t.expectApproxEqAbs(@as(f32, 0.15), c8_mid.surv_alpha, 1e-6);
 }

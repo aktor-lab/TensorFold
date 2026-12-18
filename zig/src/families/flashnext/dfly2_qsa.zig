@@ -32,7 +32,7 @@ const HD: usize = 256;
 const HALF: usize = 32;
 const INTER: usize = 6144;
 const HC_INTER: usize = 2048;
-const VOCAB: usize = wt.vocab; // 248320
+pub const VOCAB: usize = wt.vocab; // 248320
 const SCALE: f32 = 1.0 / 16.0; // 1 / sqrt(256)
 /// Capacity of opt-in split-K partial scratch in `(b, sq, split)` slots (`2048 * 16 * 256 * 4 B = 32 MiB`).
 pub const SPLIT_MAX_SLOTS: usize = 2048;
@@ -48,8 +48,12 @@ pub fn splitCountFor(B: usize, s_q: usize) usize {
 }
 
 pub fn s1AsyncDefaultForSms(sms: u32, gqa_mma: bool) bool {
-    if (!gqa_mma) return true;
-    return sms > 64 and sms < 144;
+    _ = sms;
+    return !gqa_mma;
+}
+
+pub fn hcForkDefaultForSms(sms: u32) bool {
+    return sms == 0 or sms > 96;
 }
 
 pub fn splitCountForSms(B: usize, s_q: usize, sms: u32, use_mma: bool) usize {
@@ -119,6 +123,10 @@ const DraftMeta = extern struct {
     cnt_ptrs: [5][MAX_BS]u64,
     cum_clip: f32,
     max_k: u32,
+    surv_alpha: f32,
+    _pad: u32,
+    extra_cnt: [MAX_BS]u32,
+    extra_rows: [MAX_BS][cap_mod.max_extra_high_ids]u32,
 };
 
 const DraftOut = extern struct {
@@ -445,6 +453,8 @@ pub const Drafter = struct {
     split_pl: u64 = 0,
     clip_threshold: ?f32,
     cum_clip: ?f32 = null,
+    surv_alpha_env: f32 = 0.0,
+    extra_high_on: bool = true,
     max_drafts_cap: usize = NUM_PROPOSALS,
     adaptive_on: bool = true,
     adaptive: cfg_mod.RegimePolicy = .{},
@@ -524,6 +534,9 @@ pub const Drafter = struct {
     dev_cnt_ptrs: u64, // [5][max_bs] u64
     dev_cum_clip: u64, // f32
     dev_max_k: u64, // u32
+    dev_surv_alpha: u64, // f32
+    dev_extra_cnt: u64, // [max_bs] u32
+    dev_extra_rows: u64, // [max_bs][64] u32
     dev_tok_out: u64, // [NUM_PROPOSALS][max_bs] u32
     dev_gate: u64,
     graph_projections: u64 = 0,
@@ -543,6 +556,8 @@ pub const Drafter = struct {
     ) !*Drafter {
         const clip_th = try cfg_mod.clipThresholdFromEnv();
         const cum_clip = try cfg_mod.cumClipFromEnv();
+        const surv_alpha_env = (try cfg_mod.survAlphaFromEnv()) orelse 0.0;
+        const extra_high_on = if (std.c.getenv("TF_DFLY2_EXTRA_HIGH_IDS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         const fitq_mode = try cfg_mod.fitqMode();
         const verify_graph_opt_in = try cfg_mod.verifyGraphEnabled();
         const head_prof_on = try cfg_mod.headProfEnabled();
@@ -602,7 +617,10 @@ pub const Drafter = struct {
         errdefer hc_fork_ev.deinit();
         var hc_join_ev = try cuda.Event.init(d, false);
         errdefer hc_join_ev.deinit();
-        const hc_fork_on = if (std.c.getenv("TF_DFLY2_HC_FORK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const hc_fork_on = if (std.c.getenv("TF_DFLY2_HC_FORK")) |v|
+            !std.mem.eql(u8, std.mem.span(v), "0")
+        else
+            hcForkDefaultForSms(dev_sms);
 
         const gqa_split = cfg_mod.gqaSplitEnabled();
         var split_buf: ?cuda.DeviceBuffer = if (gqa_split) try cuda.DeviceBuffer.alloc(d, SPLIT_TOTAL_BYTES) else null;
@@ -624,7 +642,7 @@ pub const Drafter = struct {
         };
         // Explicit clipping or max_drafts env overrides take precedence over adaptive policy.
         const adaptive_on = adaptive_env and clip_th == null and cum_clip == null and !has_explicit_max_drafts;
-        const adaptive_policy = cfg_mod.RegimePolicy.fromEnv();
+        const adaptive_policy = cfg_mod.RegimePolicy.fromEnvForSms(dev_sms);
         const lay = try load_mod.ScratchLayout.compute(cfg, max_bs, @as(u64, @intCast(sc.len)));
         self.* = .{
             .gpa = gpa,
@@ -661,6 +679,8 @@ pub const Drafter = struct {
             .split_pl = split_pl,
             .clip_threshold = clip_th,
             .cum_clip = cum_clip,
+            .surv_alpha_env = surv_alpha_env,
+            .extra_high_on = extra_high_on,
             .max_drafts_cap = max_drafts_cap,
             .adaptive_on = adaptive_on,
             .adaptive = adaptive_policy,
@@ -713,6 +733,9 @@ pub const Drafter = struct {
             .dev_cnt_ptrs = meta_buf.ptr + @offsetOf(DraftMeta, "cnt_ptrs"),
             .dev_cum_clip = meta_buf.ptr + @offsetOf(DraftMeta, "cum_clip"),
             .dev_max_k = meta_buf.ptr + @offsetOf(DraftMeta, "max_k"),
+            .dev_surv_alpha = meta_buf.ptr + @offsetOf(DraftMeta, "surv_alpha"),
+            .dev_extra_cnt = meta_buf.ptr + @offsetOf(DraftMeta, "extra_cnt"),
+            .dev_extra_rows = meta_buf.ptr + @offsetOf(DraftMeta, "extra_rows"),
             .dev_tok_out = out_buf.ptr + @offsetOf(DraftOut, "tok"),
             .dev_conf_out = out_buf.ptr + @offsetOf(DraftOut, "conf"),
             .dev_gate = sc.ptr + lay.dev_gate,
@@ -844,6 +867,13 @@ pub const Drafter = struct {
 
     pub fn gqaKernelPath(dr: *const Drafter) []const u8 {
         return if (dr.gqa_split) "split_k" else "control_serial";
+    }
+
+    pub fn screenRows(dr: *const Drafter) usize {
+        if (dr.int4_head) |h| {
+            if (h.screen_buf != null) return h.screen_rows;
+        }
+        return VOCAB;
     }
 
     pub fn setVerifyProof(dr: *Drafter, proof: @import("dfly2_stage_prof.zig").VerifyGraphProof) void {
@@ -1073,13 +1103,21 @@ pub const Drafter = struct {
         const c1_dec: cfg_mod.AdaptiveDecision = if (dr.adaptive_on)
             dr.adaptive.decide(B, reqs[0].anchor_pos, reqs[0].slot.tau_ema)
         else
-            .{ .cum_clip = dr.cum_clip orelse 0.0, .max_k = cap_k };
+            .{ .cum_clip = dr.cum_clip orelse 0.0, .max_k = cap_k, .surv_alpha = dr.surv_alpha_env };
         const c1_eff_k: usize = @min(@min(reqs[0].max_k, NUM_PROPOSALS), @min(c1_dec.max_k, cap_k));
         const meta: *DraftMeta = @ptrCast(@alignCast(dr.host_meta.bytes.ptr));
+        const use_extra_high = dr.extra_high_on and dr.screenRows() < VOCAB;
         for (reqs, 0..) |q, bi| {
             meta.ids[bi] = q.anchor;
             meta.pos[bi] = @intCast(q.anchor_pos);
             meta.prev_h_ptrs[bi] = q.slot.hiddenPtr();
+            if (use_extra_high) {
+                const ec: usize = @min(@as(usize, q.slot.extra_high_n), cap_mod.max_extra_high_ids);
+                meta.extra_cnt[bi] = @intCast(ec);
+                if (ec > 0) @memcpy(meta.extra_rows[bi][0..ec], q.slot.extra_high_ids[0..ec]);
+            } else {
+                meta.extra_cnt[bi] = 0;
+            }
             for (0..5) |li| {
                 const ai = dr.config.targetAttnIndex(li); // 5..9
                 meta.kv_ptrs[li][2 * bi] = q.seq.kc[ai].ptr;
@@ -1090,6 +1128,8 @@ pub const Drafter = struct {
         }
         meta.cum_clip = c1_dec.cum_clip;
         meta.max_k = @intCast(c1_eff_k);
+        meta.surv_alpha = c1_dec.surv_alpha;
+        meta._pad = 0;
         try d.check(d.api.cuMemcpyHtoDAsync_v2(dr.meta_buf.ptr, dr.host_meta.bytes.ptr, @sizeOf(DraftMeta), st.handle), "cuMemcpyHtoDAsync");
         if (e.stage_prof) |sp| {
             if (h2d_span_opt) |*h2d_span| sp.endGpu(h2d_span, sp.currentSlice());
@@ -1101,9 +1141,9 @@ pub const Drafter = struct {
         // suppresses the expensive projections from the first clip onward.
         const sp_mod = @import("dfly2_stage_prof.zig");
         const hp_sp: ?*sp_mod.Profiler = if (dr.head_prof_on) e.stage_prof else null;
-        const clip_any = dr.adaptive_on or dr.clip_threshold != null or dr.cum_clip != null;
+        const clip_any = dr.adaptive_on or dr.clip_threshold != null or dr.cum_clip != null or dr.accept_log_path != null;
         const graph_on = dr.draft_graph and e.stage_prof == null;
-        const cond_graph_on = graph_on and B == 1 and clip_any and dr.cu_ctx != null and blk: {
+        const cond_graph_on = graph_on and B == 1 and (dr.adaptive_on or dr.clip_threshold != null or dr.cum_clip != null) and dr.cu_ctx != null and blk: {
             if (std.c.getenv("TF_DFLY2_COND_GRAPH")) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "0")) break :blk false;
             }
@@ -1111,7 +1151,7 @@ pub const Drafter = struct {
         };
         // A single lane can stop before the projection. Keep the batched and profiled paths asynchronous.
         const gate: u64 = if (graph_on and !cond_graph_on and B == 1 and dr.clip_threshold != null) dr.dev_gate else 0;
-        const early = !graph_on and B == 1 and clip_any and e.stage_prof == null;
+        const early = !graph_on and B == 1 and (dr.adaptive_on or dr.clip_threshold != null or dr.cum_clip != null) and e.stage_prof == null;
         const out_stride = if (early) 1 else dr.max_bs;
         const limit = if (early) c1_eff_k else cap_k;
         var conf_host: [NUM_PROPOSALS * MAX_BS]f32 = @splat(1.0);
@@ -1558,7 +1598,7 @@ pub const Drafter = struct {
                     try cuda.memory.download(d, dr.dev_conf_out + @as(u64, slot * 4), std.mem.asBytes(&conf_host[slot]));
                     dr.prehead_checks += 1;
                     const early_cc: ?f32 = if (dr.adaptive_on) c1_dec.cum_clip else dr.cum_clip;
-                    if (cap_mod.decideD0cProposalsCum(conf_host[0 .. slot + 1], slot + 1, dr.clip_threshold, early_cc).clipped) break;
+                    if (cap_mod.decideD0cProposalsCorr(conf_host[0 .. slot + 1], slot + 1, dr.clip_threshold, early_cc, c1_dec.surv_alpha).clipped) break;
                 }
                 // Draft projection only. The verifier always uses the original target head.
                 const tok_slot = dr.dev_tok_out + @as(u64, (j - 1) * out_stride * 4);
@@ -1637,15 +1677,16 @@ pub const Drafter = struct {
                 dr.graph_projections += computed;
                 dr.graph_gated_batches += 1;
             }
-            const eff_cc: ?f32 = if (dr.adaptive_on)
-                dr.adaptive.decide(B, q.anchor_pos, q.slot.tau_ema).cum_clip
+            const dec_q: cfg_mod.AdaptiveDecision = if (dr.adaptive_on)
+                dr.adaptive.decide(B, q.anchor_pos, q.slot.tau_ema)
             else
-                dr.cum_clip;
+                .{ .cum_clip = dr.cum_clip orelse 0.0, .max_k = cap_k, .surv_alpha = dr.surv_alpha_env };
+            const eff_cc: ?f32 = if (dr.adaptive_on) dec_q.cum_clip else dr.cum_clip;
             const eff_k: usize = if (dr.adaptive_on)
-                @min(@min(q.max_k, NUM_PROPOSALS), @min(dr.adaptive.decide(B, q.anchor_pos, q.slot.tau_ema).max_k, cap_k))
+                @min(@min(q.max_k, NUM_PROPOSALS), @min(dec_q.max_k, cap_k))
             else
                 @min(@min(q.max_k, NUM_PROPOSALS), cap_k);
-            const dec = cap_mod.decideD0cProposalsCum(&probs_b, eff_k, dr.clip_threshold, eff_cc);
+            const dec = cap_mod.decideD0cProposalsCorr(&probs_b, eff_k, dr.clip_threshold, eff_cc, dec_q.surv_alpha);
             if (cond_graph_on) {
                 dr.graph_projections += dec.count;
                 dr.graph_gated_batches += 1;
@@ -1745,6 +1786,7 @@ pub const Drafter = struct {
             ca.add(@as(f32, dr.clip_threshold orelse 0.0));
             ca.add(dr.dev_cum_clip);
             ca.add(dr.dev_max_k);
+            ca.add(dr.dev_surv_alpha);
             ca.add(lm_handle);
             ca.add(next_step_handle);
             ca.add(@as(c_int, @intFromBool(has_next)));
@@ -1797,7 +1839,10 @@ pub const Drafter = struct {
                     sa.add(@as(c_int, @intCast(h.screen_rows)));
                     sa.add(@as(c_int, @intCast(h.screen_tiles)));
                     sa.add(h.screen_cand);
-                    try cuda.launch.launch(score_fn, .{ .grid = .{ .x = @intCast(h.screen_tiles) }, .block = .{ .x = 128 } }, st, &sa);
+                    const is_2tile = B <= 8;
+                    const grid_x: u32 = @intCast(if (is_2tile) (h.screen_tiles + 1) / 2 else h.screen_tiles);
+                    const block_x: u32 = if (is_2tile) 256 else 128;
+                    try cuda.launch.launch(score_fn, .{ .grid = .{ .x = grid_x }, .block = .{ .x = block_x } }, st, &sa);
                 }
                 {
                     var fa: cuda.Args = .{};
@@ -1806,6 +1851,8 @@ pub const Drafter = struct {
                     fa.add(dr.hc_h);
                     fa.add(@as(c_int, @intCast(h.screen_tiles)));
                     fa.add(h.screen_cand);
+                    fa.add(dr.dev_extra_rows);
+                    fa.add(dr.dev_extra_cnt);
                     fa.add(tok_slot);
                     try cuda.launch.launch(dr.k.int4_screen_final, .{ .grid = .{ .x = @intCast(B) }, .block = .{ .x = 512 } }, st, &fa);
                 }
@@ -2107,7 +2154,9 @@ test "dfly2_qsa: cross-arch splitCountForSms wave-aligns GB10 (48), PRO 4500 (80
     try t.expectEqual(@as(usize, 40), splitCountForSms(4, 1, 80, true));
     try t.expectEqual(@as(usize, 20), splitCountForSms(8, 1, 80, true));
     try t.expectEqual(@as(usize, 10), splitCountForSms(16, 1, 80, true));
-    try t.expect(s1AsyncDefaultForSms(80, true));
+    try t.expect(!s1AsyncDefaultForSms(80, true));
+    try t.expect(!hcForkDefaultForSms(82));
+    try t.expect(hcForkDefaultForSms(188));
 
     // 188-SM PRO 6000 (sm_120a): exact 188-SM wave-aligned splits:
     try t.expectEqual(@as(usize, 48), splitCountForSms(1, 8, 188, true));

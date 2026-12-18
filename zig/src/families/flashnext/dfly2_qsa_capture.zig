@@ -9,6 +9,10 @@ pub const hidden_size: usize = 2048;
 pub const block_size: usize = 8;
 pub const num_proposals: usize = block_size - 1;
 pub const max_selected: usize = cfg_mod.max_selected; // 2051
+pub const max_extra_high_ids: usize = 64;
+/// Key Qwen4 special tokens (`<|endoftext|>`, `<|im_end|>`, `<tool_call>`, `</tool_call>`,
+/// `<tool_response>`, `</tool_response>`, `<think>`, `</think>`) sitting above the 98,304 L2 screen cutoff.
+pub const qwen4_special_high_ids = [_]u32{ 248044, 248046, 248058, 248059, 248066, 248067, 248068, 248069 };
 
 /// Persistent per-stream DFly2-QSA device memory: 1 final hidden row + 5 x 2051 int32 QSA indices + 5 counts.
 /// ZERO persistent drafter KV cache (45,116 B aligned to 48 KiB vs 40 MiB DFlash2 ring).
@@ -31,9 +35,15 @@ pub const Slot = struct {
     /// Saturation-aware online EMA of committed tokens/round (`tau_ema`) for regime-gated adaptive clipping.
     tau_ema: f32 = 3.2,
     ema_rounds: u32 = 0,
+    /// Per-stream unique high-ID tokens (`>= screen_rows`, seeded with Qwen4 special tokens) for exact
+    /// W4A16 rescoring in `df2q_int4_screen_final` while keeping the 2-bit screen 100% L2-resident.
+    extra_high_ids: [max_extra_high_ids]u32 = @splat(0),
+    extra_high_n: u32 = 0,
 
     pub fn init(driver: *const cuda.Driver) !Slot {
-        return .{ .buf = try cuda.DeviceBuffer.alloc(driver, slot_bytes) };
+        var s: Slot = .{ .buf = try cuda.DeviceBuffer.alloc(driver, slot_bytes) };
+        s.resetHighIds();
+        return s;
     }
 
     pub fn deinit(s: *Slot) void {
@@ -42,6 +52,7 @@ pub const Slot = struct {
         s.source_pos = null;
         s.tau_ema = 3.2;
         s.ema_rounds = 0;
+        s.extra_high_n = 0;
     }
 
     /// Invalidate on stream reset or prefix-cache restore; forces a clean 1-row target step before drafting resumes.
@@ -50,6 +61,39 @@ pub const Slot = struct {
         s.source_pos = null;
         s.tau_ema = 3.2;
         s.ema_rounds = 0;
+        s.resetHighIds();
+    }
+
+    pub fn resetHighIds(s: *Slot) void {
+        @memset(&s.extra_high_ids, 0);
+        s.extra_high_n = 0;
+        for (qwen4_special_high_ids) |tok| {
+            s.extra_high_ids[s.extra_high_n] = tok;
+            s.extra_high_n += 1;
+        }
+    }
+
+    /// Record unique tokens with `screen_rows <= id < vocab` seen in this stream's prompt or outputs
+    /// (up to `max_extra_high_ids`) so `df2q_int4_screen_final` rescores them exactly without L2 eviction.
+    pub fn recordHighIds(s: *Slot, ids: []const u32, screen_rows: usize, vocab: usize) void {
+        if (screen_rows >= vocab) return;
+        const lo: u32 = @intCast(screen_rows);
+        const hi: u32 = @intCast(vocab);
+        for (ids) |id| {
+            if (id < lo or id >= hi) continue;
+            if (s.extra_high_n >= max_extra_high_ids) return;
+            var dup = false;
+            for (s.extra_high_ids[0..s.extra_high_n]) |ex| {
+                if (ex == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                s.extra_high_ids[s.extra_high_n] = id;
+                s.extra_high_n += 1;
+            }
+        }
     }
 
     /// Update per-slot online `tau_ema` from a verified round (`offered` drafts, `kept = 1 + accepted` committed rows).
@@ -371,13 +415,21 @@ pub fn decideD0cProposals(probs: []const f32, max_k: usize, threshold: ?f32) D0c
 
 /// Extended D0c clipping supporting flat `threshold`, positive `cum_clip` (`cum_j >= c`), and negative
 /// expected-rate optimal stopping `cum_clip = -rc` (`cum_j >= rc * exp_prev / (1 + rc * j)`).
-/// Mirrors `df2q_hc_add3_conf_cond` bit-for-bit on device.
 pub fn decideD0cProposalsCum(probs: []const f32, max_k: usize, threshold: ?f32, cum_clip: ?f32) D0cDecision {
+    return decideD0cProposalsCorr(probs, max_k, threshold, cum_clip, 0.0);
+}
+
+/// Correlated-survival expected-rate stopping (`surv_alpha >= 0`):
+///   S_0 = p_0;  for j >= 1: p_cond_j = p_j + surv_alpha * (1 - p_j) * p_{j-1};  S_j = S_{j-1} * p_cond_j.
+/// Mirrors `df2q_hc_add3_conf_cond` bit-for-bit on device.
+pub fn decideD0cProposalsCorr(probs: []const f32, max_k: usize, threshold: ?f32, cum_clip: ?f32, surv_alpha: f32) D0cDecision {
     const cap = @min(max_k, probs.len);
     if (threshold == null and cum_clip == null) return .{ .count = cap, .clipped = false };
     const th: f32 = threshold orelse 0.0;
     const cc: f32 = cum_clip orelse 0.0;
-    var p_acc: f32 = 1.0;
+    const alpha: f32 = if (std.math.isFinite(surv_alpha) and surv_alpha > 0.0) surv_alpha else 0.0;
+    var s_acc: f32 = 1.0;
+    var p_prev: f32 = 0.0;
     var exp_prev: f32 = 1.0;
     var k: usize = 0;
     while (k < cap) : (k += 1) {
@@ -385,7 +437,10 @@ pub fn decideD0cProposalsCum(probs: []const f32, max_k: usize, threshold: ?f32, 
         if (!std.math.isFinite(p) or p < th) {
             return .{ .count = k, .clipped = true };
         }
-        const cum = p_acc * p;
+        const cum: f32 = if (k == 0) p else blk: {
+            const p_cond = p + alpha * (1.0 - p) * p_prev;
+            break :blk s_acc * p_cond;
+        };
         var cum_ok = true;
         if (cc > 0.0) {
             cum_ok = (cum >= cc);
@@ -397,8 +452,9 @@ pub fn decideD0cProposalsCum(probs: []const f32, max_k: usize, threshold: ?f32, 
         if (!cum_ok) {
             return .{ .count = k, .clipped = true };
         }
-        p_acc = cum;
-        exp_prev += p_acc;
+        s_acc = cum;
+        p_prev = p;
+        exp_prev += s_acc;
     }
     return .{ .count = cap, .clipped = false };
 }
@@ -520,12 +576,13 @@ pub fn appendAcceptRound(
     round_index: u64,
     proposed_tokens: usize,
     accepted_tokens: usize,
+    slot_probs: []const f32,
     conf_clip_applied: bool,
     fallback_to_plain: bool,
 ) !void {
     const prop = @min(proposed_tokens, num_proposals);
     const survived_drafts = if (accepted_tokens > 0) @min(accepted_tokens - 1, prop) else 0;
-    var buf: [768]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try w.print(
         "{{\"record_type\":\"acceptance_round\",\"stream_id_hash\":{d},\"stream_label\":",
@@ -539,6 +596,12 @@ pub fn appendAcceptRound(
     for (0..prop) |k| {
         if (k > 0) try w.writeAll(",");
         try w.writeAll(if (k < survived_drafts) "true" else "false");
+    }
+    try w.writeAll("],\"slot_probs\":[");
+    for (0..prop) |k| {
+        if (k > 0) try w.writeAll(",");
+        const p: f32 = if (k < slot_probs.len and std.math.isFinite(slot_probs[k])) slot_probs[k] else 1.0;
+        try w.print("{d:.6}", .{p});
     }
     try w.print(
         "],\"conf_clip_applied\":{},\"fallback_to_plain\":{}}}\n",
