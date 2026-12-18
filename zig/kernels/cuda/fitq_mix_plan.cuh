@@ -73,10 +73,7 @@ __device__ __forceinline__ void lean_u1_body(const tf_fitq::MoePlan& p, const tf
     using namespace tf_fitq;
     constexpr int NW = GX_WARPS, PL = 8 * RSTR;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    for (int r0 = 0; r0 < cnt; r0 += 8) {
-        gx_warp<Dec>(s, r0, cnt, blk, w, s.kt, NW, lane, red + w * PL);
-        __syncthreads();
-        const int nr = min(8, cnt - r0);
+    auto reduce_store = [&](int r_base, int nr) {
         for (int n = w; n < nr; n += NW) {
             int4 v = make_int4(0, 0, 0, 0);
 #pragma unroll
@@ -84,9 +81,31 @@ __device__ __forceinline__ void lean_u1_body(const tf_fitq::MoePlan& p, const tf
                 const int4 q = *reinterpret_cast<const int4*>(red + kk * PL + n * RSTR + ((4 * lane) ^ rsw(n)));
                 v.x += q.x; v.y += q.y; v.z += q.z; v.w += q.w;
             }
-            if constexpr (DOWN) gx_epi(s, blk, r0 + n, r0 + n, lane, v, y + size_t(p.members[first + r0 + n]) * ldy);
-            else gx_epi(s, blk, r0 + n, s.tok_in[r0 + n], lane, v, nullptr);
+            if constexpr (DOWN) gx_epi(s, blk, r_base + n, r_base + n, lane, v, y + size_t(p.members[first + r_base + n]) * ldy);
+            else gx_epi(s, blk, r_base + n, s.tok_in[r_base + n], lane, v, nullptr);
         }
+    };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // Single-weight-pass 16-row GEMM for <=4-bit experts when cnt in 9..16 (avoids 2x DRAM weight reads at c=8/16, 0/0 B spills).
+    if constexpr (Dec::WORDS <= 32) {
+        if (cnt > 8 && cnt <= 16) {
+            int acc0[FJ][4], acc1[FJ][4];
+            gx_warp16<Dec>(s, cnt, blk, w, s.kt, NW, lane, acc0, acc1, 0);
+            gx_store_acc(acc0, red + w * PL, lane);
+            __syncthreads();
+            reduce_store(0, 8);
+            __syncthreads();
+            gx_store_acc(acc1, red + w * PL, lane);
+            __syncthreads();
+            reduce_store(8, cnt - 8);
+            return;
+        }
+    }
+#endif
+    for (int r0 = 0; r0 < cnt; r0 += 8) {
+        gx_warp<Dec>(s, r0, cnt, blk, w, s.kt, NW, lane, red + w * PL);
+        __syncthreads();
+        reduce_store(r0, min(8, cnt - r0));
         if (r0 + 8 < cnt) __syncthreads();
     }
 }

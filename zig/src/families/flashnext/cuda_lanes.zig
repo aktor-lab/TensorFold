@@ -8,6 +8,8 @@ const mtp = @import("cuda_mtp.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
 const lanes_draft = @import("cuda_lanes_draft.zig");
 const lanes_dflash = @import("cuda_lanes_dflash.zig");
+const lanes_dfly2 = @import("cuda_lanes_dfly2.zig");
+const stage_prof = @import("dfly2_stage_prof.zig");
 const snap = @import("cuda_snap.zig");
 const ranks = @import("cuda_rank_engine.zig");
 const Glue = @import("cuda_glue.zig").Glue;
@@ -178,6 +180,16 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             /// Kept states its current prompt chunk fills on the way, until the cache takes them
             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
             slot: ?@import("dflash.zig").Slot = null, // DFlash2's ring and last verify rows (--drafter)
+            /// DFly2-QSA zero-KV per-stream anchor state (last committed hidden + 5x2051 QSA indices).
+            dfly2_slot: ?@import("dfly2_qsa_capture.zig").Slot = null,
+            dfly2_v_row0: usize = 0,
+            dfly2_v_rows: usize = 0,
+            dfly2_v_cap: usize = 0,
+            dfly2_v_fed0: usize = 0,
+            dfly2_last_clipped: bool = false,
+            dfly2_step_index: u32 = 0,
+            dfly2_last_exported_fed: usize = 0,
+            dfly2_last_sampled: [mtp.wide_rows]u32 = undefined,
             /// Realized accepted drafts per round EMA for adaptive MoE draft width (bit-exact speculative control).
             acc_ema: f32 = 3.0,
             /// Realized DFlash2 proposed chain length EMA for suffix-vs-DFlash2 arbitration.
@@ -201,6 +213,8 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             suffix_req_proposed: u64 = 0,
             suffix_req_accepted: u64 = 0,
             suffix_req_max_proposed: usize = 0,
+            /// Back-pointer for default-off per-window stage profiler release flushing (null when off).
+            prof_stream: ?*lanes.Stream = null,
         };
 
         const Parts = @import("cuda_lane_parts.zig").Parts;
@@ -218,6 +232,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             ranks: ?*ranks.Session = null,
             head: ?*mtp.Head = null,
             dflash: ?*@import("dflash.zig").Drafter = null, // --drafter's: it drafts, the head's draws still verify
+            dfly2: ?*@import("dfly2_qsa.zig").Drafter = null, // --drafter (DFly2-QSA): zero-KV upper-5 QSA drafter
             depth: usize = mtp.default_depth,
             depth_greedy: usize = mtp.default_depth_greedy,
             confidence: f64 = mtp.default_confidence,
@@ -247,6 +262,8 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             reply_copy: bool = false,
             /// The lane of a finished reply whose kept state is still copying out of it: freed by settleParked.
             parked: ?Lane = null,
+            /// Strictly default-off per-window stage profiler (null when `TF_DFLY2_STAGE_PROF_PATH` is unset).
+            stage_prof: ?*stage_prof.Profiler = null,
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -255,7 +272,10 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             pub fn ops(self: *Cuda) Ops {
                 const shared_rows = if (self.dflash) |dr|
                     @min(self.logits.len / (prompt.vocabulary * 2), @import("dflash.zig").STEP_ROWS - dr.cursor)
-                else 0;
+                else if (self.dfly2) |dr|
+                    @min(self.logits.len / (prompt.vocabulary * 2), dr.verify_cap)
+                else
+                    0;
                 return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .shared_rows = shared_rows, .wide_scores = if (self.logits.len >= mtp.wide_rows * prompt.vocabulary * 2) self.logits.ptr else 0, .wide = if (self.wide) |*w| w else null, .main = if (self.ranks != null) .{
                     .ptr = self,
                     .forward = mainForward,
@@ -308,7 +328,18 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 };
                 const ranked_opt_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
                 const vt = if (self.ranks == null) &scoring_table else if (@import("dflash.zig").overlapOptOn()) &ranked_opt_table else &ranked_table;
-                return .{ .ptr = self, .warm_images = false, .chunk_invariant = true, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = vt };
+                return .{
+                    .ptr = self,
+                    .warm_images = false,
+                    .chunk_invariant = true,
+                    .proposal_head = if (self.head) |h| &h.service else null,
+                    .commit_observer = if (self.stage_prof) |sp| sp.commitObserver() else null,
+                    // DFlash2 only exports speculative rows from keepFn. A full solo
+                    // acceptance otherwise skips keepFn, leaving a gap in the capture.
+                    .keep_full_lone = self.ranks == null and self.dflash != null and @import("dfly2_qsa_config.zig").committedLogitsPath() != null,
+                    .first_before_draft = mtp.firstEarly(),
+                    .vtable = vt,
+                };
             }
 
             /// With the head: chains of up to 16 rows cut by its confidence, copies of up to the served window.
@@ -374,6 +405,9 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 if (!drafting) {
                     s.drafts = false;
                     s.proposer = null;
+                } else if (self.dfly2 != null) {
+                    // DFly2-QSA runs purely neural B8 drafting with suffix drafting disabled (parity invariant).
+                    s.proposer = null;
                 } else if (self.dflash != null and lanes_dflash.suffixEnabled()) {
                     // Hybrid in-session suffix arbitration runs inside cuda_lanes_dflash.draft() so it skips the
                     // DFlash2 GPU block pass while keeping DFlash2's context ring in sync; suppress redundant
@@ -418,15 +452,23 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 }
                 if (drafting and from != .pool and l.part_seq != null) {
                     l.part_draft = try self.parts.takeDraft(self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, lanes_dflash.draftRows(self), self.engine.heads));
-                    l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, lanes_dflash.draftRows(self), self.engine.heads, l.part_draft.?, self.dflash == null);
-                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else if (self.dflash != null) try mtp.Draft.initWindows(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.heads) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+                    l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, lanes_dflash.draftRows(self), self.engine.heads, l.part_draft.?, self.dflash == null and self.dfly2 == null);
+                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else if (self.dflash != null or self.dfly2 != null) try mtp.Draft.initWindows(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.heads) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
                 if (l.draft) |*d| d.label = s.id;
                 if (self.dflash != null) try lanes_dflash.openSlot(self, l);
+                if (self.dfly2 != null) try lanes_dfly2.openSlot(self, l);
+                if (self.stage_prof) |sp| {
+                    sp.onOpen(s);
+                    l.prof_stream = s;
+                }
                 s.cached = 0;
                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
                 if (self.ranks == null) {
                     try snaps.resumeKept(self, s, l, ids.len);
-                    if (l.filled) |at| if (at > 0) if (l.slot) |*sl| self.dflash.?.restart(sl, at);
+                    if (l.filled) |at| if (at > 0) {
+                        if (l.slot) |*sl| self.dflash.?.restart(sl, at);
+                        lanes_dfly2.invalidateSlot(l);
+                    };
                 }
                 if (s.images.len != 0) {
                     const v = self.vision orelse return error.VisionNotEnabled;
@@ -455,7 +497,11 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
                 const last = cut.stop == ids.len;
                 self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
                 if (l.draft) |*d| {
-                    try lanes_dflash.prefillChunk(self, l, d, ids, at, cut.stop, marks);
+                    if (self.dfly2 != null) {
+                        try lanes_dfly2.prefillChunk(self, l, d, ids, at, cut.stop, marks);
+                    } else {
+                        try lanes_dflash.prefillChunk(self, l, d, ids, at, cut.stop, marks);
+                    }
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true }, 0);
                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
@@ -496,12 +542,23 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             var it = own.lanes.valueIterator();
             while (it.next()) |l| dropLane(own, l);
             own.lanes.deinit(own.gpa);
+            if (own.stage_prof) |sp| {
+                own.engine.stage_prof = null;
+                own.stage_prof = null;
+                sp.deinit();
+            }
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
+            // Clear every cached CUDA graph before freeing logits/drafter buffers or unloading drafter modules.
+            own.engine.graphs.clear(own.gpa);
             own.logits.free();
             if (own.wide) |*w| w.deinit();
             if (own.head) |h| h.deinit();
             if (own.dflash) |dr| dr.deinit();
+            if (own.dfly2) |dr| {
+                dr.setVerifyProof(own.engine.verify_proof);
+                dr.deinit();
+            }
             if (own.vision) |v| v.deinit();
             if (own.ranks) |r| r.deinit();
             if (own.kv.pool) |kp| kp.deinit();
@@ -516,9 +573,16 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
         fn dropLane(self: *Cuda, l: *Lane) void {
             self.engine.joinRollback() catch {};
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+            if (self.stage_prof) |sp| {
+                if (l.prof_stream) |ps| {
+                    sp.onRelease(ps);
+                    l.prof_stream = null;
+                }
+            }
             snaps.dropPrepared(self, l);
             if (l.draft) |*d| d.deinit();
             lanes_dflash.dropSlot(self, l);
+            lanes_dfly2.dropSlot(self, l);
             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
             // the blocks after both: a state / spare swap may have left views of each in the other
             if (l.part_draft) |b| self.parts.giveDraft(self.gpa, b);
@@ -563,7 +627,9 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
-            return self.take(try self.tokenAt(&l.seq, s, position, &.{}));
+            const tok = try self.tokenAt(&l.seq, s, position, &.{});
+            try lanes_dfly2.exportFirstCommittedLogits(self, s, l, position, tok);
+            return self.take(tok);
         }
 
         /// The first token drawn among `mask`'s allowed tokens (structured output), from the prompt's last row.
@@ -571,7 +637,9 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
-            return self.take(try self.tokenAt(&l.seq, s, position, mask));
+            const tok = try self.tokenAt(&l.seq, s, position, mask);
+            try lanes_dfly2.exportFirstCommittedLogits(self, s, l, position, tok);
+            return self.take(tok);
         }
 
         fn queueFn(_: *anyopaque, _: *lanes.Stream, _: be.Feed, _: u64) anyerror!u64 {
@@ -603,6 +671,11 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             _ = @import("cuda_solo_fit.zig");
             _ = @import("cuda_auto_window.zig");
             _ = @import("cuda_tree.zig");
+            _ = @import("dfly2_qsa_config.zig");
+            _ = @import("dfly2_qsa_capture.zig");
+            _ = @import("dfly2_qsa_load.zig");
+            _ = @import("dfly2_qsa_fitq_read.zig");
+            _ = @import("dfly2_qsa_fitq.zig");
         }
     };
 }

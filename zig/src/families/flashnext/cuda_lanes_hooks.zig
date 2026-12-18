@@ -5,6 +5,7 @@ const be = lanes.backend;
 const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
 const lanes_dflash = @import("cuda_lanes_dflash.zig");
+const lanes_dfly2 = @import("cuda_lanes_dfly2.zig");
 const lanes_draft = @import("cuda_lanes_draft.zig");
 const draws = @import("cuda_lanes_draws.zig");
 const fast = @import("cuda_window_fast.zig");
@@ -73,6 +74,7 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                 if (l.draft != null and !fast_plain_df2) {
                     if (rows > @max(mtp.window(), mtp.lone_rows)) return error.WindowTooWide;
                     if (w.parents) |parents| {
+                        if (self.dfly2 != null) return error.DFly2QSATreesUnsupported;
                         const tree_mod = @import("cuda_tree.zig");
                         if (self.ranks != null or rows > tree_mod.max_rows or parents.len != rows or w.masks.len != 0 or mtp.isSampled(w.stream.sampling)) return error.TreesNotBuilt;
                         var depths_buf: [tree_mod.max_rows]u32 = undefined;
@@ -139,26 +141,69 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
             defer if (!use_plain_stack) self.gpa.free(need);
             const picked = if (use_plain_stack) picked_s[0..plain] else try self.gpa.alloc(?u32, plain);
             defer if (!use_plain_stack) self.gpa.free(picked);
-            for (need, at_window[0..plain]) |*x, wi| x.* = !draws.greedy(windows[wi].stream.sampling, windows[wi].masks);
+            const dump_logits = @import("dfly2_qsa_config.zig").committedLogitsPath() != null;
+            for (need, at_window[0..plain]) |*x, wi| x.* = dump_logits or !draws.greedy(windows[wi].stream.sampling, windows[wi].masks);
             @memset(picked, null);
             var at: usize = 0;
             while (at < plain) : (at += round_streams) {
                 const n = @min(round_streams, plain - at);
+                var plain_ss: [round_streams]*lanes.Stream = undefined;
+                var vspan_opt: ?@import("dfly2_stage_prof.zig").GpuSpan = null;
+                if (self.stage_prof) |sp| {
+                    for (at_window[at..][0..n], 0..) |wi, i| {
+                        plain_ss[i] = windows[wi].stream;
+                        sp.beginVerifyWindow(windows[wi].stream, 1, n, n);
+                    }
+                    sp.setCurrentStreams(plain_ss[0..n]);
+                    vspan_opt = sp.beginGpu(.verify, self.stream, .main);
+                }
+                defer if (self.stage_prof) |sp| sp.clearCurrentStreams();
                 // two cards: the leader's round frame carries whether the split head picks the ids (Session.round)
                 const got = if (self.ranks) |r|
                     try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr, picks[at..][0..n], need[at..][0..n], .{})
                 else
                     try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr, picks[at..][0..n], need[at..][0..n], false);
+                if (self.stage_prof) |sp| {
+                    if (vspan_opt) |*vspan| sp.endGpu(vspan, plain_ss[0..n]);
+                    sp.noteVerifyExec(plain_ss[0..n], self.engine.last_verify_exec, false);
+                }
                 if (got) for (picked[at..][0..n], picks[at..][0..n]) |*x, id| {
                     x.* = id;
                 };
             }
-            try draws.plain(self.gpa, seqs[0..plain], windows, at_window[0..plain], picked, out);
+            if (self.stage_prof) |sp| {
+                if (plain > 0) {
+                    const draw_t0 = pipe_time.nowNs();
+                    try draws.plain(self.gpa, seqs[0..plain], windows, at_window[0..plain], picked, out);
+                    const draw_dt = pipe_time.nowNs() -| draw_t0;
+                    var all_plain_ss: [round_streams]*lanes.Stream = undefined;
+                    var pat: usize = 0;
+                    while (pat < plain) : (pat += round_streams) {
+                        const pn = @min(round_streams, plain - pat);
+                        for (at_window[pat..][0..pn], 0..) |wi, i| all_plain_ss[i] = windows[wi].stream;
+                        sp.recordHostOnly(.verify_draws, all_plain_ss[0..pn], draw_dt, false);
+                    }
+                } else {
+                    try draws.plain(self.gpa, seqs[0..plain], windows, at_window[0..plain], picked, out);
+                }
+            } else {
+                try draws.plain(self.gpa, seqs[0..plain], windows, at_window[0..plain], picked, out);
+            }
+            if (dump_logits) {
+                for (at_window[0..plain]) |wi| {
+                    const w = windows[wi];
+                    const l = try self.lane(w.stream);
+                    try lanes_dfly2.exportFirstCommittedLogits(self, w.stream, l, w.positions[0], out[wi].sampled[0]);
+                }
+            }
         }
 
         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
         pub fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
             const self = of(ptr);
+            if (self.stage_prof) |sp| {
+                for (windows) |w| sp.noteKeepCalled(w.stream);
+            }
             if (self.ranks) |r| if (fast.on()) {
                 // --tp 2, TF_FLASHNEXT_WINDOW_FAST: the windows' keeps in one command
                 var qs: [round_streams]*prompt.Seq = undefined;
@@ -196,19 +241,42 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
                     for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
                     const l = try self.lane(w.stream);
                     if (l.draft) |*d| {
+                        try lanes_dfly2.exportVerifyCommittedLogits(self, w.stream, l, d, path, l.dfly2_last_sampled[0..w.rows()]);
                         qs[n] = &l.seq;
                         ds[n] = d;
                         cs[n] = path.len;
                         n += 1;
                     } else if (path.len != w.rows()) return error.CannotRewind;
                 }
-                if (n > 0) try self.ops().rollbackMany(qs[0..n], ds[0..n], cs[0..n]);
+                if (n > 0) {
+                    var keep_ss: [round_streams]*lanes.Stream = undefined;
+                    var kn: usize = 0;
+                    if (self.stage_prof) |sp| {
+                        for (windows) |w| {
+                            const l = self.lanes.getPtr(w.stream) orelse continue;
+                            if (l.draft != null and kn < round_streams) {
+                                keep_ss[kn] = w.stream;
+                                kn += 1;
+                            }
+                        }
+                        sp.setCurrentStreams(keep_ss[0..kn]);
+                    }
+                    defer if (self.stage_prof) |sp| sp.clearCurrentStreams();
+                    try self.ops().rollbackMany(qs[0..n], ds[0..n], cs[0..n]);
+                }
                 return;
             }
             for (windows, paths) |w, path| {
                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
                 const l = try self.lane(w.stream);
+                // A one-row plain bypass already exported this position and
+                // has no open draft. Do not read or settle a stale window.
+                if (self.dflash != null and windows.len == 1 and w.rows() == 1 and
+                    l.dfly2_step_index > 0 and l.dfly2_last_exported_fed == w.positions[0]) continue;
                 if (l.draft) |*d| {
+                    try lanes_dfly2.exportVerifyCommittedLogits(self, w.stream, l, d, path, l.dfly2_last_sampled[0..w.rows()]);
+                    if (self.stage_prof) |sp| sp.setCurrentStreams(&.{w.stream});
+                    defer if (self.stage_prof) |sp| sp.clearCurrentStreams();
                     if (w.parents != null or d.tree_open) {
                         try self.ops().keepTree(&l.seq, d, path);
                     } else {
@@ -226,6 +294,7 @@ pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype
         pub fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
             const self = of(ptr);
             if (self.head == null) return error.NoDraftHead;
+            if (self.dfly2 != null) return lanes_dfly2.draft(self, requests);
             if (self.dflash != null) return lanes_dflash.draft(self, requests);
             defer lanes_draft.depthLog(self, requests);
             const rule = lanes_draft.rule(self, requests.len);

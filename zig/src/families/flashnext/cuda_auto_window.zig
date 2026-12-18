@@ -16,6 +16,7 @@ pub const Plan = struct {
     page_test: usize = 0,
     head: ?usize = null,
     dflash: bool = false,
+    dfly2: bool = false,
     tp2_head: bool = false,
     chunk: usize,
     image_fixed: usize = 0,
@@ -25,10 +26,12 @@ pub const Plan = struct {
     pub fn bytesAtCap(p: Plan, cap: usize) usize {
         var n = if (p.page_test == 0) prompt.seqBytes(cap, p.heads) else prompt.seqBytesPaged(cap, p.page_test, p.heads) catch return std.math.maxInt(usize) / 4096;
         if (p.head) |h| {
-            // with DFlash2 a drafting stream keeps the windows' buffers alone, none of the MTP head's cache
-            n += if (p.dflash) mtp.Draft.windowBytes(h, p.heads) else mtp.Draft.bytes(cap, h, p.chunk, p.heads);
+            // with DFlash2 or DFly2-QSA a drafting stream keeps the windows' buffers alone, none of the MTP head's cache
+            n += if (p.dflash or p.dfly2) mtp.Draft.windowBytes(h, p.heads) else mtp.Draft.bytes(cap, h, p.chunk, p.heads);
         } else if (p.tp2_head) n += mtp.Draft.bytes(cap, 1, p.chunk, p.heads);
         if (p.dflash) n += @import("dflash.zig").ring_bytes;
+        // DFly2-QSA holds zero persistent drafter KV (only 45 KiB last-committed hidden + 5x2051 QSA indices).
+        if (p.dfly2) n += @import("dfly2_qsa_capture.zig").slot_bytes;
         return n;
     }
 
@@ -170,6 +173,28 @@ test "Qwen4-35B-A3B auto-window accounts for image_fixed (2048 hidden) and image
     for ([_]usize{ 1, 33, 4096, 65536 }) |cap| {
         const asked = price.layout.fixed_bytes + price.layout.token_bytes * cap;
         const held = vis.bytesAtCap(cap) + vis.image_fixed + vis.image_per_row * cap;
+        try t.expect(asked >= held);
+        try t.expect(asked - held < 4 * price.layout.token_bytes);
+    }
+}
+
+test "DFly2-QSA zero persistent drafter KV saves ~40 MiB/stream vs DFlash2 and ~352 MiB/stream @ 256K vs MTP" {
+    const t = std.testing;
+    const wt = @import("cuda_prompt_wt.zig");
+    const df_cap = @import("dfly2_qsa_capture.zig");
+    const p_df2: Plan = .{ .heads = .qwen4_moe, .chunk = 1536, .head = wt.vocab, .dflash = true };
+    const p_qsa: Plan = .{ .heads = .qwen4_moe, .chunk = 1536, .head = wt.vocab, .dfly2 = true };
+    const p_mtp: Plan = .{ .heads = .qwen4_moe, .chunk = 1536, .head = wt.vocab };
+    const b_df2 = p_df2.bytes(131072);
+    const b_qsa = p_qsa.bytes(131072);
+    const b_mtp = p_mtp.bytes(262144);
+    const b_qsa_256k = p_qsa.bytes(262144);
+    try t.expectEqual(@import("dflash.zig").ring_bytes - df_cap.slot_bytes, b_df2 - b_qsa);
+    try t.expect(b_mtp > b_qsa_256k + (300 << 20));
+    const price = perRequest(p_qsa);
+    for ([_]usize{ 1, 33, 4096, 131072 }) |cap| {
+        const asked = price.layout.fixed_bytes + price.layout.token_bytes * cap;
+        const held = p_qsa.bytesAtCap(cap);
         try t.expect(asked >= held);
         try t.expect(asked - held < 4 * price.layout.token_bytes);
     }

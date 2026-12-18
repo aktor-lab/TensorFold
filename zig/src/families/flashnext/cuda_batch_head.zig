@@ -30,6 +30,14 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
                 row0 += l.rows;
             }
             try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+            if (self.hooks.dfly2) |df2| {
+                if (df2.last_only) {
+                    try self.copy(df2.hidden_out, s.mixed + (n - 1) * dims * 2, dims * 2);
+                } else {
+                    if (n > df2.row_cap) return error.DFly2QSACaptureOverflow;
+                    try self.copy(df2.hidden_out, s.mixed, n * dims * 2);
+                }
+            }
             const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
             try self.projectHead(out, n);
             if (self.hooks.head_pick == 0 and self.hooks.head_topk_k == 0) {
@@ -90,6 +98,9 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
             }
             if (self.hooks.streams == 0) try self.writeback(0, 1);
             try self.readout(self.m.mixer, 0, 1);
+            if (self.hooks.dfly2) |df2| {
+                try self.copy(df2.hidden_out, s.mixed, dims * 2);
+            }
             try self.projectHead(s.logits, 1);
             if (logits_host) |lh| {
                 try self.complete();

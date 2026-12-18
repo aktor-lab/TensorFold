@@ -90,6 +90,8 @@ pub fn Ops(comptime Tri: type) type {
         main: ?Main = null,
         /// Where a verify's rows' DFlash2 taps go (the drafter's next rows), when DFlash2 drafts.
         taps: ?@import("dflash_taps.zig").Taps = null,
+        /// Optional read-only DFly2-QSA QSA-index + final hidden capture hook when DFly2-QSA drafts.
+        dfly2: ?@import("dfly2_qsa_capture.zig").CaptureHook = null,
         /// Rows available in both shared verify outputs (logits and taps).
         shared_rows: usize = 0,
         /// The shared rounds' score slab, `mtp.wide_rows` rows of it, for a lone window past a stream's own (0: none).
@@ -305,6 +307,7 @@ pub fn Ops(comptime Tri: type) type {
         /// Leaves `seq.state`, `seq.conv`, `seq.tail` untouched until `keepTree` commits the winning path.
         pub fn verifyTree(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, parents: []const i32) !void {
             if (o.main != null) return error.TreesNotBuilt;
+            if (o.dfly2 != null) return error.DFly2QSATreesUnsupported;
             const n = ids.len;
             if (!mtp.rowsOk(n) or n > @import("cuda_tree.zig").max_rows or parents.len != n) return error.WindowTooWide;
             if (seq.fed + n > seq.cap) return error.PromptTooLong;
@@ -398,6 +401,7 @@ pub fn Ops(comptime Tri: type) type {
                 .keep = if (keeps) &d.keep else null,
                 .streams = d.streams.ptr,
                 .taps = o.taps,
+                .dfly2 = o.dfly2,
                 .host_logits = if (do_pick or topk_k != 0) false else @import("cuda_batch_state.zig").verifyHostLogits(),
                 .head_pick = head_pick,
                 .head_topk_buf = head_topk_buf,
@@ -450,9 +454,9 @@ pub fn Ops(comptime Tri: type) type {
                 d.wide_scores = 0;
                 @memcpy(d.ids[0..n], ids);
                 if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * o.e.heads.wide() * 2);
-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = if (o.taps != null) 0 else d.streams.ptr, .logits = d.logits.ptr };
+                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = if (o.taps != null or o.dfly2 != null) 0 else d.streams.ptr, .logits = d.logits.ptr };
             }
-            try @import("cuda_prompt_windows.zig").windowsHeadBounded(o.e, Tri, o.tri, wins, out, o.taps, picks, do_pick, topk_k, download_topk, o.shared_rows);
+            try @import("cuda_prompt_windows.zig").windowsHeadBoundedDfly2(o.e, Tri, o.tri, wins, out, o.taps, o.dfly2, picks, do_pick, topk_k, download_topk, o.shared_rows);
             var row0: usize = 0;
             for (ds, idss, wins) |d, ids, w| {
                 const keeps = w.keep != null;
@@ -580,7 +584,15 @@ pub fn Ops(comptime Tri: type) type {
             }
             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
             if (keep == 0 or keep > d.rows) return error.CannotRewind;
-            if (keep == d.rows) return d.settle(seq);
+            if (keep == d.rows) {
+                if (comptime @hasField(@TypeOf(o.e.*), "stage_prof")) {
+                    if (o.e.stage_prof) |sp| {
+                        const kind: @import("dfly2_stage_prof.zig").RollbackKind = if (d.open) .settle_noop else .idempotent_noop;
+                        sp.noteRollbackKind(sp.currentSlice(), kind);
+                    }
+                }
+                return d.settle(seq);
+            }
             if (!d.open) return error.CannotRewind;
             const e = o.e;
             const s = if (e.batch_s) |*bs| bs else return error.CannotRewind;

@@ -229,6 +229,77 @@ FQ_DEV void rot_row(size_t row, int tid, int nt, const uint16_t* in, int ldi, in
     }
 }
 
+// Split-input 4096-element producer (E = 32, BS = 4096, nt = 128): reads bf16 cols [0..2048) from
+// in_lo[row * ld_lo] and cols [2048..4096) from in_hi[row * ld_hi] with zero D2D concat, applying
+// exact per-slot `isign` and bit-identical fwht_cta<32, 4096> + absmax + int8 quant + sum as rot_row<32, 4096>.
+FQ_DEV void rot_row_pair_4096_32(size_t row, int tid, const uint16_t* in_lo, int ld_lo, const uint16_t* in_hi, int ld_hi,
+                                 const uint32_t* __restrict__ isign, int8_t* __restrict__ xq, int ldq,
+                                 float* __restrict__ xamax, int* __restrict__ xsum) {
+    constexpr int E = 32, BS = 4096, HALF_D = 2048, NT = 128, NW = 4;
+    __shared__ float r_mx[32];
+    __shared__ int r_sum[32];
+    extern __shared__ float4 rot_sm4[];
+    float* sm = reinterpret_cast<float*>(rot_sm4);
+    const int lane = tid & 31, w = tid >> 5;
+    const int base = tid * E;
+    float x[E];
+    // Warps 0..1 (tid 0..63, base 0..2016) read in_lo; warps 2..3 (tid 64..127, base 2048..4064) read in_hi.
+    {
+        const uint4* src = (base < HALF_D)
+            ? reinterpret_cast<const uint4*>(in_lo + row * ld_lo + base)
+            : reinterpret_cast<const uint4*>(in_hi + row * ld_hi + (base - HALF_D));
+#pragma unroll
+        for (int k = 0; k < E / 8; ++k) {
+            const uint4 u = src[k];
+            const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[8 * k + 2 * i] = bf2f_bits(uint16_t(ww[i]));
+                x[8 * k + 2 * i + 1] = bf2f_bits(uint16_t(ww[i] >> 16));
+            }
+        }
+    }
+    if (isign) {
+        // base = tid * 32 -> (base + j) >> 5 == tid, (base + j) & 31 == j for all j in 0..31.
+        const uint32_t sw = isign[tid];
+#pragma unroll
+        for (int j = 0; j < E; ++j) x[j] = fneg_if(x[j], (sw >> j) & 1u);
+    }
+    fwht_cta<E, BS>(x, tid, NT, lane, sm);
+    float m = 0.f;
+#pragma unroll
+    for (int j = 0; j < E; ++j) { const float a = fabsf(x[j]); m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000)); }
+    m = warp_max(m);
+    if (lane == 0) r_mx[w] = m;
+    rbar(NT);
+    float amax = r_mx[0];
+    for (int i = 1; i < NW; ++i) amax = fmaxf(amax, r_mx[i]);
+    const bool bad = amax == __int_as_float(0x7F800000);
+    if (bad) {
+#pragma unroll
+        for (int j = 0; j < E; ++j) x[j] = 0.f;
+    }
+    const float s = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
+    int sum = 0;
+    uint32_t* dst = reinterpret_cast<uint32_t*>(xq + row * ldq + base);
+#pragma unroll
+    for (int k = 0; k < E / 4; ++k) {
+        uint32_t r[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { r[i] = f2u(fadd(fmul(x[4 * k + i], s), 12582912.f)); sum += int(int8_t(r[i] & 255u)); }
+        if (base + 4 * k < ldq) dst[k] = __byte_perm(__byte_perm(r[0], r[1], 0x0040), __byte_perm(r[2], r[3], 0x0040), 0x5410);
+    }
+    sum = warp_isum(sum);
+    if (lane == 0) r_sum[w] = sum;
+    rbar(NT);
+    if (tid == 0) {
+        int tot = 0;
+        for (int i = 0; i < NW; ++i) tot += r_sum[i];
+        xamax[row] = bad ? __int_as_float(0x7FFFFFFF) : amax;
+        xsum[row] = tot;
+    }
+}
+
 FQ_DEV unsigned rot_ld_rlx(const unsigned* p) {
     unsigned v;
     asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");

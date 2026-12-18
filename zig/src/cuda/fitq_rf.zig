@@ -34,6 +34,17 @@ pub fn preSkOk(blocks: u32, k_most: u32, rows: u32) bool {
     return @as(u64, blocks) * ((@as(u64, rows) + 127) / 128) <= pre_sk_max_tiles;
 }
 
+/// On >64-SM GPUs (e.g. 188-SM PRO 6000), small-row (`rows <= 128`) K >= 2048 (`kt >= 32`) shapes with
+/// `<= 64` output blocks severely underfill the GPU under `pre8` (4..64 CTAs); Split-K `pre1c_sk_w3` natively
+/// supports `nh_tot >= 24` and fills 32..192 CTAs at 2.5-4x higher speed.
+pub fn preSkOkForSms(blocks: u32, k_most: u32, rows: u32, sms: u32) bool {
+    if (preSkOk(blocks, k_most, rows)) return true;
+    if (sms > 64 and rows > 0 and rows <= 128 and blocks > 0 and blocks <= pre_sk_max_tiles and ((k_most + 63) / 64) >= 32) {
+        return true;
+    }
+    return false;
+}
+
 /// Allocate dense Split-K scratch (`sk_buf` + once-zeroed `sk_cnt` counters, self-zeroed by last arriver).
 pub fn initPreSk(d: *const Driver) !DeviceBuffer {
     var buf = try DeviceBuffer.alloc(d, pre_sk_total_bytes);

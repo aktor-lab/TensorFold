@@ -77,6 +77,8 @@ pub const Hooks = struct {
     streams: u64 = 0,
     /// DFlash2's taps (dflash_taps.zig): every row's mean of the streams after each tapped layer; null: none.
     taps: ?@import("dflash_taps.zig").Taps = null,
+    /// DFly2-QSA read-only upper-five QSA index + final hidden capture hook; null when DFly2-QSA is inactive.
+    dfly2: ?@import("dfly2_qsa_capture.zig").CaptureHook = null,
     /// A training pass's adds to each layer's MoE output, in place of the model's own (Model.pocket).
     moe_add: ?MoeAdd = null,
     /// The rows are prompt tokens (a fill), not a decode or verify window.

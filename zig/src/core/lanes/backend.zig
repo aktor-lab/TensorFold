@@ -81,10 +81,29 @@ pub const DraftRequest = struct {
 
 pub const Committed = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
 pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
+pub const CommitKind = enum { initial, lone, shared, pipelined, land_inflight };
+pub const CommitEvent = struct {
+    stream: *Stream,
+    kind: CommitKind,
+    turn_id: u64,
+    participants: u32,
+    start_index: u64,
+    emitted: u32,
+    verify_rows: u32,
+    offered: u32,
+    accepted_raw: u32,
+    truncated: bool,
+    keep_expected: bool,
+};
+pub const CommitObserver = struct {
+    ptr: *anyopaque,
+    on_commit: *const fn (*anyopaque, CommitEvent) void,
+};
 
 pub const Backend = struct {
     proposal_head: ?*const @import("proposal_head.zig").Service = null,
     round_observer: ?RoundObserver = null,
+    commit_observer: ?CommitObserver = null,
     first_before_draft: bool = false,
     /// A single-slot target lets its asynchronous keep progress between host steps before drafting again.
     defer_lone_draft: bool = false,
@@ -206,6 +225,9 @@ pub const Backend = struct {
     pub fn observed(b: Backend, paths: []const []const u32) void {
         if (b.round_observer) |observer| observer.done(observer.ptr, paths);
     }
+    pub fn noteCommit(b: Backend, ev: CommitEvent) void {
+        if (b.commit_observer) |observer| observer.on_commit(observer.ptr, ev);
+    }
     pub fn proposals(b: Backend) bool {
         return if (b.proposal_head) |service| service.mode != .legacy else false;
     }
@@ -235,7 +257,20 @@ pub const Backend = struct {
         errdefer b.release(s);
         try b.prefill(s);
         const token = try b.read(try b.first(s, s.prompt_len));
-        _ = try s.commit(gpa, &.{token}, &.{});
+        const landed = try s.commit(gpa, &.{token}, &.{});
+        if (b.commit_observer != null) b.noteCommit(.{
+            .stream = s,
+            .kind = .initial,
+            .turn_id = 0,
+            .participants = 1,
+            .start_index = @intCast(s.emitted().len - landed),
+            .emitted = @intCast(landed),
+            .verify_rows = 0,
+            .offered = 0,
+            .accepted_raw = 0,
+            .truncated = landed < 1,
+            .keep_expected = false,
+        });
         return token;
     }
 };

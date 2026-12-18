@@ -13,12 +13,23 @@ pub const After = struct {
     /// The drafting head's ids (a stream's draft buffers), or null: no drafting streams.
     draft_n: ?usize,
     dflash: bool,
+    dfly2: bool = false,
+    dfly2_fitq: bool = false,
     logits: u64,
 
     pub fn bytes(a: After, rows: usize) u64 {
         var n: u64 = a.seq + a.logits;
-        if (a.draft_n) |ids| n += if (a.dflash) mtp.Draft.windowBytes(ids, a.heads) else mtp.Draft.bytes(a.window, ids, rows, a.heads);
+        if (a.draft_n) |ids| n += if (a.dflash or a.dfly2) mtp.Draft.windowBytes(ids, a.heads) else mtp.Draft.bytes(a.window, ids, rows, a.heads);
         if (a.dflash) n += @import("dflash_load.zig").deviceBytes(rows);
+        if (a.dfly2) {
+            n += if (a.dfly2_fitq)
+                @import("dfly2_qsa_fitq.zig").deviceBytesUpperBound(@import("dfly2_qsa.zig").MAX_BS)
+            else
+                @import("dfly2_qsa_load.zig").deviceBytes(@import("dfly2_qsa.zig").MAX_BS);
+            if (@import("dfly2_qsa_config.zig").gqaSplitEnabled()) {
+                n += @import("dfly2_qsa.zig").SPLIT_TOTAL_BYTES;
+            }
+        }
         return n;
     }
 };

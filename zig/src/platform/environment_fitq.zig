@@ -24,6 +24,10 @@ pub const rules = [_]env.Rule{
     .{ .name = "TF_FITQ_EXPERT_DPLAN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 for plain offload, 0 when DFlash2/drafting is active unless explicitly set; 1 enables Phase 2 device-side LRU fn_fitq_dplan + intact CUDA graphs)" },
     .{ .name = "TF_FITQ_OFFLOAD_RATE_GUARD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 when DFlash2/drafting is active unless explicitly set; 1 enables #1446 per-stream tok/ms draft rate guard)" },
     .{ .name = "TF_FITQ_EXPERT_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 logs per-layer FITQ expert offload hit/miss/DMA-ms breakdown on close)" },
+    .{ .name = "TF_DFLY2_CONF_CLIP", .scope = .cuda, .kind = .path, .forms = "off/0 (default) or confidence clip threshold in (0, 1) for optional DFly2-QSA D0c dynamic tail clipping" },
+    .{ .name = "TF_DFLY2_LOG", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 logs per-request DFly2-QSA tau, S1..S7 survival and clip counts on lane close)" },
+    .{ .name = "TF_DFLY2_COMMITTED_LOGITS_PATH", .scope = .cuda, .kind = .path, .forms = "optional output path for TFD2LOG2 full-vocab BF16 committed-prefix target logits (KL=0.0 parity tests)" },
+    .{ .name = "TF_DFLY2_ACCEPT_LOG_PATH", .scope = .cuda, .kind = .path, .forms = "optional output path for dfly2-qsa-trace/v1 acceptance_round JSONL telemetry" },
 };
 
 pub const Case = @import("environment_valid_cases.zig").Case;
@@ -71,6 +75,11 @@ pub const valid = [_]Case{
     .{ .name = "TF_FITQ_OFFLOAD_RATE_GUARD", .raw = "1", .n = 1 },
     .{ .name = "TF_FITQ_EXPERT_LOG", .raw = "0", .n = 0 },
     .{ .name = "TF_FITQ_EXPERT_LOG", .raw = "1", .n = 1 },
+    .{ .name = "TF_DFLY2_CONF_CLIP", .raw = "0.30", .n = 0 },
+    .{ .name = "TF_DFLY2_LOG", .raw = "0", .n = 0 },
+    .{ .name = "TF_DFLY2_LOG", .raw = "1", .n = 1 },
+    .{ .name = "TF_DFLY2_COMMITTED_LOGITS_PATH", .raw = "/fixture/committed_logits.bin", .n = 0 },
+    .{ .name = "TF_DFLY2_ACCEPT_LOG_PATH", .raw = "/fixture/accept_rounds.jsonl", .n = 0 },
 };
 
 test "environment_fitq: all switches accept valid values and refuse invalid text" {

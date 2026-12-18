@@ -259,6 +259,34 @@ pub const RotMulti256 = extern struct {
     ldq: i32 = 0,
 };
 
+/// fitq_rot.cu RotPairMulti4096: split [in_lo(2048), in_hi(2048)] -> up to 3 separately signed rot_4096_32 slots.
+pub const RotPairMulti4096 = extern struct {
+    in_lo: u64 = 0,
+    in_hi: u64 = 0,
+    isign: [3]u64 = @splat(0),
+    xq: [3]u64 = @splat(0),
+    xamax: [3]u64 = @splat(0),
+    xsum: [3]u64 = @splat(0),
+    n: i32 = 0,
+    ld_lo: i32 = 0,
+    ld_hi: i32 = 0,
+    ldq: i32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(RotPairMulti4096) == 128);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "in_lo") == 0);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "in_hi") == 8);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "isign") == 16);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "xq") == 40);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "xamax") == 64);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "xsum") == 88);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "n") == 112);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "ld_lo") == 116);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "ld_hi") == 120);
+    std.debug.assert(@offsetOf(RotPairMulti4096, "ldq") == 124);
+}
+
 /// fitq_u4.cuh's VsTab: segment i's per-row value sums (Matrix.vsum, non-zero, 16-byte aligned).
 pub const VsTab = extern struct {
     p: [seg_tab]u64,

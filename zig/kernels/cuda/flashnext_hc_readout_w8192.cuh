@@ -1608,6 +1608,9 @@ extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8(fn_hro::
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8_mid(fn_hro::Args a) {
     fn_hro_w8192::pdl_dn_body<8, 1, true, 1>(a);
 }
+extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_dn8_s32(fn_hro::Args a) {
+    fn_hro_w8192::pdl_dn_body<32, 1, true, 0>(a);
+}
 extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_up8(fn_hro::Args a) {
     fn_hro_w8192::pdl_up_body<1>(a);
 }
@@ -1617,5 +1620,6 @@ extern "C" __global__ void __launch_bounds__(fn_hro_w8192::NT, 2) fn_hc_readout_
 extern "C" __global__ void __launch_bounds__(256, 2) fn_hc_w8192_prod2(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(512, 1) fn_hc_w8192_dn8_s8_mid(fn_hro::Args a) { (void)a; }
+extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_dn8_s32(fn_hro::Args a) { (void)a; }
 extern "C" __global__ void __launch_bounds__(128, 3) fn_hc_w8192_up8(fn_hro::Args a) { (void)a; }
 #endif

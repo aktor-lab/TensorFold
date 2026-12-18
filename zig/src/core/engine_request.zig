@@ -85,6 +85,9 @@ pub const Request = struct {
     memory_query: []const u32 = &.{},
     /// Leading prompt tokens to strip when memory fires (e.g. an empty template system header).
     memory_strip: u32 = 0,
+    /// Optional unique request identifier (e.g. HTTP reply id `chatcmpl-...`, `cmpl-...`, `resp_...`)
+    /// for opt-in diagnostic correlation; stays valid until `finished`. Empty falls back to `job.id`.
+    request_id: []const u8 = "",
 
     /// The cache-tenant identity: null for an unsalted request, the exact numeric salt otherwise.
     pub fn cacheSalt(r: *const Request) ?u64 {

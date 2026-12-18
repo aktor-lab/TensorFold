@@ -12,6 +12,7 @@ const Sink = api.Sink;
 pub const Job = struct {
     host: *LaneHost,
     id: Id,
+    id_buf: [32]u8 = undefined, // fallback unique label ("job-<id>") when Request.request_id is empty
     request: *const Request,
     sink: Sink,
     stream: lanes.Stream = undefined,
@@ -54,6 +55,12 @@ pub const Job = struct {
     memory_refused: bool = false, // its memory prefix could not be restored: it runs its own prompt instead
     memory_version: ?u64 = null, // the published memory version its routing saw, which its reply reports
     why: pc.why.Why = .{}, // its lookup's reason; bypass until one runs
+
+    /// Unique stream identifier tied to the HTTP response id when present, else monotonic `job-<id>`.
+    pub fn streamLabel(job: *Job, request_id: []const u8) []const u8 {
+        if (request_id.len > 0) return request_id;
+        return std.fmt.bufPrint(&job.id_buf, "job-{d}", .{job.id}) catch "job";
+    }
 
     /// Record first admission once (a family planner's too, a yielding background pass's kept) and clear its wait.
     pub fn noteAdmission(job: *Job) void {
@@ -129,4 +136,14 @@ pub const Job = struct {
 /// Whether a stream's kept state is restored or refused (or none was offered): its lookup can be reported.
 pub fn restoreSettled(s: *const lanes.Stream) bool {
     return s.reuse.saved == null or s.reuse_failed or s.cached > 0;
+}
+
+test "Job.streamLabel: binds unique HTTP request_id when present and monotonic job-<id> fallback otherwise" {
+    var j1: Job = .{ .host = undefined, .id = 41, .request = undefined, .sink = undefined };
+    var j2: Job = .{ .host = undefined, .id = 42, .request = undefined, .sink = undefined };
+    try std.testing.expectEqualStrings("chatcmpl-abc123", j1.streamLabel("chatcmpl-abc123"));
+    try std.testing.expectEqualStrings("chatcmpl-def456#job42", j2.streamLabel("chatcmpl-def456#job42"));
+    try std.testing.expectEqualStrings("job-41", j1.streamLabel(""));
+    try std.testing.expectEqualStrings("job-42", j2.streamLabel(""));
+    try std.testing.expect(!std.mem.eql(u8, j1.streamLabel(""), j2.streamLabel("")));
 }

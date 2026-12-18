@@ -4,6 +4,7 @@ const lanes = @import("lanes");
 const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
 const draws = @import("cuda_lanes_draws.zig");
+const lanes_dfly2 = @import("cuda_lanes_dfly2.zig");
 const be = lanes.backend;
 const fast = @import("cuda_window_fast.zig");
 const pipe_time = @import("cuda_fitq_pipe.zig");
@@ -23,6 +24,10 @@ fn canTopk(self: anytype) bool {
 
 /// The drafted windows verified in shared passes of up to `cap` rows (both ranks' at TP=2), then drawn.
 pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.wide_rows]u32, cap: usize) !void {
+    const dfly2_cap: usize = if (comptime @hasField(@TypeOf(self.*), "dfly2"))
+        (if (self.dfly2) |dr| @min(cap, dr.verify_cap) else cap)
+    else
+        cap;
     var seqs: [round_streams]*prompt.Seq = undefined;
     var ds: [round_streams]*mtp.Draft = undefined;
     var idss: [round_streams][]const u32 = undefined;
@@ -33,7 +38,7 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
         var rows: usize = 0;
         while (at + n < drafted.len and n < round_streams) : (n += 1) {
             const w = wins[drafted[at + n]];
-            if (n > 0 and (rows + w.rows() > cap or w.rows() > mtp.window() or wins[drafted[at]].rows() > mtp.window() or w.parents != null or wins[drafted[at]].parents != null)) break;
+            if (n > 0 and (rows + w.rows() > dfly2_cap or w.rows() > mtp.window() or wins[drafted[at]].rows() > mtp.window() or w.parents != null or wins[drafted[at]].parents != null)) break;
             const l = try self.lane(w.stream);
             seqs[n] = &l.seq;
             ds[n] = &l.draft.?;
@@ -73,6 +78,22 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             if (ok and max_k > 0) topk_k = @intCast(max_k);
         }
         const one_staged = n == 1 and cap > 1 and self.ranks != null and (picked or topk_k > 0) and @import("dflash.zig").overlapOptOn();
+        const has_prof = comptime @hasField(@TypeOf(self.*), "stage_prof");
+        var prof_ss: [round_streams]*lanes.Stream = undefined;
+        var vspan_opt: ?@import("dfly2_stage_prof.zig").GpuSpan = null;
+        if (has_prof) {
+            if (self.stage_prof) |sp| {
+                for (drafted[at..][0..n], 0..) |wi, i| {
+                    prof_ss[i] = wins[wi].stream;
+                    sp.beginVerifyWindow(wins[wi].stream, wins[wi].rows(), n, rows);
+                }
+                sp.setCurrentStreams(prof_ss[0..n]);
+                vspan_opt = sp.beginGpu(.verify, self.stream, .main);
+            }
+        }
+        defer if (has_prof) {
+            if (self.stage_prof) |sp| sp.clearCurrentStreams();
+        };
         if ((n == 1 and !one_staged) or cap <= 1) {
             // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
             for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
@@ -90,9 +111,16 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
                             extra.topk = topk_k;
                             try r.verify(@TypeOf(self.tri()), self.tri(), q, d, ids, extra);
                         } else unreachable;
-                    } else try self.ops().verify(q, d, ids);
+                    } else {
+                        var o = self.ops();
+                        if (comptime @hasField(@TypeOf(self.*), "dfly2")) {
+                            if (self.dfly2) |dr| o.dfly2 = dr.captureHook(ids.len, false);
+                        }
+                        try o.verify(q, d, ids);
+                    }
                 } else try self.ops().verify(q, d, ids);
                 try noteTaps(self, wins[wi].stream, ids.len, fed);
+                try lanes_dfly2.noteVerify(self, wins[wi].stream, 0, ids.len, ids.len, fed);
                 row0 += ids.len;
             }
         } else if (self.ranks) |r| {
@@ -108,10 +136,36 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
         } else {
             var feds: [round_streams]usize = undefined;
             for (seqs[0..n], 0..) |q, i| feds[i] = q.fed;
-            try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
-            for (drafted[at..][0..n], idss[0..n], feds[0..n]) |wi, ids, fed| try noteTaps(self, wins[wi].stream, ids.len, fed);
+            var o = self.ops();
+            const dfly2_vcap: usize = if (comptime @hasField(@TypeOf(self.*), "dfly2"))
+                (if (self.dfly2) |dr| dr.verify_cap else rows)
+            else
+                rows;
+            if (comptime @hasField(@TypeOf(self.*), "dfly2")) {
+                if (self.dfly2) |dr| o.dfly2 = dr.captureHook(dfly2_vcap, false);
+            }
+            try o.verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+            var row0: usize = 0;
+            for (drafted[at..][0..n], idss[0..n], feds[0..n]) |wi, ids, fed| {
+                try noteTaps(self, wins[wi].stream, ids.len, fed);
+                try lanes_dfly2.noteVerify(self, wins[wi].stream, row0, ids.len, dfly2_vcap, fed);
+                row0 += ids.len;
+            }
+        }
+        if (has_prof) {
+            if (self.stage_prof) |sp| {
+                if (vspan_opt) |*vspan| sp.endGpu(vspan, prof_ss[0..n]);
+                var any_best_queued = false;
+                for (ds[0..n]) |d| {
+                    if (d.best_queued) any_best_queued = true;
+                }
+                if (comptime @hasField(@TypeOf(self.*), "engine")) {
+                    sp.noteVerifyExec(prof_ss[0..n], self.engine.last_verify_exec, any_best_queued);
+                }
+            }
         }
         passLog(n, rows);
+        const draws_t0: u64 = if (has_prof and self.stage_prof != null) pipe_time.nowNs() else 0;
         if (picked) {
             var row0: usize = 0;
             for (drafted[at..][0..n]) |wi| {
@@ -149,6 +203,21 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             }
             try self.ops().drawsMany(self.logits.ptr, ds[0..n], sms[0..n], masks[0..n], outputs[0..n]);
         } else for (drafted[at..][0..n], ds[0..n]) |wi, d| try self.ops().draws(d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
+        if (has_prof) {
+            if (self.stage_prof) |sp| {
+                const draws_dt = pipe_time.nowNs() -| draws_t0;
+                sp.recordHostOnly(.verify_draws, prof_ss[0..n], draws_dt, false);
+            }
+        }
+        if (@import("dfly2_qsa_config.zig").committedLogitsPath() != null) {
+            if (comptime @hasField(@TypeOf(self.*), "dfly2")) {
+                for (drafted[at..][0..n]) |wi| {
+                    const l = try self.lane(wins[wi].stream);
+                    const nr = wins[wi].rows();
+                    @memcpy(l.dfly2_last_sampled[0..nr], out[wi].sampled[0..nr]);
+                }
+            }
+        }
         at += n;
     }
 }

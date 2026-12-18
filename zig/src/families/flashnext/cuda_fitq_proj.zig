@@ -385,6 +385,11 @@ pub const Kit = struct {
                 return kit.k.prompt(s, l.code, l.segs, l.nseg, l.blocks, r);
             }
             if (kit.k.promptCompactFits() and promptCompactOn()) {
+                if (fq.p5.rf.preSkOkForSms(l.blocks, l.k_most, r, kit.k.sms)) {
+                    const tp = if (kit.once) |tb| tb.ptr else 0;
+                    const tl = if (kit.once) |tb| tb.len else 0;
+                    if (try kit.k.p5k.rfk.launchPreSkW3(s, l.code, l.segs, l.nseg, l.blocks, r, tp, tl, l.k_most, 0)) return;
+                }
                 return kit.k.promptCompact(s, l.code, l.segs, l.nseg, l.blocks, r);
             }
             // Fallback for GPUs without 144 KiB opt-in shared memory: chunked decode in <= fq.verify_rows steps.
@@ -394,9 +399,9 @@ pub const Kit = struct {
         if (r > fq.decode_rows) return kit.decodeRows(s, &l, l.tab, r, false);
         const p5_skip_narrow = fq.p5.on() and (l.code == .t5 or l.code == .t6) and r <= 8;
         if (l.narrow and !p5_skip_narrow and r >= l.narrow_from) return kit.k.decodeNarrow(s, l.code, if (r > wide_rows) l.narrow_seg5 orelse l.narrow_seg else l.narrow_seg, r);
-        // Value-sum u4v path: FITQ 1.0 t5/t6 at 1-4 rows (5-8 rows take piped t5_p3_1 / t6_p_1) and t3p5/t4 at 1-8 rows
+        // Value-sum u4v path: t3p5/t4 at 1-8 rows; on >64-SM Blackwell, t5/t6 piped p_1/p3_1 is 2-3.6x faster than 4v at 1-4 rows.
         if (l.vs) |*vs| {
-            const use_vsum = ((l.code == .t4 or l.code == .t3p5) and r <= 8) or (l.code.fq10() and r <= 4);
+            const use_vsum = (l.code == .t4 or l.code == .t3p5) and r <= 8;
             if (use_vsum) return kit.k.decode4(s, l.code, kit.tabs.items[l.decodeTab(r)][0..l.nseg], r, vs[0..l.nseg]);
         }
         try kit.decodeRows(s, &l, l.decodeTab(r), r, l.short16);
@@ -439,13 +444,18 @@ pub const Kit = struct {
         defer side.deinit(gpa);
         for (calls) |c| try (if (c.side) &side else &main).append(gpa, c);
         var once_most: usize = 0;
-        kit.work = try kit.planRegion(gpa, d, main.items, &kit.x, &kit.rot_spread, &once_most);
-        if (side.items.len > 0) kit.sr.work = try kit.planRegion(gpa, d, side.items, &kit.sr.x, &kit.sr.rot_spread, &once_most);
-        if (kit.k.promptFits() and kit.cap >= once_rows and once_most > 0) kit.once = try cuda.DeviceBuffer.alloc(d, once_most);
+        var sk_once_most: usize = 0;
+        kit.work = try kit.planRegion(gpa, d, main.items, &kit.x, &kit.rot_spread, &once_most, &sk_once_most);
+        if (side.items.len > 0) kit.sr.work = try kit.planRegion(gpa, d, side.items, &kit.sr.x, &kit.sr.rot_spread, &once_most, &sk_once_most);
+        if (kit.k.promptFits() and kit.cap >= once_rows and once_most > 0) {
+            kit.once = try cuda.DeviceBuffer.alloc(d, once_most);
+        } else if (kit.k.promptCompactFits() and promptCompactOn() and kit.k.sms > 64 and sk_once_most > 0) {
+            kit.once = try cuda.DeviceBuffer.alloc(d, sk_once_most);
+        }
     }
 
     /// One region's work buffer for `calls`: producer rows (`x`), split-K sums, counters, the spread producer's slots
-    fn planRegion(kit: *Kit, gpa: std.mem.Allocator, d: *const cuda.Driver, calls: []const Call, x: *fq.Rows, rot_spread: *u64, once_most: *usize) !?cuda.DeviceBuffer {
+    fn planRegion(kit: *Kit, gpa: std.mem.Allocator, d: *const cuda.Driver, calls: []const Call, x: *fq.Rows, rot_spread: *u64, once_most: *usize, sk_once_most: *usize) !?cuda.DeviceBuffer {
         const cap = kit.cap;
         var k_most: u32 = 0;
         var acc_most: usize = 0;
@@ -490,7 +500,13 @@ pub const Kit = struct {
             const key: Key = .{ .w = c.ms[0].m.w, .out = c.outs[0] };
             if (kit.map.contains(key)) continue;
             const t = try kit.planCall(gpa, c, x.*, work, acc0, cnt0, nacc0, &seg_at);
-            for (t.l[0..t.count]) |l| once_most.* = @max(once_most.*, fq.host.onceBytes(l.blocks, l.k_most));
+            for (t.l[0..t.count]) |l| {
+                const ob = fq.host.onceBytes(l.blocks, l.k_most);
+                once_most.* = @max(once_most.*, ob);
+                if (l.code != .plain8 and l.blocks > 0 and l.blocks <= fq.p5.rf.pre_sk_max_tiles and l.k_most >= 2048) {
+                    sk_once_most.* = @max(sk_once_most.*, ob);
+                }
+            }
             try kit.map.put(gpa, key, t);
         }
         return work;

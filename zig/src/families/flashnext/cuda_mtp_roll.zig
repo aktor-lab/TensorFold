@@ -193,12 +193,24 @@ fn replayManyStaged(e: *prompt.Engine, s: *parts.Scratch, seqs: []const *prompt.
         try sd.fork.record(e.stream.*);
         try sd.stream.wait(sd.fork);
     }
+    var rspan_opt: ?@import("dfly2_stage_prof.zig").GpuSpan = null;
+    if (e.stage_prof) |sp| {
+        if (sp.currentSlice().len > 0) {
+            rspan_opt = sp.beginGpu(.accept_rollback, run_st, if (async_side) .side_rollback else .main);
+        }
+    }
     const pass: StagedReplay = .{ .e = e, .s = s, .st = run_st, .row_cap = row_cap, .nl = nl, .n_linear = n_linear, .heads = heads };
     if (window_graph.enabled()) {
         const key: window_graph.RollbackManyKey = .init(row_cap, nl, n_linear, heads.nk, heads.nv, @intFromPtr(&e.layers), s);
         try e.graphs.rollback_many.run(e.gpa, run_st, key, pass);
     } else {
         try pass.run();
+    }
+    if (e.stage_prof) |sp| {
+        if (rspan_opt) |*rspan| {
+            sp.endGpu(rspan, sp.currentSlice());
+            sp.noteRollbackKind(sp.currentSlice(), .gpu_replay);
+        }
     }
     if (async_side) {
         try s.side.?.join.record(run_st);
@@ -287,14 +299,34 @@ pub fn replayMany(e: anytype, s: anytype, seqs: anytype, ds: anytype, keeps: []c
 /// The replay of `keep` kept rows launched now, no graph and so no graph action (the batched replay's fallback: both
 pub fn replayEager(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
     try e.joinRollback();
-    return (Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep }).run();
+    var rspan_opt: ?@import("dfly2_stage_prof.zig").GpuSpan = null;
+    if (e.stage_prof) |sp| {
+        if (sp.currentSlice().len > 0) rspan_opt = sp.beginGpu(.accept_rollback, e.stream.*, .main);
+    }
+    try (Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep }).run();
+    if (e.stage_prof) |sp| {
+        if (rspan_opt) |*rspan| {
+            sp.endGpu(rspan, sp.currentSlice());
+            sp.noteRollbackKind(sp.currentSlice(), .gpu_replay);
+        }
+    }
 }
 
 /// The replay of `keep` kept rows; routes through staged async side-stream rollback when eligible, else ~146-launch graph.
 pub fn replay(e: *prompt.Engine, s: *parts.Scratch, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
     if (try replayManyStaged(e, s, &.{seq}, &.{d}, &.{keep})) return;
     try e.joinRollback();
-    return graphed(e, s, seq, d, keep, Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep });
+    var rspan_opt: ?@import("dfly2_stage_prof.zig").GpuSpan = null;
+    if (e.stage_prof) |sp| {
+        if (sp.currentSlice().len > 0) rspan_opt = sp.beginGpu(.accept_rollback, e.stream.*, .main);
+    }
+    try graphed(e, s, seq, d, keep, Replay{ .e = e, .st = e.stream.*, .s = s, .seq = seq, .d = d, .keep = keep });
+    if (e.stage_prof) |sp| {
+        if (rspan_opt) |*rspan| {
+            sp.endGpu(rspan, sp.currentSlice());
+            sp.noteRollbackKind(sp.currentSlice(), .gpu_replay);
+        }
+    }
 }
 
 const TreeReplay = struct {

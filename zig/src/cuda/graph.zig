@@ -18,6 +18,17 @@ pub fn beginCapture(stream: Stream, mode: abi.CaptureMode) Error!void {
     try stream.d.check(stream.d.api.cuStreamBeginCapture_v2(stream.handle, mode), "cuStreamBeginCapture");
 }
 
+/// Starts capturing `stream` directly into an existing `graph` (e.g., a conditional node body graph).
+pub fn beginCaptureToGraph(stream: Stream, graph: Graph, mode: abi.CaptureMode) Error!void {
+    const source = @import("copy_source.zig");
+    try source.captureBegin(stream, mode);
+    errdefer source.captureEnd(stream);
+    try stream.d.check(
+        stream.d.api.cuStreamBeginCaptureToGraph(stream.handle, graph.handle, null, null, 0, mode),
+        "cuStreamBeginCaptureToGraph",
+    );
+}
+
 /// Ends the capture; an invalidated capture returns an error and no graph.
 pub fn endCapture(stream: Stream) Error!Graph {
     const source = @import("copy_source.zig");
@@ -98,6 +109,47 @@ pub const Graph = struct {
         var n: usize = out.len;
         try self.d.check(self.d.api.cuGraphGetNodes(self.handle, out.ptr, &n), "cuGraphGetNodes");
         return out[0..@min(n, out.len)];
+    }
+
+    /// Adds a child graph node after `deps`.
+    pub fn addChildGraph(self: Graph, deps: []const Node, child: Graph) Error!Node {
+        var n: Node = null;
+        try self.d.check(
+            self.d.api.cuGraphAddChildGraphNode(&n, self.handle, if (deps.len > 0) deps.ptr else null, deps.len, child.handle),
+            "cuGraphAddChildGraphNode",
+        );
+        return n;
+    }
+
+    /// Creates a CUDA 12.4+/13.x conditional handle owned by `self` (default value applied on every launch).
+    pub fn createConditionalHandle(self: Graph, ctx: abi.Context, default_val: u32) Error!abi.GraphConditionalHandle {
+        var h: abi.GraphConditionalHandle = 0;
+        try self.d.check(
+            self.d.api.cuGraphConditionalHandleCreate(&h, self.handle, ctx, default_val, abi.graph_cond_assign_default),
+            "cuGraphConditionalHandleCreate",
+        );
+        return h;
+    }
+
+    /// Adds a conditional IF node after `deps`, returning the created node and its body graph (owned by `self`).
+    pub fn addConditionalIf(self: Graph, deps: []const Node, handle: abi.GraphConditionalHandle, ctx: abi.Context) Error!struct { node: Node, body: Graph } {
+        var params: abi.GraphNodeParams = .{
+            .type = abi.graph_node_type_conditional,
+            .conditional = .{
+                .handle = handle,
+                .type = abi.graph_cond_type_if,
+                .size = 1,
+                .ph_graph_out = null,
+                .ctx = ctx,
+            },
+        };
+        var n: Node = null;
+        try self.d.check(
+            self.d.api.cuGraphAddNode_v2(&n, self.handle, if (deps.len > 0) deps.ptr else null, null, deps.len, &params),
+            "cuGraphAddNode(conditional)",
+        );
+        const out_arr = params.conditional.ph_graph_out orelse return error.Invalid;
+        return .{ .node = n, .body = .{ .d = self.d, .handle = out_arr[0] } };
     }
 
     pub fn instantiate(self: Graph) Error!Exec {

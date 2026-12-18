@@ -476,7 +476,6 @@ pub fn hcReadout(g: *const Glue, s: cuda.Stream, code: cuda.fitq.Code, a: Readou
 fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: ReadoutArgs) !void {
     const rows: u32 = @intCast(a.rows);
     const n_tail: u32 = if (a.tail_w != 0) @intCast(a.tail_sk) else 0;
-    const dn_fn = if (g.sms <= 64) g.f.w8192_dn8_s8_mid else g.f.w8192_dn8_s8;
     // Kernel 1: prod2 (2 CTAs/row, 256t, 16 KiB SMEM, 0 bank conflicts, preloaded nscale)
     try cuda.launch.launch(g.f.w8192_prod2, .{
         .grid = .{ .x = 2 * rows },
@@ -484,13 +483,23 @@ fn hcReadoutW8192Pdl(g: *const Glue, s: cuda.Stream, args: *cuda.Args, a: Readou
         .shared = 16 * 1024,
         .pdl = true,
     }, s, args);
-    // Kernel 2: dn8 + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail (16 dn CTAs + n_tail, 512t, 64 KiB SMEM)
-    try cuda.launch.launch(dn_fn, .{
-        .grid = .{ .x = 16 + n_tail },
-        .block = .{ .x = 512 },
-        .shared = readout_w8192.pdl_dn_smem,
-        .pdl = true,
-    }, s, args);
+    // Kernel 2: dn + single-barrier act + SMEM up_rot256 + SMEM-preloaded tail
+    // On >64-SM GPUs (sm_120 RTX PRO 6000 / 5090), use 32-split dn8_s32 (64 dn CTAs + n_tail, 128t, 16 KiB SMEM, zero-atomic at rows=1).
+    if (g.sms <= 64) {
+        try cuda.launch.launch(g.f.w8192_dn8_s8_mid, .{
+            .grid = .{ .x = 16 + n_tail },
+            .block = .{ .x = 512 },
+            .shared = readout_w8192.pdl_dn_smem,
+            .pdl = true,
+        }, s, args);
+    } else {
+        try cuda.launch.launch(g.f.w8192_dn8_s32, .{
+            .grid = .{ .x = 64 + n_tail },
+            .block = .{ .x = 128 },
+            .shared = 16 * 1024,
+            .pdl = true,
+        }, s, args);
+    }
     // Kernel 3: up8 + fused mix + warp-shuffle xsm (64 CTAs, 128t, 16 KiB SMEM)
     try cuda.launch.launch(g.f.w8192_up8, .{
         .grid = .{ .x = 64 },

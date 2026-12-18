@@ -237,6 +237,9 @@ pub fn attnRows(self: anytype, lw: *const Layer, ai: usize, pa: u64, n: usize, a
             } else {
                 try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
             }
+            if (self.hooks.dfly2) |df2| {
+                try df2.onQsaRows(self.stream, ai, s.qids + sel * idw * 4, s.qnk + sel * 4, s.qspr + sel * 4, pos, self.pos0, r0, m, n);
+            }
             if (!fused) {
                 const chunks = cdiv(@min(ends, wt.dense_keys), 512);
                 try self.tri.attnChunks(at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);

@@ -162,6 +162,19 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64, gated: u64, xs: u64)
     var a: cuda.Args = .{};
     inline for (.{ scores, li, s.qids, s.qnk, s.qspr, cint(nb), cint(wt.index_idw), cint(wt.index_top), cint(wt.index_ratio) }) |v| a.add(v);
     try cuda.launch.launch(pass.k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, pass.stream, &a);
+    if (pass.hooks.dfly2) |df2| {
+        if (df2.graph_opt_in and df2.capture_lanes_fn != null) {
+            try df2.onQsaLanesDev(pass.stream, ai, s.qids, s.qnk, s.qspr, li, n, lanes_n);
+        } else {
+            var lr_buf: [lanes_n]usize = undefined;
+            var lp_buf: [lanes_n]usize = undefined;
+            for (pass.lanes, 0..) |l, i| {
+                lr_buf[i] = l.rows;
+                lp_buf[i] = l.pos;
+            }
+            try df2.onQsaLanes(pass.stream, ai, s.qids, s.qnk, s.qspr, lr_buf[0..pass.lanes.len], lp_buf[0..pass.lanes.len]);
+        }
+    }
     try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, lw.heads, launch_chunks);
     if (pass.tri.mergeGateGlue() == null) {
         try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, lw.heads);

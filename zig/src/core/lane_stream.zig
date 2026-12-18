@@ -83,7 +83,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
     } else null;
     job.stream = lanes.Stream.init(h.gpa, .{
-        .id = "request",
+        .id = job.streamLabel(r.request_id),
         .prompt = effective_prompt,
         .embedding = r.embedding,
         .readout = r.readout,

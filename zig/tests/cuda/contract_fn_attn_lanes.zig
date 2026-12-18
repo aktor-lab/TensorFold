@@ -24,12 +24,12 @@ const dense_keys = (top + 1) * ratio - 1;
 const nch = 5;
 const eps: f32 = 1e-6;
 const row_kv = kv_heads * head_dim;
-const max_lanes = 32;
+const max_lanes = 64; // fn_lanes::MAX in flashnext_attn_lanes.cuh
 
 /// Each lane's cached positions and the rows the round adds to it.
 pub const Lane = struct { len: usize, rows: usize };
 const sixteen: [16]Lane = @splat(.{ .len = 3000, .rows = 16 });
-const widest: [max_lanes]Lane = @splat(.{ .len = 700, .rows = 8 });
+const widest: [32]Lane = @splat(.{ .len = 700, .rows = 8 });
 const cases = [_][]const Lane{
     &.{ .{ .len = 0, .rows = 1 }, .{ .len = 3, .rows = 1 } }, // first keys
     &.{ .{ .len = 127, .rows = 16 }, .{ .len = 128, .rows = 16 }, .{ .len = 2040, .rows = 7 } }, // pooled blocks at edges
@@ -348,6 +348,7 @@ test "gate shapes keep two lanes and at most sixteen rows a lane" {
 }
 
 test "the lane table holds each row's lane and each lane's caches at their kernel offsets" {
+    try std.testing.expectEqual(@as(usize, max_lanes), flash.batch_state.attn_lanes);
     const tab = try std.testing.allocator.alignedAlloc(u8, .@"16", flash.batch_state.lanes_bytes);
     defer std.testing.allocator.free(tab);
     @memset(tab, 0);

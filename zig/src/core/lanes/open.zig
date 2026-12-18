@@ -137,7 +137,20 @@ pub fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed
     }
     var first_row: [1]LogRow = undefined;
     if (s.logprobs != null) first_row[0] = (try e.backend.firstRow(s)).forToken(value);
-    _ = try s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{});
+    const landed = try s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{});
+    if (e.backend.commit_observer != null) e.backend.noteCommit(.{
+        .stream = s,
+        .kind = .initial,
+        .turn_id = 0,
+        .participants = 1,
+        .start_index = @intCast(s.emitted().len - landed),
+        .emitted = @intCast(landed),
+        .verify_rows = 0,
+        .offered = 0,
+        .accepted_raw = 0,
+        .truncated = landed < 1,
+        .keep_expected = false,
+    });
     s.pending = value;
     if (s.finished) {
         // The host will not discard a finished stream if tracing fails.
@@ -312,7 +325,20 @@ fn openedDeferred(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !bo
     }
     var first_row: [1]LogRow = undefined;
     if (s.logprobs != null) first_row[0] = (try e.backend.firstRow(s)).forToken(value);
-    _ = try s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{});
+    const landed = try s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{});
+    if (e.backend.commit_observer != null) e.backend.noteCommit(.{
+        .stream = s,
+        .kind = .initial,
+        .turn_id = 0,
+        .participants = 1,
+        .start_index = @intCast(s.emitted().len - landed),
+        .emitted = @intCast(landed),
+        .verify_rows = 0,
+        .offered = 0,
+        .accepted_raw = 0,
+        .truncated = landed < 1,
+        .keep_expected = false,
+    });
     s.pending = value;
     s.dropHeld(e.gpa);
     s.next = .{ .count = 0 };
@@ -431,7 +457,20 @@ fn finishRegular(e: *Engine, r: be.DraftRequest, drawn: u64, feed: Feed) !void {
     }
     var first_row: [1]LogRow = undefined;
     if (s.logprobs != null) first_row[0] = (try e.backend.firstRow(s)).forToken(value);
-    _ = try s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{});
+    const landed = try s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{});
+    if (e.backend.commit_observer != null) e.backend.noteCommit(.{
+        .stream = s,
+        .kind = .initial,
+        .turn_id = 0,
+        .participants = 1,
+        .start_index = @intCast(s.emitted().len - landed),
+        .emitted = @intCast(landed),
+        .verify_rows = 0,
+        .offered = 0,
+        .accepted_raw = 0,
+        .truncated = landed < 1,
+        .keep_expected = false,
+    });
     s.pending = value;
     if (s.finished) {
         defer e.release(s);

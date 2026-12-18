@@ -596,3 +596,92 @@ test "Flint DFlash2 wrapper keeps the target's first-token logprobs" {
     try std.testing.expectEqualSlices(u32, want.ids[0..want.count], got.ids[0..got.count]);
     try std.testing.expectEqualSlices(f32, want.logprobs[0..want.count], got.logprobs[0..got.count]);
 }
+
+test "drafted backend forwards target commit_observer across initial and lone commits with null default no-op" {
+    const Spy = struct {
+        events: [4]be.CommitEvent = undefined,
+        count: usize = 0,
+        fn onCommit(ptr: *anyopaque, ev: be.CommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count < self.events.len) self.events[self.count] = ev;
+            self.count += 1;
+        }
+        fn observer(self: *@This()) be.CommitObserver {
+            return .{ .ptr = self, .on_commit = onCommit };
+        }
+    };
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9 };
+    const m = base();
+    var obs_emitted: std.ArrayList(u32) = .empty;
+    defer obs_emitted.deinit(gpa);
+    {
+        var target: fake.Fake = .{ .gpa = gpa };
+        defer target.deinit();
+        var head: FakeDrafter = .{ .facts_ = .{ .depth = 4, .step_ms = 0.5 } };
+        defer head.deinit();
+        var spy: Spy = .{};
+        var tb = target.backend();
+        tb.commit_observer = spy.observer();
+        var wrapped = try Drafted.init(gpa, tb, head.drafter());
+        defer wrapped.deinit();
+        const wb = wrapped.backend();
+        try std.testing.expect(wb.commit_observer != null);
+        try std.testing.expectEqual(@intFromPtr(&spy), @intFromPtr(wb.commit_observer.?.ptr));
+        var cfg = try Config.init(gpa, wrapped.facts(m), 16, 15);
+        defer cfg.deinit(gpa);
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, wb, clock.clock());
+        defer engine.deinit();
+        var s = try sm.Stream.init(gpa, .{ .id = "drafted-obs", .prompt = &prompt, .max_new = 16, .eos = &.{} });
+        defer s.deinit(gpa);
+        defer engine.discard(&s);
+
+        try engine.addStream(&s);
+        try std.testing.expectEqual(@as(usize, 1), spy.count);
+        try engine.step();
+        try std.testing.expectEqual(@as(usize, 2), spy.count);
+
+        const ev0 = spy.events[0];
+        try std.testing.expectEqual(&s, ev0.stream);
+        try std.testing.expectEqual(be.CommitKind.initial, ev0.kind);
+        try std.testing.expectEqual(@as(u64, 0), ev0.turn_id);
+        try std.testing.expectEqual(@as(u32, 1), ev0.emitted);
+        try std.testing.expectEqual(@as(u32, 0), ev0.offered);
+        try std.testing.expectEqual(@as(u32, 0), ev0.accepted_raw);
+
+        const ev1 = spy.events[1];
+        try std.testing.expectEqual(&s, ev1.stream);
+        try std.testing.expectEqual(be.CommitKind.lone, ev1.kind);
+        try std.testing.expectEqual(@as(u64, 1), ev1.turn_id);
+        try std.testing.expectEqual(@as(u64, 1), ev1.start_index);
+        try std.testing.expect(ev1.offered > 0);
+        try std.testing.expectEqual(@as(u32, @intCast(s.drafted)), ev1.offered);
+        try std.testing.expectEqual(@as(u32, @intCast(s.accepted)), ev1.accepted_raw);
+        try std.testing.expectEqual(ev1.accepted_raw + 1, ev1.emitted);
+        try std.testing.expectEqual(ev1.offered + 1, ev1.verify_rows);
+        try std.testing.expectEqual(ev1.accepted_raw < ev1.offered, ev1.keep_expected);
+        try std.testing.expectEqual(@as(usize, 1 + ev1.emitted), s.emitted().len);
+        try obs_emitted.appendSlice(gpa, s.emitted());
+    }
+    {
+        var target: fake.Fake = .{ .gpa = gpa };
+        defer target.deinit();
+        var head: FakeDrafter = .{ .facts_ = .{ .depth = 4, .step_ms = 0.5 } };
+        defer head.deinit();
+        var wrapped = try Drafted.init(gpa, target.backend(), head.drafter());
+        defer wrapped.deinit();
+        try std.testing.expect(wrapped.backend().commit_observer == null);
+        var cfg = try Config.init(gpa, wrapped.facts(m), 16, 15);
+        defer cfg.deinit(gpa);
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, wrapped.backend(), clock.clock());
+        defer engine.deinit();
+        var s = try sm.Stream.init(gpa, .{ .id = "drafted-null", .prompt = &prompt, .max_new = 16, .eos = &.{} });
+        defer s.deinit(gpa);
+        defer engine.discard(&s);
+
+        try engine.addStream(&s);
+        try engine.step();
+        try std.testing.expectEqualSlices(u32, obs_emitted.items, s.emitted());
+    }
+}

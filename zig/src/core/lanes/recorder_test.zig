@@ -338,3 +338,90 @@ test "recorder: draft capacity keeps the inner context and optional capability" 
         if (enabled) try std.testing.expectEqual(@as(u32, 15), backend.vtable.draft_capacity.?(backend.ptr, &stream));
     }
 }
+
+test "recorded backend forwards commit_observer across initial and lone commits with null default no-op" {
+    const be = @import("backend.zig");
+    const Spy = struct {
+        events: [4]be.CommitEvent = undefined,
+        count: usize = 0,
+        fn onCommit(ptr: *anyopaque, ev: be.CommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count < self.events.len) self.events[self.count] = ev;
+            self.count += 1;
+        }
+        fn observer(self: *@This()) be.CommitObserver {
+            return .{ .ptr = self, .on_commit = onCommit };
+        }
+    };
+    const prompt = [_]u32{ 3, 1, 4, 1 };
+    const m: Model = .{ .exact_width = 8, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 7, .hidden_rows = true };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [64]u8 = undefined;
+    var recorder = try rec.Recorder.init(gpa, io, try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0), &.{1});
+    defer recorder.deinit();
+
+    var obs_tokens: [3]u32 = undefined;
+    {
+        var target: fake.Fake = .{ .gpa = gpa, .head_accepts = 1 };
+        defer target.deinit();
+        var spy: Spy = .{};
+        var inner = target.backend();
+        inner.commit_observer = spy.observer();
+        var recorded = try rec.Recorded.init(inner, &recorder);
+        const rb = recorded.backend();
+        try std.testing.expect(rb.commit_observer != null);
+        try std.testing.expectEqual(@intFromPtr(&spy), @intFromPtr(rb.commit_observer.?.ptr));
+        var cfg = try Config.init(gpa, m, 8, 7);
+        defer cfg.deinit(gpa);
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, rb, clock.clock());
+        defer engine.deinit();
+        var s = try sm.Stream.init(gpa, .{ .id = "rec-obs", .prompt = &prompt, .max_new = 16, .eos = &.{} });
+        defer s.deinit(gpa);
+        defer engine.discard(&s);
+
+        try engine.addStream(&s);
+        try std.testing.expectEqual(@as(usize, 1), spy.count);
+        try engine.step();
+        try std.testing.expectEqual(@as(usize, 2), spy.count);
+
+        const ev0 = spy.events[0];
+        try std.testing.expectEqual(&s, ev0.stream);
+        try std.testing.expectEqual(be.CommitKind.initial, ev0.kind);
+        try std.testing.expectEqual(@as(u64, 0), ev0.turn_id);
+        try std.testing.expectEqual(@as(u32, 1), ev0.emitted);
+        try std.testing.expectEqual(@as(u32, 0), ev0.offered);
+        try std.testing.expectEqual(@as(u32, 0), ev0.accepted_raw);
+
+        const ev1 = spy.events[1];
+        try std.testing.expectEqual(&s, ev1.stream);
+        try std.testing.expectEqual(be.CommitKind.lone, ev1.kind);
+        try std.testing.expectEqual(@as(u64, 1), ev1.turn_id);
+        try std.testing.expectEqual(@as(u64, 1), ev1.start_index);
+        try std.testing.expectEqual(@as(u32, 2), ev1.emitted);
+        try std.testing.expectEqual(@as(u32, 3), ev1.verify_rows);
+        try std.testing.expectEqual(@as(u32, 2), ev1.offered);
+        try std.testing.expectEqual(@as(u32, 1), ev1.accepted_raw);
+        try std.testing.expect(ev1.keep_expected);
+        @memcpy(&obs_tokens, s.emitted()[0..3]);
+    }
+    {
+        var target: fake.Fake = .{ .gpa = gpa, .head_accepts = 1 };
+        defer target.deinit();
+        var recorded = try rec.Recorded.init(target.backend(), &recorder);
+        try std.testing.expect(recorded.backend().commit_observer == null);
+        var cfg = try Config.init(gpa, m, 8, 7);
+        defer cfg.deinit(gpa);
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, recorded.backend(), clock.clock());
+        defer engine.deinit();
+        var s = try sm.Stream.init(gpa, .{ .id = "rec-null", .prompt = &prompt, .max_new = 16, .eos = &.{} });
+        defer s.deinit(gpa);
+        defer engine.discard(&s);
+
+        try engine.addStream(&s);
+        try engine.step();
+        try std.testing.expectEqualSlices(u32, &obs_tokens, s.emitted());
+    }
+}

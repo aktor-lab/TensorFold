@@ -50,6 +50,9 @@ pub const Engine = struct {
     alone: bool = true, // this step has one live stream: its copies may take their ramp
     lone_kept: [2][lone_costs.bands]?lone_costs.Kept = @splat(@splat(null)), // the newest lone calibrations, greedy then sampled, a band each
     steps: u64 = 0,
+    turn_id: u64 = 0,
+    turn_kind: be.CommitKind = .lone,
+    turn_participants: u32 = 1,
     grammar_round: @import("grammar_time.zig").Round = .{},
     grammar_workers: @import("grammar_parallel.zig").State = .{},
     arena: std.heap.ArenaAllocator, // a round's temporaries
@@ -137,13 +140,20 @@ pub const Engine = struct {
         const a = e.arena.allocator();
         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
         e.steps += 1;
+        e.turn_id += 1;
         var live: std.ArrayList(*Stream) = .empty;
         for (e.live.items) |s| {
             if (!s.finished and !s.paused) try live.append(a, s);
         }
         if (live.items.len > 1 and e.cfg.family_streams) {
             // a shared round is synchronous: a stream that ran a step ahead lands its queued token first
-            for (live.items) |s| if (s.inflight != null) try e.landInflight(s);
+            var landed_any = false;
+            for (live.items) |s| if (s.inflight != null) {
+                e.turn_kind = .land_inflight;
+                e.turn_participants = 1;
+                try e.landInflight(s);
+                landed_any = true;
+            };
             var kept: usize = 0;
             for (live.items) |s| {
                 if (s.finished) continue;
@@ -151,6 +161,7 @@ pub const Engine = struct {
                 kept += 1;
             }
             live.shrinkRetainingCapacity(kept);
+            if (landed_any and live.items.len > 0) e.turn_id += 1;
         }
         e.alone = live.items.len == 1;
         if (!e.alone) for (live.items) |s| {
@@ -160,11 +171,15 @@ pub const Engine = struct {
             const chosen = try e.takeTurns(live.items);
             e.shared_rounds += 1;
             for (chosen) |s| s.served = e.shared_rounds;
+            e.turn_kind = .shared;
+            e.turn_participants = @intCast(chosen.len);
             try e.roundStreams(chosen);
         } else {
             for (live.items) |s| {
                 // logprobs and grammars take verify windows: rows' logits are read, or bits made, before a forward
                 const windowed = (e.cfg.family_mtp and s.drafts) or !e.cfg.pipelined or s.logprobs != null or s.grammar != null;
+                e.turn_kind = if (windowed) .lone else .pipelined;
+                e.turn_participants = 1;
                 const r = if (windowed) try e.familyRound(s, null) else try e.pipelinedRound(s);
                 s.min_rows = if (s.min_rows == 0) r.rows else @min(s.min_rows, r.rows);
             }
@@ -382,6 +397,19 @@ pub const Engine = struct {
         // a finished reply keeps rows its landed tokens came from; the last end token is never fed
         if (s.finished and got.len < path.len) path = path[0..@max(1, got.len)];
         const keep = path.len;
+        if (e.backend.commit_observer != null) e.backend.noteCommit(.{
+            .stream = s,
+            .kind = e.turn_kind,
+            .turn_id = e.turn_id,
+            .participants = e.turn_participants,
+            .start_index = @intCast(s.emitted().len - landed),
+            .emitted = @intCast(landed),
+            .verify_rows = @intCast(rows),
+            .offered = @intCast(if (rows > 0) rows - 1 else 0),
+            .accepted_raw = @intCast(if (keep > 0) keep - 1 else 0),
+            .truncated = landed < committed.items.len,
+            .keep_expected = (e.turn_kind == .shared) or (keep < rows) or (p.parents != null) or e.backend.keep_full_lone,
+        });
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];
         const chain = accept.isChain(parents);
@@ -490,6 +518,19 @@ pub const Engine = struct {
         }
         s.rounds += 1;
         const landed = try s.commit(e.gpa, &.{token}, &.{});
+        if (e.backend.commit_observer != null) e.backend.noteCommit(.{
+            .stream = s,
+            .kind = .pipelined,
+            .turn_id = e.turn_id,
+            .participants = 1,
+            .start_index = @intCast(s.emitted().len - landed),
+            .emitted = @intCast(landed),
+            .verify_rows = 1,
+            .offered = 0,
+            .accepted_raw = 0,
+            .truncated = landed < 1,
+            .keep_expected = false,
+        });
         s.pending = token;
         if (s.recall) |r| r.noteHead(1); // a step lands one token: the bar a copy must beat
         if (e.cfg.root_copies) s.root_copy_miss = false;
@@ -509,6 +550,19 @@ pub const Engine = struct {
         const token = try e.readFeed(current);
         s.rounds += 1;
         const landed = try s.commit(e.gpa, &.{token}, &.{});
+        if (e.backend.commit_observer != null) e.backend.noteCommit(.{
+            .stream = s,
+            .kind = .land_inflight,
+            .turn_id = e.turn_id,
+            .participants = 1,
+            .start_index = @intCast(s.emitted().len - landed),
+            .emitted = @intCast(landed),
+            .verify_rows = 1,
+            .offered = 0,
+            .accepted_raw = 0,
+            .truncated = landed < 1,
+            .keep_expected = false,
+        });
         s.pending = token;
         s.mode = .verify;
         try trail.event(e, &.{ f("ev", str("land")), f("stream", str(s.id)), f("got", .{ .u32s = s.emitted()[s.emitted().len - landed ..] }) });

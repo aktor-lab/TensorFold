@@ -167,6 +167,12 @@ pub const Engine = struct {
     round_ids: ?round_argmax.Ids = null,
     /// Staged rollback running asynchronously on `batch_s.side.stream`; joined before any next stream pass.
     rollback_pending: bool = false,
+    /// Optional default-off per-window stage profiler (null when `TF_DFLY2_STAGE_PROF_PATH` is unset).
+    stage_prof: ?*@import("dfly2_stage_prof.zig").Profiler = null,
+    /// Exact execution mode & reason of the most recent verify / decode round pass.
+    last_verify_exec: @import("dfly2_stage_prof.zig").VerifyExec = .{},
+    /// Monotonic zero-sync verify graph proof counters (active in both timers-off and events modes).
+    verify_proof: @import("dfly2_stage_prof.zig").VerifyGraphProof = .{},
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
     }
@@ -197,6 +203,9 @@ pub const Engine = struct {
         e.device_argmax = round_argmax.on();
         e.round_ids = null;
         e.rollback_pending = false;
+        e.stage_prof = null;
+        e.last_verify_exec = .{};
+        e.verify_proof = .{};
         e.fitq_offload = false;
         e.ngram_dev = null;
         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
@@ -466,7 +475,14 @@ pub const Engine = struct {
     pub fn complete(e: *Engine) !void {
         try e.joinRollback();
         if (e.collective) |c| return c.finish(e.stream.*);
-        try e.stream.synchronize();
+        if (e.stage_prof) |sp| {
+            const t0 = @import("cuda_fitq_pipe.zig").nowNs();
+            try e.stream.synchronize();
+            const dt = @import("cuda_fitq_pipe.zig").nowNs() -| t0;
+            if (sp.currentSlice().len > 0) sp.recordHostOnly(.host_sync, sp.currentSlice(), dt, true);
+        } else {
+            try e.stream.synchronize();
+        }
         if (e.tp2) |t| try t.check();
     }
 

@@ -51,3 +51,27 @@ extern "C" __global__ void __launch_bounds__(1024) tf_fitq_rot_multi_512_8(const
     tf_fitq::fitq_pdl_launch();
     tf_fitq::rot_row<8, 512>(blockIdx.x, threadIdx.x, blockDim.x, tf_fitq::fitq_pdl_dep(m.in[k]), m.ldi, m.d, m.isign[k], nullptr, 0, m.xq[k], m.ldq, m.xamax[k], m.xsum[k]);
 }
+
+struct RotPairMulti4096 {
+    const uint16_t* in_lo;
+    const uint16_t* in_hi;
+    const uint32_t* isign[3];
+    int8_t* xq[3];
+    float* xamax[3];
+    int* xsum[3];
+    int n, ld_lo, ld_hi, ldq;
+};
+
+// Split-input multi-sign rot_4096_32 producer: reads [in_lo[row], in_hi[row]] (2048 + 2048 bf16)
+// directly for up to 3 distinct sign vectors in one launch (blockIdx.y = slot [0..m.n), blockIdx.x = row).
+extern "C" __global__ void __launch_bounds__(128) tf_fitq_rot_pair_multi_4096_32(const __grid_constant__ RotPairMulti4096 m) {
+    const int k = blockIdx.y;
+    if (k >= m.n) return;
+    tf_fitq::fitq_pdl_wait();
+    tf_fitq::fitq_pdl_launch();
+    tf_fitq::rot_row_pair_4096_32(
+        blockIdx.x, threadIdx.x,
+        tf_fitq::fitq_pdl_dep(m.in_lo), m.ld_lo,
+        tf_fitq::fitq_pdl_dep(m.in_hi), m.ld_hi,
+        m.isign[k], m.xq[k], m.ldq, m.xamax[k], m.xsum[k]);
+}

@@ -38,6 +38,8 @@ pub const tile_kernels = @import("cuda_tile_kernels.zig");
 /// The prompt tiles' launches, the fused BF16 read-out's among them, which flashnext-readout-fused compares.
 pub const tiles = @import("cuda_tiles.zig");
 pub const readout_fused = @import("readout_fused.zig");
+pub const dfly2_fitq = @import("dfly2_qsa_fitq.zig");
+pub const dfly2_hc_fusion = @import("dfly2_qsa_hc_fusion.zig");
 pub const gdn = @import("cuda_gdn.zig");
 pub const mlp = @import("cuda_mlp.zig");
 pub const moe = @import("cuda_moe.zig");

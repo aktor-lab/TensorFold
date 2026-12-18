@@ -49,6 +49,10 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
     " [--compact-memory COMPACT_MEMORY] [--slide] [--slide-graph SLIDE_GRAPH] [--slide-drift-gate] [--parallel PARALLEL]" ++
     " [--cortheon] [--execution-witness] [--no-update-check] [--backend {auto,mlx,cuda}] [--device DEVICE]" ++
     " [--segments SEGMENTS] model\n";
+const drafter_help = if (@import("builtin").os.tag == .linux)
+    "drafter note: --drafter accepts mtp, off, dflash2, a repo ID, or a local directory (a directory with DFly2QSADraftModel config.json enables opt-in BF16 dfly2-qsa on single-GPU qwen4_moe)\n"
+else
+    "";
 const not_lanes = "--recall drafts from a record in the lane engine's rounds, " ++
     "which this model's engine does not run: serve it without --recall, --recall-dir, " ++
     "--recall-gib or --recall-read-only";
@@ -93,6 +97,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (argv.len >= 3 and std.mem.eql(u8, argv[1], "serve")) {
         for (argv[2..]) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try std.Io.File.stdout().writeStreamingAll(io, usage_line);
+            if (drafter_help.len > 0) try std.Io.File.stdout().writeStreamingAll(io, drafter_help);
             return 0;
         };
     }

@@ -102,9 +102,9 @@ pub fn dropSlot(self: anytype, l: anytype) void {
     l.slot = null;
 }
 
-/// The rows a drafting lane's window buffers hold streams for: a prompt chunk's for the MTP head, a window's with DFlas
+/// The rows a drafting lane's window buffers hold streams for: a prompt chunk's for the MTP head, a window's with DFlash2 or DFly2-QSA.
 pub fn draftRows(self: anytype) usize {
-    return if (self.dflash != null) mtp.bufferRows() else self.engine.chunk;
+    return if (self.dflash != null or self.dfly2 != null) mtp.bufferRows() else self.engine.chunk;
 }
 
 /// Prompt rows [at, stop): with DFlash2 the pass taps its rows into the drafter's context (no head pass), else the

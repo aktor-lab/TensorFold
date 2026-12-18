@@ -96,6 +96,7 @@ pub const Kernels = struct {
     rot_fns: [rot_blocks][4]?Function,
     rot_spread_fns: [2]Function,
     rot_multi_256_fn: Function,
+    rot_pair_multi_4096_fn: Function,
     dec_fns: [codes.len][5][2]Function,
     dec_grid: [codes.len][5][2]u32,
     dec64_fns: [codes.len][2]Function,
@@ -259,6 +260,9 @@ pub const Kernels = struct {
             k.rot_spread_fns[i] = try k.rot_mod.function(std.fmt.comptimePrint("tf_fitq_rot_spread_{d}_8", .{bs}));
         }
         k.rot_multi_256_fn = try k.rot_mod.function("tf_fitq_rot_multi_256_8");
+        k.rot_pair_multi_4096_fn = try k.rot_mod.function("tf_fitq_rot_pair_multi_4096_32");
+        const pair_static: u32 = @intCast(@max(try k.rot_pair_multi_4096_fn.attribute(.shared_size_bytes), 0));
+        k.rot_static_max = @max(k.rot_static_max, pair_static);
         k.p5k = try p5.Kernels.load(d, k.dec_mod, k.pre_mod, k.rot_mod, k.sms, k.smem_optin, k.pdl);
         return k;
     }
@@ -321,6 +325,33 @@ pub const Kernels = struct {
         var a: launch.Args = .{};
         a.add(m);
         try launch.launch(k.rot_multi_256_fn, .{ .grid = .{ .x = rows, .y = @intCast(m.n), .z = 1 }, .block = .{ .x = host.rotThreads(d, 8) }, .pdl = k.pdl }, s, &a);
+    }
+
+    /// Produce 1..3 separately signed rot_4096_32 activation slots directly from split [in_lo(2048), in_hi(2048)] bf16 inputs.
+    pub fn producePairMulti4096(k: *const Kernels, s: Stream, m: host.RotPairMulti4096, rows: u32) !void {
+        if (rows == 0) return;
+        if (m.n <= 0 or m.n > 3) return error.FitqShape;
+        if (m.in_lo == 0 or m.in_lo % 16 != 0 or m.in_hi == 0 or m.in_hi % 16 != 0) return error.FitqShape;
+        if (m.ld_lo < 2048 or @mod(m.ld_lo, 8) != 0 or m.ld_hi < 2048 or @mod(m.ld_hi, 8) != 0) return error.FitqShape;
+        if (m.ldq < @as(i32, @intCast(host.rowPitch(4096))) or @mod(m.ldq, 16) != 0) return error.FitqShape;
+        const slots: usize = @intCast(m.n);
+        for (0..slots) |i| {
+            if (m.isign[i] == 0 or m.isign[i] % 4 != 0) return error.FitqShape;
+            if (m.xq[i] == 0 or m.xq[i] % 16 != 0) return error.FitqShape;
+            if (m.xamax[i] == 0 or m.xamax[i] % 4 != 0) return error.FitqShape;
+            if (m.xsum[i] == 0 or m.xsum[i] % 4 != 0) return error.FitqShape;
+        }
+        const shared = host.rotShared(4096, 4096, 32);
+        if (shared + k.rot_static_max > k.smem_optin) return error.FitqShape;
+        var a: launch.Args = .{};
+        a.add(m);
+        const cfg: launch.Config = .{
+            .grid = .{ .x = rows, .y = @intCast(slots), .z = 1 },
+            .block = .{ .x = host.rotThreads(4096, 32) },
+            .shared = shared,
+            .pdl = k.pdl,
+        };
+        try launch.launch(k.rot_pair_multi_4096_fn, cfg, s, &a);
     }
 
     pub fn splitShape(k: *const Kernels, code: Code, ntx: u32) struct { slots: u32, min_kts: u32 } {

@@ -212,6 +212,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter
     .{ .name = "flashnext_dflash", .src = "glm_dflash", .flags = &.{ "-O3", "-DDF_D=2560" } }, // Flash-Next DFlash2 drafter
     .{ .name = "qwen4_moe_dflash", .src = "glm_dflash", .flags = &.{ "-O3", "-DDF_D=2048", "-DDF_CAUSAL_8_TO_1" } },
+    .{ .name = "qwen4_moe_dfly2", .src = "flashnext_dfly2", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "torch_argmax", .src = "torch_ops/argmax", .flags = torch_ops },
     .{ .name = "torch_topk", .src = "torch_ops/topk", .flags = torch_ops },
     .{ .name = "torch_pointwise", .src = "torch_ops/pointwise", .flags = torch_ops },

@@ -72,6 +72,31 @@ pub fn round(e: anytype, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: 
         const a = try lockstep.pick(e.lockstep, .round, g, .{});
         try e.lockGo();
         graphed = try g.apply(a, e.stream.*, chunk);
+        if (comptime @hasField(std.meta.Child(@TypeOf(e)), "last_verify_exec")) {
+            if (graphed) {
+                e.last_verify_exec = switch (a.op) {
+                    .replay => .{ .mode = .graph_replay, .reason = "round_graph_cache_hit_replay" },
+                    .capture => .{ .mode = .graph_capture, .reason = "round_graph_captured_and_launched" },
+                    .update => .{ .mode = .graph_update, .reason = "round_graph_updated_and_launched" },
+                    .eager => .{ .mode = .graph_replay, .reason = "round_graph_applied" },
+                };
+            } else {
+                e.last_verify_exec = if (a.op == .eager)
+                    .{ .mode = .eager, .reason = "round_graph_warmup_eager" }
+                else
+                    .{ .mode = .fallback, .reason = "round_graph_capture_failed_fallback_eager" };
+            }
+        }
+    } else if (comptime @hasField(std.meta.Child(@TypeOf(e)), "last_verify_exec")) {
+        const reason: []const u8 = if (!named)
+            "seq_gen_zero_ungraphable"
+        else if (has_media)
+            "media_present"
+        else if (!e.roundGraphs())
+            "round_graph_disabled_or_uncapturable"
+        else
+            "offload_disables_round_graph";
+        e.last_verify_exec = .{ .mode = .eager, .reason = reason };
     }
     try e.lockGo();
     if (!graphed) try p.chunk(ids, 0, null);

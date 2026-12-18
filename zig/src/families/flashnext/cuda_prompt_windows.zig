@@ -11,15 +11,74 @@ const lockstep = @import("cuda_lockstep.zig");
 const Engine = prompt.Engine;
 const Seq = prompt.Seq;
 
+/// Re-export DFly2-QSA window graph eligibility check from `cuda_window_graph.zig`.
+pub const dfly2WindowGraphBlockReason = window_graph.dfly2WindowGraphBlockReason;
+
 /// A drafted window as a graph (one chunk, scores left on the device, no media or adds); true once run. At two ranks
 pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *Seq, ids: []const u32, hooks: batch.Hooks) !bool {
-    if (!window_graph.enabled() or hooks.logits != .all or hooks.host_logits or hooks.moe_add != null) return false;
-    if (ids.len > @import("cuda_mtp.zig").wide_rows or ids.len > p.s.cap or !e.graphable() or !e.offloadCanGraph(ids.len) or seq.media != null or p.m.pocket != null) return false;
+    const is_dfly2 = hooks.dfly2 != null;
+    if (!window_graph.enabled()) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "window_graph_env_disabled" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (hooks.logits != .all) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "logits_not_all" };
+        if (is_dfly2 and !hooks.prompt) e.verify_proof.observe(e.last_verify_exec, true, false);
+        return false;
+    }
+    if (hooks.host_logits) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "host_logits_requested" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (hooks.moe_add != null) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "moe_add_present" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (dfly2WindowGraphBlockReason(hooks, ids.len, @import("cuda_batch_state.zig").att_rows)) |reason| {
+        e.last_verify_exec = .{ .mode = .eager, .reason = reason };
+        e.verify_proof.observe(e.last_verify_exec, true, false);
+        return false;
+    }
+    if (ids.len > @import("cuda_mtp.zig").wide_rows or ids.len > p.s.cap) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "rows_exceed_window_graph_cap" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (!e.graphable()) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "engine_not_graphable" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (!e.offloadCanGraph(ids.len)) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "offload_disables_window_graph" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (seq.media != null) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "media_present" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (p.m.pocket != null) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "pocket_present" };
+        e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
+        return false;
+    }
+    if (is_dfly2 and p.s.pos == 0) {
+        e.last_verify_exec = .{ .mode = .eager, .reason = "dfly2_graph_blocked_null_pos_dev" };
+        e.verify_proof.observe(e.last_verify_exec, true, false);
+        return false;
+    }
     const key = window_graph.Key.init(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks);
     const a = try lockstep.pick(e.lockstep, .window, &e.graphs.window, .{ e.gpa, key });
     try e.lockGo();
     try window_graph.stageWindow(p, ids, seq.fed);
     try e.graphs.window.apply(e.gpa, e.stream.*, a, key, window_graph.Chunk(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
+    e.last_verify_exec = e.graphs.window.last_exec;
+    e.verify_proof.observe(e.last_verify_exec, is_dfly2, false);
     seq.fed += ids.len;
     return true;
 }
@@ -50,6 +109,11 @@ pub fn windowsHead(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
 
 /// `shared_rows` is the writable row count common to the logits and DFlash2 tap slabs at their current offsets.
 pub fn windowsHeadBounded(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps, picks: ?[]u32, pick: bool, topk_k: u16, download_topk: bool, shared_rows: usize) !void {
+    return windowsHeadBoundedDfly2(e, Tri, tri, wins, out, taps, null, picks, pick, topk_k, download_topk, shared_rows);
+}
+
+/// `windowsHeadBounded` with optional read-only DFly2-QSA upper-five QSA index + final hidden capture hook.
+pub fn windowsHeadBoundedDfly2(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps, dfly2: ?@import("dfly2_qsa_capture.zig").CaptureHook, picks: ?[]u32, pick: bool, topk_k: u16, download_topk: bool, shared_rows: usize) !void {
     if (wins.len == 0) return error.UnexpectedTensor;
     try e.joinRollback();
     const tp2 = @import("cuda_tp2.zig");
@@ -73,8 +137,10 @@ pub fn windowsHeadBounded(e: *Engine, comptime Tri: type, tri: Tri, wins: []cons
     const use_stack = overlap and wins.len <= 32 and total <= mtp_rows;
     const graph = overlap and window_graph.enabled() and e.graphable() and e.ngram_dev != null;
     const tp2_pad = graph and e.tp2 != null and pick and topk_k == 0 and total <= mtp_rows and wins.len <= gdn_lanes.gdn_lanes_max;
-    const tp1_limit = @min(shared_rows, e.chunk, @import("cuda_mtp.zig").base_rows);
-    const tp1_pad = graph and !e.graphs.shared.off and !e.ranked() and e.heads.eql(.qwen4_moe) and taps != null and
+    const att_cap = @import("cuda_batch_state.zig").att_rows;
+    const dfly2_lanes_graph_ok = dfly2 != null and window_graph.dfly2SharedGraphBlockReason(dfly2, total, att_cap) == null;
+    const tp1_limit = @min(shared_rows, e.chunk, if (dfly2 != null) @import("dfly2_qsa.zig").VERIFY_CAP else @import("cuda_mtp.zig").base_rows);
+    const tp1_pad = graph and !e.graphs.shared.off and !e.ranked() and e.heads.eql(.qwen4_moe) and (taps != null or dfly2_lanes_graph_ok) and
         wins.len >= 2 and wins.len <= gdn_lanes.gdn_lanes_max and total <= tp1_limit;
     const padded_cap = if (tp1_pad)
         bucketVerifyRows(total, tp1_limit)
@@ -119,14 +185,16 @@ pub fn windowsHeadBounded(e: *Engine, comptime Tri: type, tri: Tri, wins: []cons
         .m = if (reads == .none) e.shipped() else e.model(),
         .seq = lanes[0].seq,
         .lanes = lanes,
-        .hooks = .{ .logits = .all, .logits_out = out, .taps = taps, .head_pick = head_pick, .head_topk_buf = head_topk_buf, .head_topk_k = topk_k },
+        .hooks = .{ .logits = .all, .logits_out = out, .taps = taps, .dfly2 = dfly2, .head_pick = head_pick, .head_topk_buf = head_topk_buf, .head_topk_k = topk_k },
     };
     const media = for (wins) |w| {
         if (w.seq.media != null) break true;
     } else false;
-    if (window_graph.enabled() and p.m.pocket == null and e.graphable() and e.offloadCanGraph(padded_cap) and !media) {
+    const dfly2_block = window_graph.dfly2SharedGraphBlockReason(dfly2, padded_cap, att_cap);
+    const attn = @import("cuda_batch_lanes.zig").useAttn(&p, padded_cap);
+    const dfly2_shared_ok = dfly2 == null or (dfly2_block == null and attn);
+    if (dfly2_shared_ok and window_graph.enabled() and p.m.pocket == null and e.graphable() and e.offloadCanGraph(padded_cap) and !media) {
         // staged, then the pass as a graph (at two ranks: rank 0's action; device-staged tables enable high replay)
-        const attn = @import("cuda_batch_lanes.zig").useAttn(&p, padded_cap);
         const staged = attn and (tp1_pad or head_pick != 0 or topk_k != 0) and
             gdn_lanes.canStage(lanes, s, p.m, false, tp1_pad) and
             for (lanes) |l| {
@@ -141,12 +209,14 @@ pub fn windowsHeadBounded(e: *Engine, comptime Tri: type, tri: Tri, wins: []cons
             @memset(ids_s[total..padded_cap], 0);
             break :blk ids_s[0..padded_cap];
         } else ids;
-        var key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, if (taps) |t| t.out else 0, head_pick, head_topk_buf, topk_k, attn, staged);
+        var key = window_graph.SharedKey.initDfly2(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, if (taps) |t| t.out else 0, dfly2, head_pick, head_topk_buf, topk_k, attn, staged);
         if (staged) key.rows = @intCast(run_ids.len);
         const a = try lockstep.pick(e.lockstep, .shared, &e.graphs.shared, .{ e.gpa, key });
         try e.lockGo();
         try window_graph.stageWindow(&p, run_ids, 0);
         try e.graphs.shared.apply(e.gpa, e.stream.*, a, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = run_ids, .pos0 = 0 });
+        e.last_verify_exec = e.graphs.shared.last_exec;
+        e.verify_proof.observe(e.last_verify_exec, dfly2 != null, true);
         if (p.stage_tp1_verify) {
             at = 0;
             for (wins) |w| {
@@ -155,6 +225,24 @@ pub fn windowsHeadBounded(e: *Engine, comptime Tri: type, tri: Tri, wins: []cons
             }
         }
     } else {
+        const reason: []const u8 = if (dfly2_block) |blk_r|
+            blk_r
+        else if (dfly2 != null and !attn)
+            "dfly2_shared_graph_blocked_no_attn_lanes"
+        else if (!window_graph.enabled())
+            "window_graph_env_disabled"
+        else if (p.m.pocket != null)
+            "pocket_present"
+        else if (!e.graphable())
+            "engine_not_graphable"
+        else if (!e.offloadCanGraph(padded_cap))
+            "offload_disables_shared_graph"
+        else if (media)
+            "media_present"
+        else
+            "shared_graph_ineligible";
+        e.last_verify_exec = .{ .mode = .eager, .reason = reason };
+        e.verify_proof.observe(e.last_verify_exec, dfly2 != null, true);
         try e.lockGo();
         try p.chunk(ids, 0, null);
     }

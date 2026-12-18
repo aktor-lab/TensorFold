@@ -400,6 +400,16 @@ pub fn gateUpPrompt(k: *const Kernels, s: stream_.Stream, x: u64, x_stride: usiz
     try launch_.launch(k.pgu_fn, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(sh.wr * sh.wc * 32), .y = 1, .z = 1 }, .shared = promptGuSmem(sh) }, s, &a);
 }
 
+/// One packed BF16-output draft row. The producer emits an ordinary
+/// grouped plan with zero items once the prefix has been clipped. No
+/// weight fetch is needed for an empty plan. The target uses dense().
+pub fn draftDense(k: *const Kernels, s: stream_.Stream, x: u64, stride: usize, m: Mat, out: u64, rows: usize, gate: u64) !void {
+    if (gate == 0) return dense(k, s, x, stride, m, out, false, rows);
+    if (rows != 1 or gate % 4 != 0) return error.Invalid;
+    const plan: grouped.Plan = .{ .counts = gate, .items = gate + 4, .members = gate + 16, .rank = 0, .hist = 0 };
+    try launch(k, s, 2, 1, x, m.k, 0, m.w, m.s, m.k, m.n, plan, 0, out, m.n, -1, 1);
+}
+
 /// A dense matmul (the head): x [rows, k] -> out [rows, n] bf16 (or fp32), rows `x_stride` apart.
 pub fn dense(k: *const Kernels, s: stream_.Stream, x: u64, x_stride: usize, m: Mat, out: u64, f32_out: bool, rows: usize) !void {
     if (rows == 0) return;

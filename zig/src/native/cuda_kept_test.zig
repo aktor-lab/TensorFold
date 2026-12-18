@@ -338,7 +338,11 @@ test "CUDA kept: core's permit takes a state at the served window whole, within 
 test "CUDA kept: Flash Next's permit takes a state at its served window whole, within the RAM store's budget" {
     const F = @import("flashnext").native;
     const W = kept.Kept(F.kept_view);
-    var target: F.Cuda = undefined; // the permit reads the served window and whether a head drafts, nothing else
+    var target: F.Cuda = undefined;
+    // The disk image layout also reads the engine's head geometry.
+    var engine: @TypeOf(target.engine.*) = undefined;
+    engine.heads = .full;
+    target.engine = &engine;
     target.context = 1 << 18;
     target.head = null;
     try t.expectEqual(@as(u32, 1 << 18), W.longest(&target));

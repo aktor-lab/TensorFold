@@ -230,15 +230,16 @@ FQ_DEV void gx_warp(const Seg& s, int r0, int nt, int blk, int kt0, int kt1, int
 // twice across r0=0 and r0=8 while reusing the same 16 KiB shared-memory reduction plane sequentially.
 template <class Dec>
 FQ_DEV void gx_warp16(const Seg& s, int nt, int blk, int kt0, int kt1, int kstep, int lane,
-                      int (&acc0)[FJ][4], int (&acc1)[FJ][4]) {
+                      int (&acc0)[FJ][4], int (&acc1)[FJ][4], int r0 = 0) {
     constexpr int W = Dec::WORDS, WCH = W / 4;
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int j = 0; j < FJ; ++j)
 #pragma unroll
         for (int r = 0; r < 4; ++r) { acc0[j][r] = 0; acc1[j][r] = 0; }
-    const int8_t* xp0 = s.xq + size_t(s.tok_in ? s.tok_in[g] : g) * s.ldx + 16 * t;
-    const int slot1 = 8 + g;
+    const int slot0 = r0 + g;
+    const int8_t* xp0 = slot0 < nt ? s.xq + size_t(s.tok_in ? s.tok_in[slot0] : slot0) * s.ldx + 16 * t : fq_zero_x + 16 * t;
+    const int slot1 = r0 + 8 + g;
     const int8_t* xp1 = slot1 < nt ? s.xq + size_t(s.tok_in ? s.tok_in[slot1] : slot1) * s.ldx + 16 * t : fq_zero_x + 16 * t;
     const uint4* base = reinterpret_cast<const uint4*>(s.w) + size_t(blk) * s.kt * WCH * 32 + lane;
     uint32_t wd[W];

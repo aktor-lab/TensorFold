@@ -15,6 +15,60 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     @import("pull_tests.zig").add(b, host, .debug, native_modules.engines, mods.core, step);
     b.step("test-save-reopen-host", "Unresolved save through actual checkpoint admission").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.core, .filters = &.{"Save recovery:"} })).step);
     b.step("test-trainer-close-host", "Actual native close and real Flash Next trainer ownership sentinels").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"Save recovery:"} })).step);
+    const dfly2_graph_mod = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/flashnext/dfly2_graph_head_host_test.zig"),
+        .target = host,
+        .optimize = .debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda },
+            .{ .name = "core", .module = mods.core },
+            .{ .name = "lanes", .module = mods.lanes },
+            .{ .name = "tp", .module = @import("tp.zig").moduleWith(b, host, .debug, cuda, @import("tp.zig").verbsModule(b, host, .debug)) },
+            .{ .name = "tp_kernel", .module = @import("tp.zig").mailboxModule(b) },
+            .{ .name = "fitq_split", .module = @import("cuda_engines.zig").fitqSplitModule(b, host, .debug, cuda, mods.core) },
+            .{ .name = "qwen_vision", .module = mods.qwen_vision },
+            .{ .name = "living", .module = mods.core.import_table.get("living").? },
+            .{ .name = "engine_api", .module = mods.api },
+        },
+    });
+    const dfly2_graph_run = b.addRunArtifact(b.addTest(.{ .root_module = dfly2_graph_mod, .filters = &.{"dfly2_t6_graph:"} }));
+    b.step("test-dfly2-t6-graph-host", "DFly2-QSA opt-in verify graph replay, proof counters, t6 head dispatch and sub-stage profiler (CPU-only)").dependOn(&dfly2_graph_run.step);
+    const dfly2_hc_fusion_mod = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/flashnext/dfly2_hc_fusion_host_test.zig"),
+        .target = host,
+        .optimize = .debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda },
+            .{ .name = "core", .module = mods.core },
+            .{ .name = "lanes", .module = mods.lanes },
+            .{ .name = "tp", .module = @import("tp.zig").moduleWith(b, host, .debug, cuda, @import("tp.zig").verbsModule(b, host, .debug)) },
+            .{ .name = "tp_kernel", .module = @import("tp.zig").mailboxModule(b) },
+            .{ .name = "fitq_split", .module = @import("cuda_engines.zig").fitqSplitModule(b, host, .debug, cuda, mods.core) },
+            .{ .name = "qwen_vision", .module = mods.qwen_vision },
+            .{ .name = "living", .module = mods.core.import_table.get("living").? },
+            .{ .name = "engine_api", .module = mods.api },
+        },
+    });
+    const dfly2_hc_fusion_run = b.addRunArtifact(b.addTest(.{ .root_module = dfly2_hc_fusion_mod, .filters = &.{"dfly2_hc_fusion:"} }));
+    b.step("test-dfly2-hc-fusion-host", "DFly2-QSA opt-in fused t6 hc.guq equivalence, dispatch and negative checks (CPU-only)").dependOn(&dfly2_hc_fusion_run.step);
+    const dfly2_hc_dev_compile = b.addObject(.{
+        .name = "dfly2-hc-guq-device-test-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/tests/cuda/flashnext_dfly2_hc_guq_tests.zig"),
+            .target = host,
+            .optimize = .debug,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda },
+                .{ .name = "core", .module = mods.core },
+                .{ .name = "flashnext", .module = flashnextModule(b, host, .debug, cuda, mods.core, mods.lanes, mods.qwen_vision, mods.api) },
+            },
+        }),
+    });
+    _ = dfly2_hc_dev_compile.getEmittedBin();
+    b.step("check-dfly2-hc-guq-device-test-host", "Typecheck and compile synthetic DFly2-QSA t6 hc.guq GPU test source without nvcc or GPU").dependOn(&dfly2_hc_dev_compile.step);
     const template, const server_tests = @import("cuda_server_host.zig").steps(b, host, cuda, mods, native_modules, build_options, windows_port, step, server_steps);
     // the tokenizer's and chat template's own tests run here: no other test binary reaches them
     for ([_]*std.Build.Module{ cuda, mods.core, mods.lanes, mods.nemotron, mods.qwen35, mods.qwen_vision, flashnextModule(b, host, .debug, cuda, mods.core, mods.lanes, mods.qwen_vision, mods.api), lfm2Module(b, host, .debug, cuda, mods.core), mods.radio, mods.nemo_audio, mods.heat, mods.tokenizer, template, native_modules.api, native, stagger(b, host, .debug) }) |m| {

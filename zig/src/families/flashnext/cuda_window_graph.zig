@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const parts = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const stage_prof = @import("dfly2_stage_prof.zig");
 
 // A key holds every host value its kernels take; uploads stay outside the graph (stageWindow); caches clear on realloc.
 
@@ -141,6 +142,37 @@ const Digest = struct {
     }
 };
 
+/// Pure-CPU fail-closed eligibility check for DFly2-QSA single-stream (`c = 1`) verify CUDA graphs.
+/// Returns `null` when `hooks.dfly2` is absent OR satisfies every graph-safety invariant:
+/// explicit opt-in (`graph_opt_in`), non-null device-position kernel (`capture_devpos_fn`),
+/// non-prefill (`!last_only`), non-null capture buffers, `1 <= rows <= row_cap`, single `s.pos` tile
+/// (`rows <= att_rows_cap`), and linear window (`tree_parents == null`).
+pub fn dfly2WindowGraphBlockReason(hooks: parts.Hooks, rows: usize, att_rows_cap: usize) ?[]const u8 {
+    const df2 = hooks.dfly2 orelse return null;
+    if (!df2.graph_opt_in) return "dfly2_capture_hook_bypasses_window_graph";
+    if (df2.last_only) return "dfly2_graph_blocked_last_only_prefill";
+    const devpos_fn = df2.capture_devpos_fn orelse return "dfly2_graph_blocked_missing_devpos_kernel";
+    if (devpos_fn.handle == null) return "dfly2_graph_blocked_missing_devpos_kernel";
+    if (df2.topk_out == 0 or df2.counts_out == 0 or df2.hidden_out == 0) return "dfly2_graph_blocked_null_capture_buffer";
+    if (rows == 0 or rows > df2.row_cap) return "dfly2_graph_blocked_row_cap_exceeded";
+    if (rows > att_rows_cap) return "dfly2_graph_blocked_multi_tile";
+    if (hooks.tree_parents != null) return "dfly2_graph_blocked_tree_unsupported";
+    return null;
+}
+
+/// Pure-CPU fail-closed eligibility check for DFly2-QSA shared (`c > 1`) verify CUDA graphs.
+pub fn dfly2SharedGraphBlockReason(dfly2: ?@import("dfly2_qsa_capture.zig").CaptureHook, rows: usize, att_rows_cap: usize) ?[]const u8 {
+    const df2 = dfly2 orelse return null;
+    if (!df2.graph_opt_in) return "dfly2_capture_hook_bypasses_shared_graph";
+    if (df2.last_only) return "dfly2_shared_graph_blocked_last_only";
+    const lanes_fn = df2.capture_lanes_fn orelse return "dfly2_shared_graph_blocked_missing_lanes_kernel";
+    if (lanes_fn.handle == null) return "dfly2_shared_graph_blocked_missing_lanes_kernel";
+    if (df2.topk_out == 0 or df2.counts_out == 0 or df2.hidden_out == 0) return "dfly2_shared_graph_blocked_null_capture_buffer";
+    if (rows == 0 or rows > df2.row_cap) return "dfly2_shared_graph_blocked_row_cap_exceeded";
+    if (rows > att_rows_cap) return "dfly2_shared_graph_blocked_multi_tile";
+    return null;
+}
+
 /// A verify window's pass (Engine.forward): its rows and `hooks`' outputs, then the sequence's buffers and length.
 pub const Key = struct {
     rows: u32,
@@ -158,6 +190,24 @@ pub const Key = struct {
             h.fixed(1);
             const tv = tail.values();
             h.values(&tv);
+        }
+        if (hooks.dfly2) |df2| {
+            h.fixed(1);
+            h.fixed(@intFromBool(df2.graph_opt_in));
+            h.fixed(@intFromBool(df2.capture_devpos_fn != null and df2.capture_devpos_fn.?.handle != null));
+            const active_fn_ptr: u64 = if (df2.graph_opt_in)
+                (if (df2.capture_devpos_fn) |f| @intFromPtr(f.handle) else 0)
+            else
+                @intFromPtr(df2.capture_fn.handle);
+            h.values(&[_]u64{
+                df2.topk_out,
+                df2.counts_out,
+                df2.hidden_out,
+                df2.row_cap,
+                @intFromBool(df2.last_only),
+                s.pos,
+                active_fn_ptr,
+            });
         }
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
     }
@@ -191,7 +241,19 @@ pub const SharedKey = struct {
     moving: u64,
 
     pub fn init(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, taps: u64, head_pick: u64, head_topk_buf: u64, head_topk_k: u16, attn: bool, staged: bool) SharedKey {
+        return initDfly2(lanes, s, scores, model, out, taps, null, head_pick, head_topk_buf, head_topk_k, attn, staged);
+    }
+
+    pub fn initDfly2(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, taps: u64, dfly2: ?@import("dfly2_qsa_capture.zig").CaptureHook, head_pick: u64, head_topk_buf: u64, head_topk_k: u16, attn: bool, staged: bool) SharedKey {
         var h: Hash = .{};
+        if (dfly2) |df2| {
+            h.fixed(1);
+            h.fixed(@intFromBool(df2.graph_opt_in));
+            const fn_ptr: u64 = if (df2.capture_lanes_fn) |f| @intFromPtr(f.handle) else 0;
+            h.values(&[_]u64{ df2.topk_out, df2.counts_out, df2.hidden_out, df2.row_cap, fn_ptr });
+        } else {
+            h.fixed(0);
+        }
         var rows: usize = 0;
         if (staged) {
             const flex = sharedFlexOn();
@@ -361,6 +423,8 @@ pub fn Cache(comptime K: type) type {
         reuse: ?bool = null,
         /// A capture failed: every later pass runs eagerly (logged once).
         off: bool = false,
+        /// Exact execution outcome of the most recent `apply` call (replay/capture/update/eager/fallback).
+        last_exec: stage_prof.VerifyExec = .{},
 
         pub fn clear(c: *Self, gpa: std.mem.Allocator) void {
             var it = c.slots.valueIterator();
@@ -412,11 +476,15 @@ pub fn Cache(comptime K: type) type {
         /// `pass.run()` as `a` says, on this cache's slot `a.slot` and way `a.way`. A held graph recorded for another
         pub fn apply(c: *Self, gpa: std.mem.Allocator, stream: cuda.Stream, a: Action, key: K, pass: anytype) !void {
             if (a.clear) c.clear(gpa);
-            if (c.off) return pass.run();
+            if (c.off) {
+                c.last_exec = .{ .mode = .fallback, .reason = "graph_cache_off_prior_capture_failure" };
+                return pass.run();
+            }
             if (a.op == .eager) {
                 // a new slot's first sighting (the deciding rank's next sighting captures it)
                 try c.seen.put(gpa, slotOf(key), {});
                 c.eagers += 1;
+                c.last_exec = .{ .mode = .eager, .reason = if (a.clear) "graph_cache_cleared_eager" else "graph_first_sighting_eager" };
                 c.report();
                 return pass.run();
             }
@@ -429,13 +497,20 @@ pub fn Cache(comptime K: type) type {
                 if (a.op == .replay and std.meta.eql(x.key, key)) {
                     x.used = c.tick;
                     c.replays += 1;
+                    c.last_exec = .{ .mode = .graph_replay, .reason = "graph_cache_hit_replay" };
                     c.report();
                     return x.exec.launchOn(stream);
                 }
                 refresh(stream, pass, &x.exec) catch |err| return c.fail(err, pass);
                 x.key = key;
                 x.used = c.tick;
-                if (a.op == .update) c.updates += 1 else c.mended += 1;
+                if (a.op == .update) {
+                    c.updates += 1;
+                    c.last_exec = .{ .mode = .graph_update, .reason = "graph_key_changed_update" };
+                } else {
+                    c.mended += 1;
+                    c.last_exec = .{ .mode = .graph_update, .reason = "graph_mended_update" };
+                }
                 c.report();
                 return x.exec.launchOn(stream);
             }
@@ -444,6 +519,7 @@ pub fn Cache(comptime K: type) type {
             c.held += 1;
             c.captures += 1;
             if (a.op != .capture) c.mended += 1;
+            c.last_exec = .{ .mode = .graph_capture, .reason = "graph_captured_and_launched" };
             c.report();
             return exec.launchOn(stream);
         }
@@ -459,6 +535,7 @@ pub fn Cache(comptime K: type) type {
         fn fail(c: *Self, err: anyerror, pass: anytype) !void {
             std.log.warn("{s} graphs off: capture failed ({s}), eager from here", .{ @typeName(K), @errorName(err) });
             c.off = true;
+            c.last_exec = .{ .mode = .fallback, .reason = "graph_capture_failed_fallback_eager" };
             return pass.run();
         }
     };

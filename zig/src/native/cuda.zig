@@ -150,7 +150,7 @@ pub const Host = struct { // One loaded model behind the lane host: everything t
     /// The family's backend, each call made with the context current on the calling thread.
     fn backend(h: *Host) lanes.backend.Backend {
         h.vtable = lane_backend.vtable(Host, h.inner.vtable.*);
-        return .{ .ptr = h, .round_observer = h.inner.round_observer, .vtable = &h.vtable, .first_before_draft = h.inner.first_before_draft, .penalties = h.inner.penalties, .chunk_invariant = h.inner.chunk_invariant, .warm_images = h.inner.warm_images };
+        return .{ .ptr = h, .round_observer = h.inner.round_observer, .commit_observer = h.inner.commit_observer, .vtable = &h.vtable, .first_before_draft = h.inner.first_before_draft, .keep_full_lone = h.inner.keep_full_lone, .penalties = h.inner.penalties, .chunk_invariant = h.inner.chunk_invariant, .warm_images = h.inner.warm_images };
     }
 };
 pub const refusals = @import("cuda_refusal.zig");
@@ -538,12 +538,121 @@ test "CUDA host preserves prefill_step, first-before-draft and chunk-invariance 
     try std.testing.expect(!h.backend().first_before_draft);
     h.inner.first_before_draft = true;
     try std.testing.expect(h.backend().first_before_draft);
+    try std.testing.expect(!h.backend().keep_full_lone);
+    h.inner.keep_full_lone = true;
+    try std.testing.expect(h.backend().keep_full_lone);
+    h.inner.keep_full_lone = false;
+    try std.testing.expect(!h.backend().keep_full_lone);
     try std.testing.expect(!h.backend().penalties);
     h.inner.penalties = true;
     try std.testing.expect(h.backend().penalties);
     try std.testing.expect(h.backend().chunk_invariant); // the fake declares it; the wrapper must carry it
     h.inner.chunk_invariant = false;
     try std.testing.expect(!h.backend().chunk_invariant);
+}
+test "CUDA host forwards commit_observer across initial and lone verify commits while keeping null a no-op" {
+    const gpa = std.testing.allocator;
+    const be = lanes.backend;
+    const Spy = struct {
+        events: [4]be.CommitEvent = undefined,
+        count: usize = 0,
+        fn onCommit(ptr: *anyopaque, ev: be.CommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count < self.events.len) self.events[self.count] = ev;
+            self.count += 1;
+        }
+        fn observer(self: *@This()) be.CommitObserver {
+            return .{ .ptr = self, .on_commit = onCommit };
+        }
+    };
+    const Nothing = struct {
+        fn release(_: *anyopaque) void {}
+    };
+    const prompt = [_]u32{ 3, 1, 4, 1 };
+    const m: lanes.Model = .{ .exact_width = 8, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 7, .hidden_rows = true };
+
+    for ([_]bool{ false, true }) |early| {
+        var obs_tokens: [3]u32 = undefined;
+        {
+            var target: lanes.fake.Fake = .{ .gpa = gpa, .head_accepts = 1 };
+            defer target.deinit();
+            var spy: Spy = .{};
+            var inner = target.backend();
+            inner.first_before_draft = early;
+            inner.commit_observer = spy.observer();
+            var h: Host = .{ .gpa = gpa, .gpu = null, .family = &target, .release = Nothing.release, .inner = inner, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined };
+            const wrapped = h.backend();
+            try std.testing.expect(wrapped.commit_observer != null);
+            try std.testing.expectEqual(@intFromPtr(&spy), @intFromPtr(wrapped.commit_observer.?.ptr));
+            var cfg = try lanes.Config.init(gpa, m, 8, 7);
+            defer cfg.deinit(gpa);
+            var clock: lanes.fake.FixedClock = .{};
+            var engine = lanes.Engine.init(gpa, &cfg, wrapped, clock.clock());
+            defer engine.deinit();
+            var s = try lanes.Stream.init(gpa, .{ .id = "host-obs", .prompt = &prompt, .max_new = 16, .eos = &.{} });
+            defer s.deinit(gpa);
+            defer engine.discard(&s);
+
+            try engine.addStream(&s);
+            try std.testing.expectEqual(@as(usize, 1), spy.count);
+            try engine.step();
+            try std.testing.expectEqual(@as(usize, 2), spy.count);
+
+            const ev0 = spy.events[0];
+            try std.testing.expectEqual(&s, ev0.stream);
+            try std.testing.expectEqual(be.CommitKind.initial, ev0.kind);
+            try std.testing.expectEqual(@as(u64, 0), ev0.turn_id);
+            try std.testing.expectEqual(@as(u32, 1), ev0.participants);
+            try std.testing.expectEqual(@as(u64, 0), ev0.start_index);
+            try std.testing.expectEqual(@as(u32, 1), ev0.emitted);
+            try std.testing.expectEqual(@as(u32, 0), ev0.verify_rows);
+            try std.testing.expectEqual(@as(u32, 0), ev0.offered);
+            try std.testing.expectEqual(@as(u32, 0), ev0.accepted_raw);
+            try std.testing.expect(!ev0.truncated);
+            try std.testing.expect(!ev0.keep_expected);
+
+            const ev1 = spy.events[1];
+            try std.testing.expectEqual(&s, ev1.stream);
+            try std.testing.expectEqual(be.CommitKind.lone, ev1.kind);
+            try std.testing.expectEqual(@as(u64, 1), ev1.turn_id);
+            try std.testing.expectEqual(@as(u32, 1), ev1.participants);
+            try std.testing.expectEqual(@as(u64, 1), ev1.start_index);
+            try std.testing.expectEqual(@as(u32, 2), ev1.emitted);
+            try std.testing.expectEqual(@as(u32, 3), ev1.verify_rows);
+            try std.testing.expectEqual(@as(u32, 2), ev1.offered);
+            try std.testing.expectEqual(@as(u32, 1), ev1.accepted_raw);
+            try std.testing.expect(!ev1.truncated);
+            try std.testing.expect(ev1.keep_expected);
+            try std.testing.expectEqual(@as(usize, 3), s.emitted().len);
+            try std.testing.expectEqual(@as(u64, 2), s.drafted);
+            try std.testing.expectEqual(@as(u64, 1), s.accepted);
+            @memcpy(&obs_tokens, s.emitted()[0..3]);
+        }
+        {
+            var target: lanes.fake.Fake = .{ .gpa = gpa, .head_accepts = 1 };
+            defer target.deinit();
+            var inner = target.backend();
+            inner.first_before_draft = early;
+            try std.testing.expect(inner.commit_observer == null);
+            var h: Host = .{ .gpa = gpa, .gpu = null, .family = &target, .release = Nothing.release, .inner = inner, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined };
+            const wrapped = h.backend();
+            try std.testing.expect(wrapped.commit_observer == null);
+            var cfg = try lanes.Config.init(gpa, m, 8, 7);
+            defer cfg.deinit(gpa);
+            var clock: lanes.fake.FixedClock = .{};
+            var engine = lanes.Engine.init(gpa, &cfg, wrapped, clock.clock());
+            defer engine.deinit();
+            var s = try lanes.Stream.init(gpa, .{ .id = "host-null", .prompt = &prompt, .max_new = 16, .eos = &.{} });
+            defer s.deinit(gpa);
+            defer engine.discard(&s);
+
+            try engine.addStream(&s);
+            try engine.step();
+            try std.testing.expectEqualSlices(u32, &obs_tokens, s.emitted());
+            try std.testing.expectEqual(@as(u64, 2), s.drafted);
+            try std.testing.expectEqual(@as(u64, 1), s.accepted);
+        }
+    }
 }
 test "a cancel during a long prompt stops it, and the next request's reply is unchanged (#291)" {
     try @import("cuda_prompt_cancel_test.zig").check(Host, Host.serve);

@@ -153,6 +153,29 @@ pub const ExecUpdateResultInfo = extern struct {
     error_from_node: GraphNode,
 };
 
+pub const GraphConditionalHandle = u64;
+pub const graph_node_type_conditional: c_uint = 13;
+pub const graph_cond_type_if: c_uint = 0;
+pub const graph_cond_assign_default: c_uint = 1;
+
+/// CUDA_CONDITIONAL_NODE_PARAMS (CUDA 12.4+/13.x).
+pub const ConditionalNodeParams = extern struct {
+    handle: GraphConditionalHandle,
+    type: c_uint,
+    size: c_uint,
+    ph_graph_out: ?[*]Graph = null,
+    ctx: Context = null,
+};
+
+/// CUgraphNodeParams (256 bytes, 8-byte aligned) specialized for conditional node creation.
+pub const GraphNodeParams = extern struct {
+    type: c_uint,
+    reserved0: [3]c_int = .{ 0, 0, 0 },
+    conditional: ConditionalNodeParams,
+    pad: [25]i64 = @splat(0),
+    reserved2: i64 = 0,
+};
+
 /// CU_EVENT_RECORD_EXTERNAL: in a capture, an event record node outside work can wait on; else a plain record.
 pub const event_record_external: c_uint = 0x1;
 
@@ -232,11 +255,15 @@ pub const Api = struct {
     cuLaunchKernel: *const fn (Function, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Stream, Params, Params) callconv(.c) R,
     cuLaunchKernelEx: *const fn (*const LaunchConfig, Function, Params, Params) callconv(.c) R,
     cuStreamBeginCapture_v2: *const fn (Stream, CaptureMode) callconv(.c) R,
+    cuStreamBeginCaptureToGraph: *const fn (Stream, Graph, ?[*]const GraphNode, ?*const anyopaque, usize, CaptureMode) callconv(.c) R,
     cuStreamEndCapture: *const fn (Stream, *Graph) callconv(.c) R,
     cuStreamIsCapturing: *const fn (Stream, *CaptureStatus) callconv(.c) R,
     cuGraphCreate: *const fn (*Graph, c_uint) callconv(.c) R,
     cuGraphDestroy: *const fn (Graph) callconv(.c) R,
     cuGraphAddKernelNode_v2: *const fn (*GraphNode, Graph, ?[*]const GraphNode, usize, *const KernelNodeParams) callconv(.c) R,
+    cuGraphAddChildGraphNode: *const fn (*GraphNode, Graph, ?[*]const GraphNode, usize, Graph) callconv(.c) R,
+    cuGraphConditionalHandleCreate: *const fn (*GraphConditionalHandle, Graph, Context, c_uint, c_uint) callconv(.c) R,
+    cuGraphAddNode_v2: *const fn (*GraphNode, Graph, ?[*]const GraphNode, ?*const anyopaque, usize, *GraphNodeParams) callconv(.c) R,
     cuGraphKernelNodeGetParams_v2: *const fn (GraphNode, *KernelNodeParams) callconv(.c) R,
     cuGraphKernelNodeSetParams_v2: *const fn (GraphNode, *const KernelNodeParams) callconv(.c) R,
     cuGraphAddDependencies: *const fn (Graph, [*]const GraphNode, [*]const GraphNode, usize) callconv(.c) R,
@@ -257,6 +284,8 @@ comptime {
     std.debug.assert(@sizeOf(LaunchConfig) == 56 and @offsetOf(LaunchConfig, "stream") == 32);
     std.debug.assert(@sizeOf(KernelNodeParams) == 72 and @offsetOf(KernelNodeParams, "params") == 40);
     std.debug.assert(@sizeOf(ExecUpdateResultInfo) == 24);
+    std.debug.assert(@sizeOf(ConditionalNodeParams) == 32 and @offsetOf(ConditionalNodeParams, "ctx") == 24);
+    std.debug.assert(@sizeOf(GraphNodeParams) == 256 and @offsetOf(GraphNodeParams, "conditional") == 16);
 }
 
 test "CUDA device attribute matches the RDMA VMM capability ABI" {

@@ -280,7 +280,8 @@ pub const Kit = struct {
             const t = try kit.planCall(k, c, work, kit.acc0, kit.cnt0, nacc0, &seg_at);
             const call_cap = if (c.max_rows > 0) @min(c.max_rows, cap) else cap;
             if (call_cap > decode_chunk_rows) for (t.l[0..t.count]) |l| {
-                const sk_cand = l.blocks > 0 and l.blocks <= fitq.p5.rf.pre_sk_max_tiles and l.k_most >= 4096;
+                const min_sk_k: u32 = if (sms > 64 and call_cap <= 128) 2048 else 4096;
+                const sk_cand = l.blocks > 0 and l.blocks <= fitq.p5.rf.pre_sk_max_tiles and l.k_most >= min_sk_k;
                 if ((call_cap >= 384 and (onceFits(l.blocks, call_cap, sms) or (p4On() and onceCompactFits(l.blocks, call_cap)))) or (sk_cand and l.code != .plain8))
                     once_most = @max(once_most, host.onceBytes(l.blocks, l.k_most));
             };
@@ -320,17 +321,67 @@ pub const Kit = struct {
         return kit.runInto(s, k, t, in, null, null, rows);
     }
 
+    /// Execute `t` with an optional comptime observer exposing `beforeProduce`/`afterProduce`/`beforeExec`/`afterExec`
+    /// around each planned launch (`obs == .{}` compiles to zero extra instructions).
+    pub fn runObserved(kit: *const Kit, s: Stream, k: *const Kernels, t: *const Table, in: u64, rows: u32, obs: anytype) !void {
+        return kit.runIntoObserved(s, k, t, in, null, null, rows, obs);
+    }
+
     /// Execute `t`, optionally overriding output pointers `outs[0..t.call.n]` and/or `ldo[0..t.call.n]`.
     pub fn runInto(kit: *const Kit, s: Stream, k: *const Kernels, t: *const Table, in: u64, outs: ?[]const u64, ldo: ?[]const u32, rows: u32) !void {
+        return kit.runIntoObserved(s, k, t, in, outs, ldo, rows, .{});
+    }
+
+    pub fn runIntoObserved(kit: *const Kit, s: Stream, k: *const Kernels, t: *const Table, in: u64, outs: ?[]const u64, ldo: ?[]const u32, rows: u32, obs: anytype) !void {
         if (rows == 0) return;
         if (rows > kit.cap) return error.FitqShape;
         if (outs) |o| if (o.len != t.call.n) return error.FitqShape;
         if (ldo) |l| if (l.len != t.call.n) return error.FitqShape;
         if (!optOn()) return kit.runBaseline(s, k, t, in, outs, ldo, rows);
+        const Obs = @TypeOf(obs);
+        const has_prod_hooks = comptime (@hasDecl(Obs, "beforeProduce") and @hasDecl(Obs, "afterProduce"));
+        const has_exec_hooks = comptime (@hasDecl(Obs, "beforeExec") and @hasDecl(Obs, "afterExec"));
         for (t.l[0..t.count]) |*l| {
-            if (l.produce) try k.produce(s, in, l.k, l.k, l.rot_in, l.isign, 0, 0, kit.x, rows, kit.rot_spread);
+            if (l.produce) {
+                var ptok = if (has_prod_hooks) obs.beforeProduce(s) else {};
+                defer if (has_prod_hooks) obs.afterProduce(&ptok);
+                try k.produce(s, in, l.k, l.k, l.rot_in, l.isign, 0, 0, kit.x, rows, kit.rot_spread);
+            }
+            var etok = if (has_exec_hooks) obs.beforeExec(s) else {};
+            defer if (has_exec_hooks) obs.afterExec(&etok);
             try kit.execLaunch(s, k, l, outs, ldo, rows);
         }
+    }
+
+    /// Static CPU-inspectable summary of a planned `Table` for `r = 1` decode (zero GPU contact).
+    pub const TableSummary = struct {
+        launches: u8 = 0,
+        produces: u8 = 0,
+        wide_launches: u8 = 0,
+        u4v_launches: u8 = 0,
+        min_units_r1: u32 = 0,
+        max_units_r1: u32 = 0,
+        rot4096_produces: u8 = 0,
+        rot2048_produces: u8 = 0,
+    };
+
+    pub fn summarizeTable(kit: *const Kit, t: *const Table) TableSummary {
+        var out: TableSummary = .{ .launches = t.count };
+        for (t.l[0..t.count]) |*l| {
+            if (l.produce) {
+                out.produces += 1;
+                if (l.rot_in == 4096) out.rot4096_produces += 1;
+                if (l.rot_in == 2048) out.rot2048_produces += 1;
+            }
+            if (l.wide != null) out.wide_launches += 1;
+            if (l.vs != null and l.code.fq10()) out.u4v_launches += 1;
+            const segs = kit.tabs.items[l.decodeTab(1)][0..l.nseg];
+            const last = segs[segs.len - 1];
+            const units: u32 = @intCast(@max(last.unit0 + last.units, 0));
+            if (out.min_units_r1 == 0 or units < out.min_units_r1) out.min_units_r1 = units;
+            if (units > out.max_units_r1) out.max_units_r1 = units;
+        }
+        return out;
     }
 
     /// Execute a single launch whose producer rows were already written into `kit.x` (e.g. by fitq_fuse.norm/act).
@@ -362,7 +413,7 @@ pub const Kit = struct {
                     const patched = patchSegs(kit.tabs.items[l.tab][0..l.nseg], l, outs, ldo, &tmp);
                     try copy_source.enqueue(kit.d, l.segs_dev, std.mem.sliceAsBytes(patched), s);
                 }
-                if (k.promptCompactFits() and fitq.p5.rf.preSkOk(l.blocks, l.k_most, r)) {
+                if (k.promptCompactFits() and fitq.p5.rf.preSkOkForSms(l.blocks, l.k_most, r, k.sms)) {
                     const tp = if (kit.once) |tb| tb.ptr else 0;
                     const tl = if (kit.once) |tb| tb.len else 0;
                     if (try k.p5k.rfk.launchPreSkW3(s, l.code, l.segs_dev, l.nseg, l.blocks, r, tp, tl, l.k_most, 0)) return;
@@ -395,9 +446,9 @@ pub const Kit = struct {
         const segs = patchSegs(kit.tabs.items[l.decodeTab(r)][0..l.nseg], l, outs, ldo, &tmp);
         if (l.vs) |*vs| {
             const p4_u4v = if (p4On())
-                (l.code.fq10() and r <= 4) or (l.code == .t4 and r <= 8 and l.blocks <= narrow_blocks_cap)
+                ((l.code == .t3p5 or l.code == .t4) and r <= 4) or (l.code == .t4 and r <= 8 and l.blocks <= narrow_blocks_cap)
             else
-                ((l.code == .t4 or l.code == .t3p5) and r <= 8) or (l.code.fq10() and r <= 4);
+                (l.code == .t4 or l.code == .t3p5) and r <= 8;
             if (p4_u4v) return k.decode4(s, l.code, segs, r, vs[0..l.nseg]);
         }
         try k.decode(s, l.code, segs, r);

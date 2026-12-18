@@ -48,6 +48,22 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
     if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
+    // Detect DFly2-QSA early and fail closed on any unsupported mode or FITQ opt-in mismatch before target weights load.
+    const is_dfly2 = if (o.drafter) |ddir| (try @import("dfly2_qsa_config.zig").detectKind(gpa, io, ddir)) == .dfly2_qsa else false;
+    var is_dfly2_fitq = false;
+    if (is_dfly2) {
+        if (!qwen or o.tp != 1 or page_tokens > 0 or try @import("cuda_pages.zig").pageTest() > 0 or o.slide or o.vision != null or captured != null or !o.drafts) {
+            std.log.err("dfly2-qsa: unsupported mode (requires qwen4_moe, tp=1, whole KV windows, native glue, no --slide, no --vision, drafts enabled)", .{});
+            return error.DFly2QSAUnsupportedMode;
+        }
+        const fitq_mode = try @import("dfly2_qsa_config.zig").fitqMode();
+        const ckpt_kind = try @import("dfly2_qsa_load.zig").resolveCheckpointKind(io, o.drafter.?, fitq_mode);
+        is_dfly2_fitq = ckpt_kind == .fitq;
+        if (is_dfly2_fitq and mode != .fitq) {
+            std.log.err("dfly2-qsa: FITQ drafter at {s} requires a FITQ target checkpoint for SPEC §4.2.4 pairing", .{o.drafter.?});
+            return error.DFly2QSAFitqTargetRequired;
+        }
+    }
     // --kv-cache fp8: kv8 rows on whole windows, our glue, one rank; the process's cache format from here on
     if (o.kv8 and (page_tokens > 0 or try @import("cuda_pages.zig").pageTest() > 0 or o.tp != 1 or o.slide or captured != null)) return error.FlashNextKv8Unsupported;
     prompt.kv8 = o.kv8;
@@ -60,7 +76,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // a lone stream's copies of its own context past the shipped window: one slot of a wide sm_120 card (per-lane) or GB10 (shared Wide)
     const cap_sm: u32 = @intCast(try ctx.capability());
     const sm_count: u32 = @intCast(try ctx.attribute(.multiprocessor_count));
-    const wide_eligible = !o.slide and captured == null and page_tokens == 0 and o.drafts and @import("cuda_lanes_dflash.zig").suffixEnabled();
+    const wide_eligible = !o.slide and captured == null and page_tokens == 0 and o.drafts and !is_dfly2 and @import("cuda_lanes_dflash.zig").suffixEnabled();
     const wide_sm120 = wide_eligible and mtp.wideCopies(qwen, o.tp, o.requested_lanes, o.drafter != null, cap_sm, sm_count);
     const wide_shared = wide_eligible and !wide_sm120 and mtp.wideCopiesShared(qwen, o.tp, o.drafter != null, cap_sm);
     const suffix_rows = @import("cuda_lanes_dflash.zig").suffixRows();
@@ -147,14 +163,15 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         const left = room.read(room.ctx) orelse return error.FlashNextRoomUnread;
         const used = cuda.usage(false);
         const pt = try @import("cuda_pages.zig").pageTest();
-        const ring_b: u64 = if (o.drafter != null) @import("dflash.zig").ring_bytes else 0;
+        const ring_b: u64 = if (is_dfly2) @import("dfly2_qsa_capture.zig").slot_bytes else if (o.drafter != null) @import("dflash.zig").ring_bytes else 0;
         const one_seq: u64 = try prompt.seqBytesPaged(window, pt, e.heads) + ring_b + visionBytes(o, e.heads.hidden());
         const fit_seq: u64 = if (o.one_stream) one_seq else blk: {
             const fit_plan: auto_window.Plan = .{
                 .heads = e.heads,
                 .page_test = pt,
                 .head = if (own.head) |h| h.ids.len else null,
-                .dflash = o.drafter != null,
+                .dflash = o.drafter != null and !is_dfly2,
+                .dfly2 = is_dfly2,
                 .tp2_head = false,
                 .chunk = e.busy_chunk,
                 .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * e.heads.hidden() * 2 else 0,
@@ -170,7 +187,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
             .window = window,
             .heads = e.heads,
             .draft_n = if (own.head) |h| h.ids.len else null,
-            .dflash = o.drafter != null,
+            .dflash = o.drafter != null and !is_dfly2,
+            .dfly2 = is_dfly2,
+            .dfly2_fitq = is_dfly2_fitq,
             .logits = logitsBytes(round_streams),
         };
         const got = try fit.fit(fit.Trial{ .e = e, .window = window, .context = o.context }, fit.Limits{}, start, e.busy_chunk, used.device + used.host, left, after, @import("cuda_chunk.zig").soloAsked());
@@ -190,25 +209,36 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         }
     }
     if (e.chunk != e.busy_chunk or e.chunk != prompt.batch.default_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
-    // --drafter: DFlash2 drafts in place of the head's chains (the head stays loaded: its draws verify the windows); at
+    // --drafter: DFly2-QSA (BF16 default or opt-in FITQ via TF_DFLY2_FITQ=1, zero-KV) or legacy DFlash2.
     if (o.drafter) |ddir| {
-        const follower = o.tp == 2 and o.rank == 1;
-        if (own.head == null and !follower) return error.DrafterNeedsDrafts;
-        if (o.tp != 1 and own.engine.tp2 == null) return error.FlashNextDrafterOneRank;
-        if (page_tokens > 0) return error.FlashNextPagesUnsupported; // pool lanes keep the MTP head's cache on pages
-        // a model.fitq drafter loads only against the FITQ target it was written for (SPEC §4.2.4: weights_sha256)
-        const dr = try @import("dflash.zig").Drafter.load(gpa, io, driver, ctx, own.stream, ddir, own.engine.chunk, own.engine.store.target(), &own.engine.store, o.rank);
-        errdefer dr.deinit();
-        // each rank's half of the target's vocabulary heads the drafts; their 16 best a row cross over the mailbox
-        if (own.engine.tp2) |t| try dr.splitVocab(2, o.rank, drafterExchange(t));
-        own.dflash = dr;
-        own.depth = @min(own.depth, @import("dflash.zig").BLOCK - 1);
-        own.depth_greedy = @min(own.depth_greedy, @import("dflash.zig").BLOCK - 1);
+        if (is_dfly2) {
+            if (own.head == null) return error.DrafterNeedsDrafts;
+            const target_fk: ?*const cuda.fitq.Kernels = if (own.engine.fitq) |fk| &fk.k else null;
+            const dr = try @import("dfly2_qsa.zig").Drafter.load(gpa, io, driver, ctx, own.stream, ddir, o.kv8, own.engine.store.target(), target_fk);
+            errdefer dr.deinit();
+            own.dfly2 = dr;
+            own.depth = @min(own.depth, @import("dfly2_qsa.zig").NUM_PROPOSALS);
+            own.depth_greedy = @min(own.depth_greedy, @import("dfly2_qsa.zig").NUM_PROPOSALS);
+        } else {
+            const follower = o.tp == 2 and o.rank == 1;
+            if (own.head == null and !follower) return error.DrafterNeedsDrafts;
+            if (o.tp != 1 and own.engine.tp2 == null) return error.FlashNextDrafterOneRank;
+            if (page_tokens > 0) return error.FlashNextPagesUnsupported; // pool lanes keep the MTP head's cache on pages
+            // a model.fitq drafter loads only against the FITQ target it was written for (SPEC §4.2.4: weights_sha256)
+            const dr = try @import("dflash.zig").Drafter.load(gpa, io, driver, ctx, own.stream, ddir, own.engine.chunk, own.engine.store.target(), &own.engine.store, o.rank);
+            errdefer dr.deinit();
+            // each rank's half of the target's vocabulary heads the drafts; their 16 best a row cross over the mailbox
+            if (own.engine.tp2) |t| try dr.splitVocab(2, o.rank, drafterExchange(t));
+            own.dflash = dr;
+            own.depth = @min(own.depth, @import("dflash.zig").BLOCK - 1);
+            own.depth_greedy = @min(own.depth_greedy, @import("dflash.zig").BLOCK - 1);
+        }
     }
     errdefer if (own.dflash) |dr| dr.deinit();
+    errdefer if (own.dfly2) |dr| dr.deinit();
     if (own.engine.fitq) |k| {
         if (k.experts.offload_pool) |pool| {
-            pool.applyDrafterGate(own.dflash != null or own.head != null);
+            pool.applyDrafterGate(own.dflash != null or own.dfly2 != null or own.head != null);
         }
     }
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
@@ -232,6 +262,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .page_test = page_test,
         .head = if (own.head) |h| h.ids.len else null,
         .dflash = own.dflash != null,
+        .dfly2 = own.dfly2 != null,
         .tp2_head = o.drafts and o.tp == 2,
         .chunk = own.engine.chunk,
         .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * own.engine.heads.hidden() * 2 else 0,
@@ -267,10 +298,44 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
     own.engine.ngram.warm();
     var facts = own.facts();
-    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+    if (own.dfly2 != null) {
+        facts.draft_kv = .{ .bytes = 0, .dtype = .bf16, .scope = .stream_limit };
+    } else if (own.head != null) {
+        facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+    }
+    if (@import("dfly2_stage_prof.zig").profPath()) |prof_path| {
+        const dk: []const u8 = if (own.dfly2 != null) "DFly2-QSA" else if (own.dflash != null) "DFlash2" else if (own.head != null) "MTP" else "plain";
+        const wp: []const u8 = if (own.dfly2) |dr| dr.weightPathName() else "none";
+        const lc: []const u8 = if (own.dfly2) |dr| dr.linearCodeName() else "none";
+        const ld: []const u8 = if (own.dfly2) |dr| dr.linearDispatchName() else "none";
+        const gqa_path: []const u8 = if (own.dfly2) |dr| dr.gqaKernelPath() else "none";
+        const sp = try @import("dfly2_stage_prof.zig").Profiler.initWithOpts(
+            gpa,
+            io,
+            driver,
+            prof_path,
+            dk,
+            wp,
+            lc,
+            ld,
+            gqa_path,
+            o.kv8,
+            .{
+                .verify_graph_opt_in = if (own.dfly2) |dr| dr.verify_graph_opt_in else false,
+                .head_prof_on = if (own.dfly2) |dr| dr.head_prof_on else false,
+            },
+        );
+        own.stage_prof = sp;
+        own.engine.stage_prof = sp;
+    }
+    errdefer if (own.stage_prof) |sp| {
+        own.engine.stage_prof = null;
+        own.stage_prof = null;
+        sp.deinit();
+    };
     return .{
         .layout = own.kv.layout,
-        .draft_kind = if (own.dflash != null) "DFlash2" else null,
+        .draft_kind = if (own.dfly2 != null) "DFly2-QSA" else if (own.dflash != null) "DFlash2" else null,
         .window = fitted,
         // one card, or the two-card split (both ranks keep their half-head states the same way: Session.saveHere)
         .host_snaps = (o.tp == 1 or (o.tp == 2 and own.engine.tp2 != null)) and page_tokens == 0,

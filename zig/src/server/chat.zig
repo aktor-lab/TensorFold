@@ -392,6 +392,12 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     defer box.deinit();
     if (sink != null) request.unread = &box.unread; // a streamed reply's reader can fall behind; a whole one cannot
     const id = srv.next_id.fetchAdd(1, .monotonic);
+    if (input.id.len > 0) {
+        request.request_id = if (input.choices > 1)
+            try std.fmt.allocPrint(a, "{s}#job{d}", .{ input.id, id })
+        else
+            input.id;
+    }
     if (srv.keepalive) |k| k.begin(); // the GPU is busy: the idle ticker holds its commits
     defer if (srv.keepalive) |k| k.end();
     const bound = if (input.execution_witness and srv.witness != null) try witness_reply.admit(srv, a, &request, stops_opt.strings) else null;
