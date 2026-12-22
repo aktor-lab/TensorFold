@@ -23,11 +23,24 @@ zig build native install -Dsm=89 -Dstrip=true ^
 ```
 
 `-Dsm` takes the GPU's compute capability without the dot, comma separated for several: 86 (RTX 30), 89 (RTX 40),
-120 (RTX 50), 121 (GB10 / RTX Spark N1X). The server is `zig-out\native\bin\tensorfold-native.exe`;
-`zig-out\bin\tf-cuda-test.exe` runs the GPU suites (`tf-cuda-test info`, `smoke`, `glue`, `sample`, `quant-ref`,
+120 (RTX 50), 121 (GB10 / RTX Spark N1X). Under `-Dsm=120` (default, without `-Dnative-fp-decode=true`), only the two
+`arch_specific` kernels in `zig/build/cuda_kernels.zig` (`ck_experts` and `hy4_index_paged`) compile as `sm_120a`; the
+remaining 185 catalog kernels compile as plain `sm_120` (passing `-Dnative-fp-decode=true` also builds `fp8_experts`,
+`qmmf`, and `prompt16` as `sm_120a`), while `tp_mailbox` (`zig/build/tp.zig`) always compiles its fixed multi-arch list
+(`sm_80`, `sm_86`, `sm_89`, `sm_120`, `sm_121`, and `compute_90` PTX).
+
+`zig build native` installs only the server (`zig-out\native\bin\tensorfold-native.exe`). `zig-out\bin\tf-cuda-test.exe`
+requires `install` (as in `zig build native install` above) or a separate `zig build install-cuda-test` with the same
+`-Dsm` and `-Dnvcc` flags; it runs the GPU suites (`tf-cuda-test info`, `smoke`, `glue`, `sample`, `quant-ref`,
 `affine8`, `modelopt`, `exlr8`).
 
-`zig build test` runs the host tests without a GPU.
+On non-UTF-8 Windows system codepages (such as Chinese CP936), `cl.exe` invoked by `nvcc` can emit `C4819` warnings on
+UTF-8 comments because `zig/build/cuda_fatbin.zig` passes `-Xcompiler=/Zc:preprocessor` and `-D_USE_MATH_DEFINES`
+without `/utf-8`. Set `CL=/utf-8` in the build prompt before running `zig build` (or pass `-Xcompiler=/utf-8` in a
+custom `-Dnvcc` wrapper) to force UTF-8 source parsing.
+
+`zig build test` runs the host tests without a GPU. Windows field notes in this section reflect feedback from
+`@foreverxdord`.
 
 ### Qwen4 FITQ on one RTX 50-series GPU
 
@@ -42,6 +55,8 @@ zig-out\native\bin\tensorfold-native.exe --version
 ```
 
 This path covers one GPU. Linux shared-memory transport for multiple ranks is unavailable on Windows.
+`zig build native` does not build `tf-cuda-test.exe`; run `zig build install-cuda-test -Doptimize=safe -Dsm=120 -Dnvcc="%CUDA_PATH%\bin\nvcc.exe"`
+if you also want `zig-out\bin\tf-cuda-test.exe`.
 `zig build compile-native-cuda-windows` checks the Windows host code from any OS with empty kernel
 images. Use the native build above to compile the actual CUDA kernels.
 
@@ -72,6 +87,11 @@ The host suite needs only Zig: no CUDA toolkit, no MSVC (Zig's own clang builds 
 Run on a 2015 Windows 10 laptop (Intel i7-4720HQ, four cores, 16 GB; its GTX 965M is below the CUDA build's sm_80
 floor) with Zig 0.17.0 from the portable zip, on main at 9d6f1d78c (2026-11-04):
 
+- `zig build test-windows-port-host --summary all` runs the targeted Windows port checks (pool admission, DLL/dylib
+  discovery, environment shims, and working-set helpers) without a GPU. Note a Zig build cache gotcha reported by
+  `@foreverxdord`: re-running `zig build test-windows-port-host --summary all` against an existing `.zig-cache` reports
+  success from cached step results without executing the test binaries again. Pass `--cache-dir <empty dir>` to force a
+  fresh execution.
 - `zig build test` from nothing: exit 0 in 1607 s. Then, with `.zig-cache` removed and the global Zig cache warm,
   `zig build test --summary all`: `Build Summary: 491/491 steps succeeded; 6361/6514 tests passed (153 skipped)`, exit
   0, 1119 s. It prints little for minutes at a time; the summary line and the exit code are the result.
