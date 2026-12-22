@@ -61,13 +61,13 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
 
 pub fn build(b: *std.Build) void {
     @import("zig/build/fixed_cpu.zig").apply(b); // first: everything below compiles for the host it sets
-    defer @import("zig/build/host_test_mode.zig").apply(b); // last (defers run in reverse): sees every test step
     @import("zig/build/test_allocator.zig").checks(b);
     // -Dgpu: one server for one GPU, nothing else (zig/build/product.zig)
     if (@import("zig/build/product.zig").requested(b)) |gpu| {
         @import("zig/build/product.zig").build(b, gpu);
         return @import("zig/build/profile.zig").walk(b); // the one server's modules import the registry too
     }
+    defer @import("zig/build/host_test_mode.zig").apply(b); // last (defers run in reverse): sees every test step
     @import("zig/build/qwen35_cache_host.zig").tests(b);
     @import("zig/build/residency_host.zig").steps(b);
     @import("zig/build/tokenizer_host.zig").steps(b);

@@ -72,6 +72,12 @@ fn mailboxImage(b: *std.Build, opts: @import("options.zig").Tp) ?std.Build.LazyP
     return mailbox_image;
 }
 
+/// Seed `tp_kernel` from an explicit nvcc (`-Dgpu` product builds) without declaring dev-only CUDA/TP options.
+pub fn initMailbox(b: *std.Build, nvcc: ?[]const u8) void {
+    mailbox_image = if (nvcc) |tool| mailboxFatbin(b, tool) else null;
+    mailbox_module = kernelModule(b, mailbox_image);
+}
+
 /// `tp_kernel`: the mailbox fatbin's bytes (or empty), one module for every runner on RoCE.
 pub fn mailboxModule(b: *std.Build) *std.Build.Module {
     if (mailbox_module) |m| return m;

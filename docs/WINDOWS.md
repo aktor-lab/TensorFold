@@ -34,6 +34,16 @@ requires `install` (as in `zig build native install` above) or a separate `zig b
 `-Dsm` and `-Dnvcc` flags; it runs the GPU suites (`tf-cuda-test info`, `smoke`, `glue`, `sample`, `quant-ref`,
 `affine8`, `modelopt`, `exlr8`).
 
+For a single-GPU stripped server build alone (installing `zig-out\native\bin\tensorfold-native.exe` with `-Dstrip=true`
+and `-Doptimize=fast` by default), pass `-Dgpu=<gpu>` (`sm_80`, `sm_86`, `sm_89`, `sm_110`, `sm_120`, `sm_121`, or
+`spark`) together with exactly one of `-Dnvcc` or `-Dfatbins` (do not combine `-Dgpu` with `-Dsm`):
+
+```bat
+zig build -Dgpu=sm_120 -Dnvcc="%CUDA_PATH%\bin\nvcc.exe"
+```
+
+The `-Dgpu` configure-time option conflict was reported by `@foreverxdord`.
+
 On non-UTF-8 Windows system codepages (such as Chinese CP936), `cl.exe` invoked by `nvcc` can emit `C4819` warnings on
 UTF-8 comments because `zig/build/cuda_fatbin.zig` passes `-Xcompiler=/Zc:preprocessor` and `-D_USE_MATH_DEFINES`
 without `/utf-8`. Set `CL=/utf-8` in the build prompt before running `zig build` (or pass `-Xcompiler=/utf-8` in a
