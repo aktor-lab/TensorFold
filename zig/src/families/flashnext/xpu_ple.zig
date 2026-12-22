@@ -3,14 +3,13 @@ const std = @import("std");
 const core = @import("core");
 const host_pool = @import("host_pool.zig");
 
-const golden: u64 = 0x9E3779B97F4A7C15;
-const mix1: u64 = 0xBF58476D1CE4E5B9;
-const mix2: u64 = 0x94D049BB133111EB;
-const prime_step: u64 = 10007;
-pub const max_n: usize = 8;
-pub const max_heads: usize = 64;
-pub const max_shards: usize = 128;
+const ng = @import("ple_hash.zig");
+pub const max_n: usize = ng.ple_max_n;
+pub const max_heads: usize = ng.ple_max_heads;
+pub const max_shards: usize = ng.ple_max_shards;
 pub const layer: usize = 1;
+pub const Hash = ng.PleHash;
+pub const lastIds = ng.pleLastIds;
 
 const Tensor = core.safetensors.Tensor;
 const toBf16 = core.bf16_round.bits;
@@ -37,137 +36,6 @@ pub fn dequantRow(weight: []const u8, scales: []const u8, biases: []const u8, di
                 const raw = toBf16(q * scale + bias);
                 out[g * 32 + i * 8 + j] = if (w_scale == 1.0) raw else toBf16(@as(f32, @bitCast(@as(u32, raw) << 16)) * w_scale);
             }
-        }
-    }
-}
-
-pub const Hash = struct {
-    n: usize,
-    per: usize,
-    heads: usize,
-    eos: i64,
-    dh: usize,
-    shards: usize,
-    sizes: [max_heads]i64 = undefined,
-    offsets: [max_heads]i64 = undefined,
-    mult: [max_n]i64 = undefined,
-    starts: [max_shards + 1]i64 = undefined,
-
-    pub fn init(args: struct {
-        vocab: u64,
-        ngram: usize,
-        per: usize,
-        base: u64,
-        divisor: u64,
-        shards: usize,
-        seed: u64,
-        eos: i64,
-        ple_dim: usize,
-        ple_index: usize,
-    }) !Hash {
-        if (args.ngram < 2 or args.ngram > max_n or args.per == 0 or args.shards == 0 or args.shards > max_shards) return error.UnexpectedTensor;
-        if (args.base < 2 or args.divisor == 0) return error.UnexpectedTensor;
-        const heads = (args.ngram - 1) * args.per;
-        if (heads > max_heads or args.ple_dim == 0 or args.ple_dim % heads != 0) return error.UnexpectedTensor;
-        var h = Hash{ .n = args.ngram, .per = args.per, .heads = heads, .eos = args.eos, .dh = args.ple_dim / heads, .shards = args.shards };
-        var total: i64 = 0;
-        for (0..heads) |head| {
-            const size: i64 = @intCast(nthPrimeAfter(args.base - 1, args.ple_index * heads + head + 1));
-            h.sizes[head] = size;
-            h.offsets[head] = total;
-            total += size;
-        }
-        const divisor: i64 = @intCast(args.divisor);
-        const shard_n: i64 = @intCast(args.shards);
-        const padded = divCeil(total, divisor) * divisor;
-        const base: i64 = @divFloor(padded, shard_n);
-        const extra: usize = @intCast(@mod(padded, shard_n));
-        var acc: i64 = 0;
-        for (0..args.shards) |i| {
-            h.starts[i] = acc;
-            acc += base + @as(i64, @intFromBool(i < extra));
-        }
-        h.starts[args.shards] = acc;
-        const half: u64 = @max(1, (((1 << 63) - 1) / @max(args.vocab, 1)) / 2);
-        const seed = args.seed +% prime_step *% @as(u64, @intCast(args.ple_index));
-        for (0..args.ngram) |i| {
-            const mixed = splitmix64(seed +% golden *% @as(u64, @intCast(i + 1)));
-            h.mult[i] = @intCast(2 * (mixed % half) + 1);
-        }
-        return h;
-    }
-
-    pub fn locate(h: Hash, row: i64) !struct { shard: usize, local: usize } {
-        if (row < 0 or row >= h.starts[h.shards]) return error.UnexpectedTensor;
-        var lo: usize = 0;
-        var hi = h.shards;
-        while (lo + 1 < hi) {
-            const mid = (lo + hi) / 2;
-            if (h.starts[mid] <= row) lo = mid else hi = mid;
-        }
-        return .{ .shard = lo, .local = @intCast(row - h.starts[lo]) };
-    }
-};
-
-fn splitmix64(value: u64) u64 {
-    var v = value +% golden;
-    v = (v ^ (v >> 30)) *% mix1;
-    v = (v ^ (v >> 27)) *% mix2;
-    return v ^ (v >> 31);
-}
-
-fn isPrime(value: u64) bool {
-    if (value < 2) return false;
-    if (value % 2 == 0) return value == 2;
-    var d: u64 = 3;
-    while (d <= value / d) : (d += 2) if (value % d == 0) return false;
-    return true;
-}
-
-fn nthPrimeAfter(start: u64, count: usize) u64 {
-    var prime = start;
-    for (0..count) |_| {
-        prime += 1;
-        while (!isPrime(prime)) prime += 1;
-    }
-    return prime;
-}
-
-fn divCeil(a: i64, b: i64) i64 {
-    return @divFloor(a + b - 1, b);
-}
-
-pub fn lastIds(h: Hash, history: []const i64, token: i64, out: []i64) !void {
-    if (history.len != h.n - 1 or out.len != h.heads) return error.UnexpectedTensor;
-    var seq: [max_n]i64 = undefined;
-    for (history, 0..) |v, i| seq[i] = v;
-    seq[history.len] = token;
-    const width = h.n;
-    var eos_at: [max_n]i64 = undefined;
-    for (0..width) |i| eos_at[i] = if (seq[i] == h.eos) @intCast(i) else -1;
-    var acc: [max_n]i64 = undefined;
-    acc[0] = eos_at[0];
-    for (1..width) |i| acc[i] = @max(acc[i - 1], eos_at[i]);
-    var before: [max_n]i64 = undefined;
-    before[0] = -1;
-    for (1..width) |i| before[i] = acc[i - 1];
-    var shifted: [max_n]i64 = undefined;
-    const pos: i64 = @intCast(width - 1);
-    const in_segment = pos - (before[width - 1] + 1);
-    for (0..h.n) |shift| {
-        const source = pos - @as(i64, @intCast(shift));
-        const taken = seq[@intCast(@max(source, 0))];
-        const keep = in_segment >= @as(i64, @intCast(shift)) and source >= 0;
-        shifted[shift] = if (keep) taken else h.eos;
-    }
-    var at: usize = 0;
-    var ngram: usize = 2;
-    while (ngram <= h.n) : (ngram += 1) {
-        var mixed = shifted[0] *% h.mult[0];
-        for (1..ngram) |p| mixed = mixed ^ (shifted[p] *% h.mult[p]);
-        for (0..h.per) |_| {
-            out[at] = @mod(mixed, h.sizes[at]) + h.offsets[at];
-            at += 1;
         }
     }
 }
