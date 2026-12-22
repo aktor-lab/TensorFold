@@ -81,22 +81,22 @@ const shapes = std.enums.EnumArray(Shape, struct { ns: []const u32, k: u32 }).in
 });
 /// The cells on `_16`, named (K=2560 55..128-block in-projections and out-projection); every other on prompt.
 const routed = [_]struct { code: Code, shape: Shape, to: u32 }{
-    .{ .code = .t2, .shape = .attn_in, .to = 128 },      .{ .code = .t2, .shape = .la_in, .to = 128 },
-    .{ .code = .t2, .shape = .attn_in2, .to = 128 },     .{ .code = .t2, .shape = .la_in2, .to = 128 },
-    .{ .code = .t2, .shape = .qkv, .to = 128 },          .{ .code = .t2, .shape = .ple_key, .to = 128 },
-    .{ .code = .t2, .shape = .out, .to = 128 },          .{ .code = .t2p5, .shape = .attn_in, .to = 128 },
-    .{ .code = .t2p5, .shape = .la_in, .to = 128 },      .{ .code = .t2p5, .shape = .attn_in2, .to = 128 },
-    .{ .code = .t2p5, .shape = .la_in2, .to = 128 },     .{ .code = .t2p5, .shape = .qkv, .to = 128 },
-    .{ .code = .t2p5, .shape = .ple_key, .to = 128 },    .{ .code = .t2p5, .shape = .out, .to = 128 },
-    .{ .code = .t3, .shape = .attn_in, .to = 128 },      .{ .code = .t3, .shape = .la_in, .to = 128 },
-    .{ .code = .t3, .shape = .attn_in2, .to = 128 },     .{ .code = .t3, .shape = .la_in2, .to = 128 },
-    .{ .code = .t3, .shape = .qkv, .to = 128 },          .{ .code = .t3, .shape = .ple_key, .to = 128 },
-    .{ .code = .t3, .shape = .out, .to = 128 },          .{ .code = .plain8, .shape = .attn_in, .to = 128 },
-    .{ .code = .plain8, .shape = .la_in, .to = 96 },     .{ .code = .plain8, .shape = .attn_in2, .to = 128 },
-    .{ .code = .plain8, .shape = .la_in2, .to = 128 },   .{ .code = .plain8, .shape = .qkv, .to = 128 },
-    .{ .code = .plain8, .shape = .ple_key, .to = 128 },  .{ .code = .plain8, .shape = .out, .to = 128 },
-    .{ .code = .t3p5, .shape = .out, .to = 128 },        .{ .code = .t4, .shape = .out, .to = 128 },
-    .{ .code = .t5, .shape = .out, .to = 128 },          .{ .code = .t6, .shape = .out, .to = 128 },
+    .{ .code = .t2, .shape = .attn_in, .to = 128 },     .{ .code = .t2, .shape = .la_in, .to = 128 },
+    .{ .code = .t2, .shape = .attn_in2, .to = 128 },    .{ .code = .t2, .shape = .la_in2, .to = 128 },
+    .{ .code = .t2, .shape = .qkv, .to = 128 },         .{ .code = .t2, .shape = .ple_key, .to = 128 },
+    .{ .code = .t2, .shape = .out, .to = 128 },         .{ .code = .t2p5, .shape = .attn_in, .to = 128 },
+    .{ .code = .t2p5, .shape = .la_in, .to = 128 },     .{ .code = .t2p5, .shape = .attn_in2, .to = 128 },
+    .{ .code = .t2p5, .shape = .la_in2, .to = 128 },    .{ .code = .t2p5, .shape = .qkv, .to = 128 },
+    .{ .code = .t2p5, .shape = .ple_key, .to = 128 },   .{ .code = .t2p5, .shape = .out, .to = 128 },
+    .{ .code = .t3, .shape = .attn_in, .to = 128 },     .{ .code = .t3, .shape = .la_in, .to = 128 },
+    .{ .code = .t3, .shape = .attn_in2, .to = 128 },    .{ .code = .t3, .shape = .la_in2, .to = 128 },
+    .{ .code = .t3, .shape = .qkv, .to = 128 },         .{ .code = .t3, .shape = .ple_key, .to = 128 },
+    .{ .code = .t3, .shape = .out, .to = 128 },         .{ .code = .plain8, .shape = .attn_in, .to = 128 },
+    .{ .code = .plain8, .shape = .la_in, .to = 96 },    .{ .code = .plain8, .shape = .attn_in2, .to = 128 },
+    .{ .code = .plain8, .shape = .la_in2, .to = 128 },  .{ .code = .plain8, .shape = .qkv, .to = 128 },
+    .{ .code = .plain8, .shape = .ple_key, .to = 128 }, .{ .code = .plain8, .shape = .out, .to = 128 },
+    .{ .code = .t3p5, .shape = .out, .to = 128 },       .{ .code = .t4, .shape = .out, .to = 128 },
+    .{ .code = .t5, .shape = .out, .to = 128 },         .{ .code = .t6, .shape = .out, .to = 128 },
 };
 const Cell = struct { code: Code, shape: Shape, rows: u32 };
 
@@ -169,4 +169,23 @@ test "FITQ projections: 99 KiB consumer GPU takes chunked verify_rows decode wit
     }
     // Every FITQ 1.0 code's onceReadShared fits well inside 99 KiB consumer SMEM.
     for (std.enums.values(Code)) |c| try t.expect(host.onceReadShared(c) <= smem_99k);
+}
+
+test "FITQ projections: sm_120 (>= 160 SMs) skips u4v and enables compact decode-once without changing 48-SM GB10" {
+    // 188-SM PRO 6000 (sm_120): native mma_u8 decode (u4v off) and compact decode-once for non-plain8 prefill.
+    for ([_]Code{ .t3p5, .t4, .t5, .t6 }) |c| {
+        try t.expect(!fp.useU4v(c, 1, 188));
+        try t.expect(!fp.useU4v(c, 4, 188));
+        try t.expect(fp.compactOnceFits(c, 16, 8192, 188));
+        try t.expect(fp.compactOnceFits(c, 96, 1024, 188));
+        try t.expect(!fp.compactOnceFits(c, 4, 8192, 188));
+        try t.expect(!fp.compactOnceFits(c, 96, 256, 188));
+    }
+    try t.expect(!fp.compactOnceFits(.plain8, 1940, 8192, 188));
+    // 48-SM GB10 (sm_121): original u4v and promptCompact rules preserved untouched.
+    try t.expect(fp.useU4v(.t6, 1, 48));
+    try t.expect(fp.useU4v(.t5, 4, 48));
+    try t.expect(fp.useU4v(.t4, 8, 48));
+    try t.expect(!fp.useU4v(.t6, 5, 48));
+    try t.expect(!fp.compactOnceFits(.t6, 96, 8192, 48));
 }

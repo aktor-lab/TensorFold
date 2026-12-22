@@ -59,7 +59,7 @@ fn lessMember(c: Call, i: usize, j: usize) bool {
     if (a.m.k != b.m.k) return a.m.k < b.m.k;
     if (a.isign != b.isign) return a.isign < b.isign;
     if (a.m.rot_in != b.m.rot_in) return a.m.rot_in < b.m.rot_in;
-    if (a.m.code != b.m.code) return @intFromEnum(a.m.code) < @intFromEnum(b.m.code);
+    if (a.m.code != b.m.code) return @backingInt(a.m.code) < @backingInt(b.m.code);
     return i < j;
 }
 
@@ -398,7 +398,7 @@ pub const Kit = struct {
                 (l.code.fq10() and r <= 4) or (l.code == .t4 and r <= 8 and l.blocks <= narrow_blocks_cap)
             else
                 ((l.code == .t4 or l.code == .t3p5) and r <= 8) or (l.code.fq10() and r <= 4);
-            if (p4_u4v) return k.decode4(s, l.code, segs, r, vs[0..l.nseg]);
+            if (k.sms < 160 and p4_u4v) return k.decode4(s, l.code, segs, r, vs[0..l.nseg]);
         }
         try k.decode(s, l.code, segs, r);
     }

@@ -72,6 +72,17 @@ pub fn wideSplit(segs: []const fq.Seg, code: fq.Code, sms: u32) u32 {
     return (2 * sms + nb - 1) / nb;
 }
 
+/// Value-sum u4v path (mma_u4) for 1..8 rows; off on wide Blackwell (sms >= 160), GB10 unchanged.
+pub fn useU4v(code: fq.Code, rows: u32, sms: u32) bool {
+    if (sms >= 160) return false;
+    return ((code == .t4 or code == .t3p5) and rows <= 8) or (code.fq10() and rows <= 4);
+}
+
+/// Compact decode-once (predec1w + pre1c_w3) for non-plain8 prefill on 99 KiB wide Blackwell (sms >= 160).
+pub fn compactOnceFits(code: fq.Code, blocks: u32, rows: u32, sms: u32) bool {
+    return sms >= 160 and code != .plain8 and rows >= 384 and blocks >= 8;
+}
+
 /// The kit's rows: bf16 rows for `proj_cap` rows at 0, the exact tail's for `cap` rows, then the head's block.
 pub const RowsLayout = struct { tail: usize, head: usize, head_rows: usize, bytes: usize };
 

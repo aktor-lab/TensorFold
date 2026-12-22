@@ -380,11 +380,12 @@ pub const Kit = struct {
             if (kit.k.promptFits()) {
                 const tie_once = fq.moe.selfplanOn() and r >= 1280 and l.blocks >= 16 and
                     3 * ((@as(u64, l.blocks) * ((r + 255) / 256) + kit.k.sms - 1) / kit.k.sms) <=
-                    2 * ((@as(u64, l.blocks) * ((r + 127) / 128) + kit.k.sms - 1) / kit.k.sms);
+                        2 * ((@as(u64, l.blocks) * ((r + 127) / 128) + kit.k.sms - 1) / kit.k.sms);
                 if (onceFits(l.blocks, r, kit.k.sms) or tie_once) if (kit.once) |t| return kit.k.promptOnce(s, l.code, l.segs, l.nseg, l.blocks, r, t.ptr, l.k_most);
                 return kit.k.prompt(s, l.code, l.segs, l.nseg, l.blocks, r);
             }
             if (kit.k.promptCompactFits() and promptCompactOn()) {
+                if (plan_mod.compactOnceFits(l.code, l.blocks, r, kit.k.sms)) if (kit.once) |t| if (fq.host.onceBytes(l.blocks, l.k_most) <= t.len) return kit.k.promptOnce(s, l.code, l.segs, l.nseg, l.blocks, r, t.ptr, l.k_most);
                 return kit.k.promptCompact(s, l.code, l.segs, l.nseg, l.blocks, r);
             }
             // Fallback for GPUs without 144 KiB opt-in shared memory: chunked decode in <= fq.verify_rows steps.
@@ -394,11 +395,7 @@ pub const Kit = struct {
         if (r > fq.decode_rows) return kit.decodeRows(s, &l, l.tab, r, false);
         const p5_skip_narrow = fq.p5.on() and (l.code == .t5 or l.code == .t6) and r <= 8;
         if (l.narrow and !p5_skip_narrow and r >= l.narrow_from) return kit.k.decodeNarrow(s, l.code, if (r > wide_rows) l.narrow_seg5 orelse l.narrow_seg else l.narrow_seg, r);
-        // Value-sum u4v path: FITQ 1.0 t5/t6 at 1-4 rows (5-8 rows take piped t5_p3_1 / t6_p_1) and t3p5/t4 at 1-8 rows
-        if (l.vs) |*vs| {
-            const use_vsum = ((l.code == .t4 or l.code == .t3p5) and r <= 8) or (l.code.fq10() and r <= 4);
-            if (use_vsum) return kit.k.decode4(s, l.code, kit.tabs.items[l.decodeTab(r)][0..l.nseg], r, vs[0..l.nseg]);
-        }
+        if (l.vs) |*vs| if (plan_mod.useU4v(l.code, r, kit.k.sms)) return kit.k.decode4(s, l.code, kit.tabs.items[l.decodeTab(r)][0..l.nseg], r, vs[0..l.nseg]);
         try kit.decodeRows(s, &l, l.decodeTab(r), r, l.short16);
     }
 
@@ -441,7 +438,8 @@ pub const Kit = struct {
         var once_most: usize = 0;
         kit.work = try kit.planRegion(gpa, d, main.items, &kit.x, &kit.rot_spread, &once_most);
         if (side.items.len > 0) kit.sr.work = try kit.planRegion(gpa, d, side.items, &kit.sr.x, &kit.sr.rot_spread, &once_most);
-        if (kit.k.promptFits() and kit.cap >= once_rows and once_most > 0) kit.once = try cuda.DeviceBuffer.alloc(d, once_most);
+        const need_once = kit.k.promptFits() or (kit.k.promptCompactFits() and promptCompactOn() and kit.k.sms >= 160);
+        if (need_once and kit.cap >= once_rows and once_most > 0) kit.once = try cuda.DeviceBuffer.alloc(d, once_most);
     }
 
     /// One region's work buffer for `calls`: producer rows (`x`), split-K sums, counters, the spread producer's slots
@@ -490,7 +488,9 @@ pub const Kit = struct {
             const key: Key = .{ .w = c.ms[0].m.w, .out = c.outs[0] };
             if (kit.map.contains(key)) continue;
             const t = try kit.planCall(gpa, c, x.*, work, acc0, cnt0, nacc0, &seg_at);
-            for (t.l[0..t.count]) |l| once_most.* = @max(once_most.*, fq.host.onceBytes(l.blocks, l.k_most));
+            for (t.l[0..t.count]) |l| if (kit.k.promptFits() or l.code != .plain8) {
+                once_most.* = @max(once_most.*, fq.host.onceBytes(l.blocks, l.k_most));
+            };
             try kit.map.put(gpa, key, t);
         }
         return work;
@@ -581,6 +581,8 @@ pub const narrowRows = plan_mod.narrowRows;
 pub const narrowFromOf = plan_mod.narrowFromOf;
 pub const waveSplit = plan_mod.waveSplit;
 pub const wideSplit = plan_mod.wideSplit;
+pub const useU4v = plan_mod.useU4v;
+pub const compactOnceFits = plan_mod.compactOnceFits;
 pub const RowsLayout = plan_mod.RowsLayout;
 pub const rowsLayout = plan_mod.rowsLayout;
 pub const projRows = plan_mod.projRows;
