@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
 }
 
-test "Flash Next strict env: the table holds all 68 settings: 44 switches, 16 integers, 1 real, 7 structured" {
+test "Flash Next strict env: the table holds all 71 settings: 45 switches, 17 integers, 1 real, 8 structured" {
     var counts: [4]usize = @splat(0);
     for (e.rules) |r| if (r.scope == .flashnext) {
         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
         counts[@backingInt(group(r))] += 1;
     };
-    try t.expectEqual([4]usize{ 44, 16, 1, 7 }, counts);
+    try t.expectEqual([4]usize{ 45, 17, 1, 8 }, counts);
 }
 
 test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
@@ -158,6 +158,15 @@ test "Flash Next strict env: the draft head keeps bf16 and affine4 in the reader
     try t.expectEqual(@as(u1, 0), try e.value(u1, name, "bf16", 1));
     try t.expectEqual(@as(u1, 1), try e.value(u1, name, "affine4", 0));
     for ([_][]const u8{ "BF16", "affine", "fp8", "1", "affine4 " }) |raw| try check(name, raw, false);
+}
+
+test "Flash Next strict env: GDN state dtype keeps fp32, fp16_scaled and fp8_scaled in reader order" {
+    const name = "TF_FLASHNEXT_GDN_STATE_DTYPE";
+    for ([_][]const u8{ "fp32", "fp16_scaled", "fp8_scaled" }, 0..) |raw, idx| {
+        try check(name, raw, true);
+        try t.expectEqual(@as(u8, @intCast(idx)), try e.value(u8, name, raw, 99));
+    }
+    for ([_][]const u8{ "FP32", "fp16", "fp8", "bf16", "1", "fp32 " }) |raw| try check(name, raw, false);
 }
 
 test "Flash Next strict env: the late keep reads unset and blank as null, and 0 and 1 as false and true" {

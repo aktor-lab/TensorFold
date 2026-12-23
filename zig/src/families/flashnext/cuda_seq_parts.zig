@@ -83,12 +83,16 @@ pub fn seqPartsBytes(h: Heads) usize {
 fn zeroStates(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, h: Heads) ![]cuda.DeviceBuffer {
     const n = h.linearLayers();
     const bs = try gpa.alloc(cuda.DeviceBuffer, n);
-    errdefer gpa.free(bs);
     var made: usize = 0;
-    errdefer for (bs[0..made]) |*b| b.free();
-    while (made < n) : (made += 1) {
+    errdefer {
+        cuda.completion.drain(driver, stream, "Flash Next sequence fills did not drain before rollback");
+        for (bs[0..made]) |*b| b.free();
+        gpa.free(bs);
+    }
+    while (made < n) {
         bs[made] = try cuda.DeviceBuffer.alloc(driver, sizes.stateBytesLayer(h, made));
-        try bs[made].fill8(0, stream.handle);
+        made += 1; // counted before its fill, so a failed fill frees it with the rest
+        try bs[made - 1].fill8(0, stream.handle);
     }
     return bs;
 }

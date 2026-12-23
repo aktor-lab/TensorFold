@@ -50,9 +50,12 @@ pub fn pleBlock(self: anytype, lw: *const Layer, ids: []const u32) !void {
     self.pss_ready = false;
     if (self.lanes.len == 0) {
         if (self.hooks.tree_parents != null) {
-            const g = self.tri.own orelse return error.NativeGlueRequired;
-            try g.pleConvTree(self.stream, s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, lw.val.n, streams, 4, 3, s.tree_desc);
-            return;
+            if (comptime @hasField(@TypeOf(self.tri), "own")) {
+                const g = self.tri.own orelse return error.NativeGlueRequired;
+                try g.pleConvTree(self.stream, s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, lw.val.n, streams, 4, 3, s.tree_desc);
+                return;
+            }
+            return error.NativeGlueRequired;
         }
         try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, lw.val.n, streams, 4, 3);
         try marks.tails(self);
@@ -162,6 +165,7 @@ pub fn attnRows(self: anytype, lw: *const Layer, ai: usize, pa: u64, n: usize, a
     const pg = self.seq.pg;
     if (self.hooks.tree_parents != null) {
         if (self.seq.media != null or pg.pt != 0) return error.TreesNotBuilt;
+        if (comptime !@hasField(@TypeOf(self.tri), "own")) return error.NativeGlueRequired;
         const g = self.tri.own orelse return error.NativeGlueRequired;
         try g.attnPrepTree(self.stream, pa, s.tree_desc, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, eps, n, h);
         const nb = scoreStride(self.seq.cap);
@@ -332,4 +336,3 @@ pub fn moeBlockKeep(self: anytype, lw: *const Layer, keep: LayerKeep) !void {
 }
 
 // ---- the pass ------------------------------------------------------------------------------------------
-

@@ -107,6 +107,7 @@ test "Flash Next MTP lean prefill: cache bytes match while attention output pois
 
     var p: P = undefined;
     p.tri = .{};
+    p.hooks = .{};
     p.s = &s;
     p.k = &k;
     p.stream = .{ .d = &driver, .handle = null };

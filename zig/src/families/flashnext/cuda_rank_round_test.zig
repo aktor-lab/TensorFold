@@ -6,7 +6,7 @@ const mtp = @import("cuda_mtp.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const t = std.testing;
 
-test "rank round frame: a decode round and 32 windows round trip in lane order, actions behind them" {
+test "rank round frame: a decode round and 64 windows round trip in lane order, actions behind them" {
     var raw: [f.max_bytes]u8 = undefined;
     var ids: [f.max_lanes]u64 = undefined;
     var toks: [f.max_lanes][1]u32 = undefined;
@@ -17,7 +17,7 @@ test "rank round frame: a decode round and 32 windows round trip in lane order, 
         rows[w] = &toks[w];
     }
     const body = try f.encode(.decode, &ids, &rows, null, &.{}, f.max_lanes, &raw);
-    try t.expectEqual(@as(usize, 8 + 16 * 32 + 4 * 32), body.len);
+    try t.expectEqual(@as(usize, 8 + 16 * f.max_lanes + 4 * f.max_lanes), body.len);
     const acts = [_]lockstep.Action{.{ .cache = @backingInt(lockstep.Which.round), .op = .replay, .slot = 15 }};
     const whole = try f.withActions(&raw, body.len, &acts);
     const d = try f.decode(whole, f.max_rows);
@@ -30,14 +30,14 @@ test "rank round frame: a decode round and 32 windows round trip in lane order, 
         try t.expect(d.block(w) == null);
     }
     try t.expectEqualSlices(lockstep.Action, &acts, d.actionList());
-    // windows of 1..2 rows, 64 rows in all
+    // windows of 1..2 rows, 2 * max_lanes rows in all
     var wins: [f.max_lanes][2]u32 = undefined;
     for (0..f.max_lanes) |w| {
         wins[w] = .{ @intCast(w), @intCast(wt.vocab - 1 - w) };
         rows[w] = &wins[w];
     }
-    const many = try f.encode(.windows, &ids, &rows, null, &.{}, 64, &raw);
-    const m = try f.decode(many, 64);
+    const many = try f.encode(.windows, &ids, &rows, null, &.{}, 2 * f.max_lanes, &raw);
+    const m = try f.decode(many, 2 * f.max_lanes);
     try t.expectEqual(@as(usize, 0), m.n_actions);
     for (0..f.max_lanes) |w| try t.expectEqualSlices(u32, &wins[w], m.lane(w, &row));
 }

@@ -71,6 +71,8 @@ const bindings = [_]Binding{
     .{ .path = "zig/src/cuda/affine4_kernels.zig", .handle = "if (tuned)", .rules = &.{qmmGroupRule()}, .prefix = true },
     .{ .path = "zig/src/cuda/qlinear.zig", .handle = "a.gemv_fns", .rules = &.{affineRule()}, .prefix = true },
     .{ .path = "zig/src/cuda/qmmf.zig", .handle = "f", .rules = &.{qmmfRule()}, .predicate = "!prompt" },
+    .{ .path = "zig/src/cuda/qmmf.zig", .handle = "n8[", .rules = &.{qmmfRule()}, .prefix = true },
+    .{ .path = "zig/src/cuda/qmmf.zig", .handle = "h32[", .rules = &.{qmmfRule()}, .prefix = true },
     .{ .path = "zig/src/cuda/qmmf.zig", .handle = "l.reduce", .rules = &.{reduceRule()}, .prefix = true },
     .{ .path = "zig/src/cuda/qmmf_group.zig", .handle = "g.fns", .rules = &.{qmmfGroupRule()}, .prefix = true },
     .{ .path = "zig/src/cuda/exl3.zig", .handle = "l.rot_in", .rules = &.{exlRotRule()} },

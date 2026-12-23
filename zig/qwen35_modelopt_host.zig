@@ -121,13 +121,23 @@ fn fullKernels(d: *cuda.Driver) modelopt.Kernels {
     d.api.cuLaunchKernelEx = Recorded.launchEx;
     d.api.cuMemcpyHtoD_v2 = Recorded.copy;
     d.api.cuStreamSynchronize = Recorded.sync;
-    var out: modelopt.Kernels = .{ .lane = undefined, .prompt = undefined, .pack = undefined, .embed = undefined };
-    out.lane.clusters = false;
+    var out: modelopt.Kernels = .{
+        .lane = .{
+            .mod = undefined,
+            .fns = undefined,
+            .f32_fns = undefined,
+            .reduce = undefined,
+            .half = @splat(@splat(@splat(function(d, 2)))),
+            .half_below = 0, // the released launch parameters: the 64-column tile's
+            .clusters = false,
+        },
+        .prompt = undefined,
+        .pack = undefined,
+        .embed = undefined,
+    };
     for (&out.lane.fns) |*set| for (set) |*f| {
         f.* = function(d, 2);
     };
-    out.lane.half = @splat(@splat(@splat(function(d, 2))));
-    out.lane.half_below = 0; // the released launch parameters: the 64-column tile's
     out.prompt.fp4 = function(d, 3);
     out.prompt.fp8 = function(d, 3);
     out.prompt.lean = function(d, 3);

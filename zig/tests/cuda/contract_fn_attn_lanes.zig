@@ -24,12 +24,12 @@ const dense_keys = (top + 1) * ratio - 1;
 const nch = 5;
 const eps: f32 = 1e-6;
 const row_kv = kv_heads * head_dim;
-const max_lanes = 32;
+const max_lanes = flash.batch_state.attn_lanes;
 
 /// Each lane's cached positions and the rows the round adds to it.
 pub const Lane = struct { len: usize, rows: usize };
 const sixteen: [16]Lane = @splat(.{ .len = 3000, .rows = 16 });
-const widest: [max_lanes]Lane = @splat(.{ .len = 700, .rows = 8 });
+const widest: [max_lanes]Lane = @splat(.{ .len = 700, .rows = 4 });
 const cases = [_][]const Lane{
     &.{ .{ .len = 0, .rows = 1 }, .{ .len = 3, .rows = 1 } }, // first keys
     &.{ .{ .len = 127, .rows = 16 }, .{ .len = 128, .rows = 16 }, .{ .len = 2040, .rows = 7 } }, // pooled blocks at edges

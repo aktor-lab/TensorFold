@@ -39,9 +39,9 @@ test "a prompt keeps only its last window's rows in the drafter's context" {
 
 test "the plain rule: enough streams at a long enough mean context draft none, and 0 turns it off" {
     const p: Plain = .{};
-    try std.testing.expect(p.holds(12, 12 * 2048));
+    try std.testing.expect(p.holds(5, 5 * 2048));
     try std.testing.expect(p.holds(16, 16 * 3000));
-    try std.testing.expect(!p.holds(11, 11 * 9000)); // too few streams
+    try std.testing.expect(!p.holds(4, 4 * 9000)); // too few streams
     try std.testing.expect(!p.holds(16, 16 * 2048 - 1)); // a mean just short
     try std.testing.expect(!p.holds(0, 0));
     try std.testing.expect(!(Plain{ .streams = 0 }).holds(32, 32 * 9000));
@@ -73,7 +73,7 @@ test "a plain round's request feeds its context and stays out of the block pass"
     const got = sort(df.TAP_ROW, 5, 0x10_0000, &reqs, &runs, &active, &lost);
     // the plain request's kept row still goes into its ring
     try std.testing.expectEqual(@as(usize, 1), got.runs.len);
-    try std.testing.expectEqual(Run{ .ring = 0x1000, .taps = 0x10_0000 + 3 * TAP_ROW, .n = 1, .pos0 = 100 }, got.runs[0]);
+    try std.testing.expectEqual(Run{ .ring = 0x1000, .taps = 0x10_0000 + 3 * TAP_ROW, .n = 1, .pos0 = 100, .row0 = 3 }, got.runs[0]);
     // and only the proposing ones take block rows, in order
     try std.testing.expectEqual(@as(usize, 2), got.active.len);
     try std.testing.expectEqual(@as(u32, 8), got.active[0].anchor);

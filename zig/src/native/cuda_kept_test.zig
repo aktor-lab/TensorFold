@@ -336,11 +336,15 @@ test "CUDA kept: core's permit takes a state at the served window whole, within 
 }
 
 test "CUDA kept: Flash Next's permit takes a state at its served window whole, within the RAM store's budget" {
-    const F = @import("flashnext").native;
+    const flash = @import("flashnext");
+    const F = flash.native;
     const W = kept.Kept(F.kept_view);
-    var target: F.Cuda = undefined; // the permit reads the served window and whether a head drafts, nothing else
+    // the permit reads the served window, whether a head drafts, and the engine's heads, nothing else
+    var engine: flash.prompt.Engine = undefined;
+    var target: F.Cuda = undefined;
     target.context = 1 << 18;
     target.head = null;
+    target.engine = &engine;
     try t.expectEqual(@as(u32, 1 << 18), W.longest(&target));
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -348,21 +352,24 @@ test "CUDA kept: Flash Next's permit takes a state at its served window whole, w
     defer t.allocator.free(root);
     const vt: api.prompt_cache.Snapshots.VTable = .{ .bytes = Copies.bytes, .save = Copies.save, .restore = Copies.restore, .drop = Copies.drop, .rows = &W.image };
     const copies: api.prompt_cache.Snapshots = .{ .ptr = &target, .vtable = &vt };
-    for ([_]u64{ 16 << 30, 4 << 30 }) |budget| {
-        var s = api.prompt_cache.Store.init(t.allocator, copies, rules, budget);
-        const options: rows.Options = .{ .root = root, .identity = 1, .cap = 1 << 34, .floor = 0, .daily = 1 << 34, .longest = W.longest(&target) };
-        const r = rows.attach(t.allocator, &s, options) catch |e| {
-            s.deinit();
-            return e;
-        };
-        defer r.deinit();
-        defer s.deinit();
-        var parts: std.ArrayList(rows.image.Part) = .empty;
-        defer parts.deinit(t.allocator);
-        try W.image.parts(&target, 1 << 18, &parts, t.allocator);
-        const whole = rows.image.imageBytes(parts.items);
-        try t.expect(whole > 1 << 30);
-        if (budget > whole) try t.expect(r.staging_bytes > whole) else try t.expectEqual(budget, r.staging_bytes);
+    for ([_]@TypeOf(engine.heads){ .full, .qwen4_moe }) |heads| {
+        engine.heads = heads;
+        for ([_]u64{ 16 << 30, 4 << 30 }) |budget| {
+            var s = api.prompt_cache.Store.init(t.allocator, copies, rules, budget);
+            const options: rows.Options = .{ .root = root, .identity = 1, .cap = 1 << 34, .floor = 0, .daily = 1 << 34, .longest = W.longest(&target) };
+            const r = rows.attach(t.allocator, &s, options) catch |e| {
+                s.deinit();
+                return e;
+            };
+            defer r.deinit();
+            defer s.deinit();
+            var parts: std.ArrayList(rows.image.Part) = .empty;
+            defer parts.deinit(t.allocator);
+            try W.image.parts(&target, 1 << 18, &parts, t.allocator);
+            const whole = rows.image.imageBytes(parts.items);
+            try t.expect(whole > 1 << 30);
+            if (budget > whole) try t.expect(r.staging_bytes > whole) else try t.expectEqual(budget, r.staging_bytes);
+        }
     }
 }
 
