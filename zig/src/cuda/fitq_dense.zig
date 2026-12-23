@@ -97,6 +97,13 @@ pub fn p4On() bool {
     return true;
 }
 
+/// Value-sum u4v path (mma_u4): off on wide sm_120 (sms >= 160) and GB10 sm_121 (native u8 IMMA wins 1.04x..1.52x).
+pub fn useU4v(code: Code, rows: u32, blocks: u32, sm: u32, sms: u32) bool {
+    if (sm == 121 or sms >= 160) return false;
+    if (p4On()) return (code.fq10() and rows <= 4) or (code == .t4 and rows <= 8 and blocks <= narrow_blocks_cap);
+    return ((code == .t4 or code == .t3p5) and rows <= 8) or (code.fq10() and rows <= 4);
+}
+
 /// Rows from which compact 48 KiB decode-once prefill beats on-the-fly decode.
 pub fn onceCompactFits(blocks: u32, rows: u32) bool {
     return rows >= 384 and blocks >= 8;
@@ -393,13 +400,7 @@ pub const Kit = struct {
             return k.decodeNarrow(s, l.code, ns, r);
         }
         const segs = patchSegs(kit.tabs.items[l.decodeTab(r)][0..l.nseg], l, outs, ldo, &tmp);
-        if (l.vs) |*vs| {
-            const p4_u4v = if (p4On())
-                (l.code.fq10() and r <= 4) or (l.code == .t4 and r <= 8 and l.blocks <= narrow_blocks_cap)
-            else
-                ((l.code == .t4 or l.code == .t3p5) and r <= 8) or (l.code.fq10() and r <= 4);
-            if (k.sms < 160 and p4_u4v) return k.decode4(s, l.code, segs, r, vs[0..l.nseg]);
-        }
+        if (l.vs) |*vs| if (useU4v(l.code, r, l.blocks, k.sm, k.sms)) return k.decode4(s, l.code, segs, r, vs[0..l.nseg]);
         try k.decode(s, l.code, segs, r);
     }
 
@@ -588,4 +589,10 @@ test "fitq_dense: onceFits and wideSplit match 74-SM CMP 170HX rules" {
     var seg = [1]Seg{try host.segment(testMat(.plain8, 2304, 3072, 1024, 0x100, 0x1000).m, .{ .xq = 0x1000, .ldx = 3072, .amax = 0x2000, .sum = 0x3000 }, .{ .y = 0x4000, .ldo = 2304, .acc = 0x5000, .cnt = 0x6000 })};
     _ = host.plan(&seg, 74, 0);
     try t.expect(seg[0].units > 0 and wideSplit(&seg, 74) == 9 and narrowRows(seg[0], .t4, 74) == null);
+}
+
+test "fitq_dense: useU4v skips u4v on sm_121 GB10 and wide sm_120 while keeping Ampere/Ada/narrow sm_120" {
+    const t = std.testing;
+    for ([_]Code{ .t3p5, .t4, .t5, .t6 }) |c| for ([_]u32{ 1, 2, 4, 8 }) |r| try t.expect(!useU4v(c, r, 16, 121, 48) and !useU4v(c, r, 48, 121, 48) and !useU4v(c, r, 48, 120, 188));
+    try t.expect(useU4v(.t6, 1, 48, 89, 128) and useU4v(.t4, 8, 16, 80, 74) and useU4v(.t5, 4, 48, 120, 82) and !useU4v(.t4, 8, 48, 89, 128) and !useU4v(.t3, 1, 16, 89, 128));
 }

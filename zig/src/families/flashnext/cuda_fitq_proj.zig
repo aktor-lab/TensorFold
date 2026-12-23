@@ -395,7 +395,7 @@ pub const Kit = struct {
         if (r > fq.decode_rows) return kit.decodeRows(s, &l, l.tab, r, false);
         const p5_skip_narrow = fq.p5.on() and (l.code == .t5 or l.code == .t6) and r <= 8;
         if (l.narrow and !p5_skip_narrow and r >= l.narrow_from) return kit.k.decodeNarrow(s, l.code, if (r > wide_rows) l.narrow_seg5 orelse l.narrow_seg else l.narrow_seg, r);
-        if (l.vs) |*vs| if (plan_mod.useU4v(l.code, r, kit.k.sms)) return kit.k.decode4(s, l.code, kit.tabs.items[l.decodeTab(r)][0..l.nseg], r, vs[0..l.nseg]);
+        if (l.vs) |*vs| if (plan_mod.useU4v(l.code, r, kit.k.sm, kit.k.sms)) return kit.k.decode4(s, l.code, kit.tabs.items[l.decodeTab(r)][0..l.nseg], r, vs[0..l.nseg]);
         try kit.decodeRows(s, &l, l.decodeTab(r), r, l.short16);
     }
 

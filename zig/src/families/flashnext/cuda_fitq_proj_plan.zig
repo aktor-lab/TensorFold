@@ -72,13 +72,13 @@ pub fn wideSplit(segs: []const fq.Seg, code: fq.Code, sms: u32) u32 {
     return (2 * sms + nb - 1) / nb;
 }
 
-/// Value-sum u4v path (mma_u4) for 1..8 rows; off on wide Blackwell (sms >= 160), GB10 unchanged.
-pub fn useU4v(code: fq.Code, rows: u32, sms: u32) bool {
-    if (sms >= 160) return false;
+/// Value-sum u4v path (mma_u4) for 1..8 rows; off on wide sm_120 (sms >= 160) and GB10 sm_121 (native u8 IMMA).
+pub fn useU4v(code: fq.Code, rows: u32, sm: u32, sms: u32) bool {
+    if (sm == 121 or sms >= 160) return false;
     return ((code == .t4 or code == .t3p5) and rows <= 8) or (code.fq10() and rows <= 4);
 }
 
-/// Compact decode-once (predec1w + pre1c_w3) for non-plain8 prefill on 99 KiB wide Blackwell (sms >= 160).
+/// Compact decode-once (predec1w + pre1c_w3) for non-plain8 prefill on 99 KiB wide Blackwell (sms >= 160 only).
 pub fn compactOnceFits(code: fq.Code, blocks: u32, rows: u32, sms: u32) bool {
     return sms >= 160 and code != .plain8 and rows >= 384 and blocks >= 8;
 }

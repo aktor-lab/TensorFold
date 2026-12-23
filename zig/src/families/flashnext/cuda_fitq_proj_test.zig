@@ -171,21 +171,31 @@ test "FITQ projections: 99 KiB consumer GPU takes chunked verify_rows decode wit
     for (std.enums.values(Code)) |c| try t.expect(host.onceReadShared(c) <= smem_99k);
 }
 
-test "FITQ projections: sm_120 (>= 160 SMs) skips u4v and enables compact decode-once without changing 48-SM GB10" {
+test "FITQ projections: sm_121 GB10 and wide sm_120 skip u4v while prefill compactOnceFits stays strictly sms>=160" {
     // 188-SM PRO 6000 (sm_120): native mma_u8 decode (u4v off) and compact decode-once for non-plain8 prefill.
     for ([_]Code{ .t3p5, .t4, .t5, .t6 }) |c| {
-        try t.expect(!fp.useU4v(c, 1, 188));
-        try t.expect(!fp.useU4v(c, 4, 188));
+        for ([_]u32{ 1, 2, 4, 8 }) |r| try t.expect(!fp.useU4v(c, r, 120, 188));
         try t.expect(fp.compactOnceFits(c, 16, 8192, 188));
         try t.expect(fp.compactOnceFits(c, 96, 1024, 188));
         try t.expect(!fp.compactOnceFits(c, 4, 8192, 188));
         try t.expect(!fp.compactOnceFits(c, 96, 256, 188));
     }
     try t.expect(!fp.compactOnceFits(.plain8, 1940, 8192, 188));
-    // 48-SM GB10 (sm_121): original u4v and promptCompact rules preserved untouched.
-    try t.expect(fp.useU4v(.t6, 1, 48));
-    try t.expect(fp.useU4v(.t5, 4, 48));
-    try t.expect(fp.useU4v(.t4, 8, 48));
-    try t.expect(!fp.useU4v(.t6, 5, 48));
-    try t.expect(!fp.compactOnceFits(.t6, 96, 8192, 48));
+    // 48-SM GB10 (sm_121): native mma_u8 decode unlocked across t3p5..t6 r1..8; prefill compactOnceFits stays off.
+    for ([_]Code{ .t3p5, .t4, .t5, .t6 }) |c| {
+        for ([_]u32{ 1, 2, 4, 8 }) |r| try t.expect(!fp.useU4v(c, r, 121, 48));
+        try t.expect(!fp.compactOnceFits(c, 16, 384, 48));
+        try t.expect(!fp.compactOnceFits(c, 96, 8192, 48));
+    }
+    try t.expect(!fp.compactOnceFits(.plain8, 96, 8192, 48));
+    // Non-sm_121 GPUs below 160 SMs (Ampere/Ada/narrow sm_120): original u4v and promptCompact rules preserved.
+    for ([_]struct { sm: u32, sms: u32 }{ .{ .sm = 80, .sms = 74 }, .{ .sm = 89, .sms = 128 }, .{ .sm = 120, .sms = 82 } }) |g| {
+        try t.expect(fp.useU4v(.t6, 1, g.sm, g.sms));
+        try t.expect(fp.useU4v(.t5, 4, g.sm, g.sms));
+        try t.expect(fp.useU4v(.t4, 8, g.sm, g.sms));
+        try t.expect(fp.useU4v(.t3p5, 8, g.sm, g.sms));
+        try t.expect(!fp.useU4v(.t6, 5, g.sm, g.sms));
+        try t.expect(!fp.useU4v(.t3, 1, g.sm, g.sms));
+        try t.expect(!fp.compactOnceFits(.t6, 96, 8192, g.sms));
+    }
 }

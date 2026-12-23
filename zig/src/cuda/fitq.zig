@@ -122,6 +122,7 @@ pub const Kernels = struct {
     compact_fns: [codes.len][2]Function,
     pre_mix2_fn: Function,
     sms: u32,
+    sm: u32,
     smem_optin: u32,
     rot_static_max: u32,
     pdl: bool,
@@ -148,9 +149,8 @@ pub const Kernels = struct {
         var optin: c_int = 0;
         try d.check(d.api.cuDeviceGetAttribute(&optin, .max_shared_memory_per_block_optin, dev), "cuDeviceGetAttribute");
         k.smem_optin = @intCast(@max(optin, 0));
-        var major: c_int = 0;
-        try d.check(d.api.cuDeviceGetAttribute(&major, .compute_capability_major, dev), "cuDeviceGetAttribute");
-        k.pdl = major >= 9 and pdlEnvOn();
+        k.sm = try d.currentCapability();
+        k.pdl = k.sm >= 90 and pdlEnvOn();
         k.fused = try fuse.Fused.load(d, k.smem_optin);
         errdefer k.fused.unload();
         k.repack_fn = try k.load_mod.function("tf_fitq_repack");
